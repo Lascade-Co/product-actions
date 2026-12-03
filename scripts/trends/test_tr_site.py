@@ -61,7 +61,7 @@ def test_index_sends_subjects_as_kind_value_list_and_signs_empty_body():
     out = c.index("2026-12-04T00:00:00Z", [("mmsi", "123456789"), ("place", "Suez Canal")])
     assert out == [{"slug": "a"}]
     method, url, kw = s.calls[0]
-    path = "/api/trends/stories?since=2026-12-04T00%3A00%3A00Z&subjects=mmsi%3A123456789%2Cplace%3ASuez%20Canal"
+    path = "/api/trends/stories?since=2026-12-04T00%3A00%3A00Z&subjects=mmsi%3A123456789%2Cplace%3ASuez+Canal"
     assert method == "GET" and url == ORIGIN + path
     assert kw["headers"]["x-mr-signature"] == expected(1_700_000_000, "GET", path, b"")
     assert not kw.get("data")
@@ -141,3 +141,44 @@ def test_story_text_strips_chrome_and_404_is_empty():
         assert junk not in text
     c404, _ = client(FakeResponse(404, text="nope"))
     assert c404.story_text("missing") == ""
+
+
+def test_form_encode_matches_urlsearchparams():
+    assert tr_site.form_encode([("a", "x y"), ("b", "~*-._:,/")]) == "a=x+y&b=%7E*-._%3A%2C%2F"
+
+
+def test_index_drops_comma_subjects_and_empty_means_no_filter():
+    c, s = client(FakeResponse(200, {"stories": []}))
+    c.index("2026-12-04T00:00:00Z", [("place", "Rotterdam, NL"), ("keyword", "iran")])
+    assert s.calls[0][1].endswith("subjects=keyword%3Airan")
+    c.index("2026-12-04T00:00:00Z", [("place", "a,b")])
+    c.index("2026-12-04T00:00:00Z", [])
+    assert all("subjects" not in call[1] for call in s.calls[1:])
+
+
+def test_network_errors_become_site_unavailable():
+    import requests
+
+    class Boom:
+        def request(self, *a, **k):
+            raise requests.ConnectionError("down")
+
+    c = tr_site.SiteClient(Boom(), ORIGIN, SECRET, clock=lambda: 1)
+    for call in (lambda: c.index("x"), lambda: c.publish({}, True), lambda: c.upload_media("a", "b", b"x", "image/webp"), lambda: c.story_text("a")):
+        with pytest.raises(tr_site.SiteUnavailable):
+            call()
+
+
+def test_malformed_success_bodies_raise_site_error():
+    class NotJson(FakeResponse):
+        def json(self):
+            raise ValueError("no json")
+
+    for resp in (FakeResponse(200, {"nope": 1}), NotJson(200)):
+        c, _ = client(resp)
+        with pytest.raises(tr_site.SiteError):
+            c.index("2026-12-04T00:00:00Z")
+    for resp in (FakeResponse(201, {}), NotJson(201)):
+        c, _ = client(resp)
+        with pytest.raises(tr_site.SiteError):
+            c.upload_media("a", "cover.webp", b"x", "image/webp")
