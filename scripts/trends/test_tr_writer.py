@@ -99,7 +99,7 @@ def src(url, text):
 GOOD = {"title": "Tanker fire off Fujairah", "summary": "A tanker caught fire.",
         "paragraphs": ["One [Old](https://www.marineradar.com/trends/old).", "Two."],
         "subjects": [{"kind": "place", "value": "Fujairah"}, {"kind": "keyword", "value": "MV Foo"},
-                     {"kind": "vessel", "value": "Dropped"}],
+                     {"kind": "company", "value": "Dropped"}],
         "social": {"x": "x", "instagram": "i", "forum": "f"}, "follow_up_of": None}
 
 
