@@ -193,7 +193,7 @@ class Run:
                     continue
                 v = str(s.get("value", "")).strip()
                 pair = (str(s.get("kind", "")), v)
-                if v and pair not in wanted and re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)", text, re.I):
+                if v and "," not in v and pair not in wanted and re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)", text, re.I):
                     wanted.append(pair)
         rows = []
         if wanted:

@@ -283,6 +283,34 @@ def test_second_duplicate_slug_is_skipped(world):
     assert "duplicate-slug" in world["sent"][0][2]
 
 
+def test_event_already_covered_is_skipped_and_the_run_continues(world):
+    covered = {"slug": "talara-boarded-off-oman", "title": "Talara boarded off Oman",
+               "publishedAt": "2026-12-02T09:00:00Z", "eventDate": "2026-12-02",
+               "subjects": [{"kind": "keyword", "value": "talara"}], "sourceUrls": ["https://example.com/old"]}
+    site = FakeSite(index=[covered])
+    assert world["run"](site, gen([EVENT_A, EVENT_B]), argv=["--live"]) == 0
+    live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
+    assert [b["title"] for b in live] == [DRAFT_B["title"]]
+    text = world["sent"][0][2]
+    assert "repeat: talara-boarded-off-oman" in text and DRAFT_A["title"] in text
+
+
+def test_unexpected_story_error_is_reported_and_the_run_continues(world, monkeypatch):
+    calls = []
+
+    def card(title, kicker, date_label):
+        calls.append(title)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        return WEBP
+    monkeypatch.setattr(trends_main, "render_card", card)
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A, EVENT_B]), argv=["--live"]) == 0
+    live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
+    assert [b["title"] for b in live] == [DRAFT_B["title"]]
+    assert "internal error: OSError" in world["sent"][0][2]
+
+
 def test_site_index_unreachable_reports_and_exits_1_without_publishing(world):
     site = FakeSite(index_status=503)
     seen = []
