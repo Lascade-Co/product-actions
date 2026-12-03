@@ -198,7 +198,7 @@ def test_assemble_story_matches_the_valid_fixture_shape():
     assert story["tracks"] == []
     html = story["contentHtml"]
     assert html.startswith("<p>See <a href=\"https://www.marineradar.com/trends/older-story\"")
-    assert f'<figure><img src="{cover}"' in html
+    assert "<figure" not in html and "<img" not in html, "the hero shows cover16; the body is paragraphs only"
 
 
 def test_slug_is_ascii_words_cut_at_a_word_within_80():
@@ -283,7 +283,7 @@ def test_duplicate_slug_retries_once_with_the_event_date(world):
     assert [b["slug"] for b in dry] == ["tanker-talara-seized-in-the-strait-of-hormuz", slug]
     assert f"slug={slug}" in site.posts("/api/trends/media?")[0][1]
     live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
-    assert live[0]["slug"] == slug and f"/{slug}/cover.webp" in live[0]["contentHtml"]
+    assert live[0]["slug"] == slug and live[0]["cover16"]["url"].endswith(f"/{slug}/cover.webp")
 
 
 def test_second_duplicate_slug_is_skipped(world):
@@ -503,6 +503,47 @@ def test_secrets_never_reach_stdout(world, capsys):
                  "SCRAPECREATORS_API_KEY"):
         assert ENV[name] not in out.out + out.err
     assert "SENTINEL" not in out.out + out.err
+
+
+@pytest.mark.parametrize("bad_date", ["2026-11-30", "2026-12-05"])  # 4 days before the run's UTC date; after it
+def test_stale_and_future_events_are_skipped_before_writing(world, bad_date):
+    bad = dict(EVENT_A, event_date=bad_date)
+    edge = dict(EVENT_B, event_date="2026-12-01")  # exactly 3 days before: kept
+    site = FakeSite()
+    seen = []
+    assert world["run"](site, gen([bad, edge], seen=seen)) == 0
+    writes = [p for p in seen if p.startswith("You write")]
+    assert len(writes) == 1 and "maritime-executive.com" in writes[0], "a stale event never reaches the writer"
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert story["title"] == DRAFT_B["title"] and story["eventDate"] == "2026-12-01"
+    assert f"Skipped: seizure (stale event ({bad_date}))" in world["sent"][0][2]
+
+
+def test_run_date_is_utc(world, monkeypatch):
+    # 2026-12-05 01:00 at UTC+5 is still 2026-12-04 in UTC, so a 2026-12-05 event is in the future
+    from datetime import timedelta
+    local = datetime(2026, 12, 5, 1, 0, tzinfo=timezone(timedelta(hours=5)))
+    assert trends_main.stale_event("2026-12-05", local)
+    assert not trends_main.stale_event("2026-12-01", local)
+    assert trends_main.stale_event("2026-11-30", local)
+
+
+def test_stale_lead_date_fails_the_sources_gate(world):
+    world["leads"] = [Lead(**dict(vars(LEADS[0]), date="2026-11-26")), *LEADS[1:]]
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A])) == 0
+    assert site.posts("/api/trends/stories") == []
+    assert "sources: stale source" in world["sent"][0][2]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc", "", "2.5"])
+def test_bad_max_stories_reports_and_exits_2(world, value):
+    site = FakeSite()
+    seen = []
+    assert world["run"](site, gen([EVENT_A], seen=seen), argv=[f"--max-stories={value}"]) == 2
+    assert site.calls == [] and seen == []
+    text = world["sent"][0][2]
+    assert "max-stories" in text and "positive integer" in text
 
 
 # ---- report --------------------------------------------------------------

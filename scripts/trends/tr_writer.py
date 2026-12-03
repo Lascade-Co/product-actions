@@ -18,6 +18,7 @@ INJECTION_NOTE = (
 )
 
 WRITE_RULES = """Rules:
+- Write in English.
 - Use only facts in the given source texts.
 - Name each fact's outlet in the prose.
 - No em or en dashes, no "!", no emoji, no markdown other than links.
@@ -199,12 +200,8 @@ def _paragraph(text: str, related: set[str]) -> str:
     return f"<p>{''.join(out)}</p>"
 
 
-def to_html(paragraphs, cover_url, cover_alt, related=()):
-    if not (cover_url.startswith("https://") or cover_url.startswith("/") and not cover_url.startswith("//")):
-        raise ValueError("cover_url must be https or root-relative")
+def to_html(paragraphs, related=()):
+    """`<p>` per paragraph; only links to the listed related slugs stay links. No image: the page's hero
+    already shows the story's cover16."""
     allowed = set(related)
-    figure = (f'<figure><img src="{_esc(cover_url)}" alt="{_esc(cover_alt)}" width="1280" height="720">'
-              f"<figcaption>{_esc(cover_alt)}</figcaption></figure>")
-    parts = [_paragraph(p, allowed) for p in paragraphs]
-    parts.insert(1 if parts else 0, figure)
-    return "".join(parts)
+    return "".join(_paragraph(p, allowed) for p in paragraphs)

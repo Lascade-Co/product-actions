@@ -326,7 +326,11 @@ is live only with `dry_run=false`.
 ## Relationships — Trends pipeline
 
 - Every event needs at least two **gated sources** from different sites; the story's numbers and
-  subjects must appear in their texts.
+  subjects must appear in their texts (the first 6,000 characters of each, the part Claude saw).
+- An event dated more than 3 days before the run's UTC date, or after it, is skipped as a stale
+  event; a **gated source** whose lead or page date is more than 7 days before the run fails the
+  sources gate.
+- `--max-stories` that is not a positive integer is reported and exits 2.
 - A **follow-up story** links the earlier story, which must be in the **story index**.
 - A card is uploaded only after a dry publish settles the slug, so a slug collision never
   overwrites another story's card.

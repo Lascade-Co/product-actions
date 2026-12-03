@@ -2,11 +2,11 @@
 import copy
 import posixpath
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from urllib.parse import parse_qsl, urlsplit
 
 from tr_site import form_encode
-from tr_writer import LINK, registrable_domain
+from tr_writer import LINK, SOURCE_CHARS, registrable_domain
 
 TITLE_MAX = 60
 SUMMARY_MAX = 160
@@ -151,7 +151,11 @@ def _gate_style(d) -> str | None:
     return "style: " + "; ".join(dict.fromkeys(hits))[:300] if hits else None
 
 
-def _gate_sources(sources, event) -> str | None:
+def _today(now) -> date:
+    return now.astimezone(timezone.utc).date() if isinstance(now, datetime) else now
+
+
+def _gate_sources(sources, event, now, lead_dates) -> str | None:
     if len(sources) < 2:
         return f"sources: need at least 2 sources, got {len(sources)}"
     bad = [s.url for s in sources if not s.ok]
@@ -166,12 +170,20 @@ def _gate_sources(sources, event) -> str | None:
         pub = _day(s.published)
         if pub and abs((pub - ev).days) > SOURCE_WINDOW_DAYS:
             return f"sources: {s.url} published {s.published}, more than {SOURCE_WINDOW_DAYS} days from the event"
+    today = _today(now)
+    leads = list(lead_dates or [])
+    for i, s in enumerate(sources):
+        for raw in (leads[i] if i < len(leads) else None, s.published):
+            known = _day(raw)
+            if known and (today - known).days > SOURCE_WINDOW_DAYS:
+                return (f"sources: stale source ({raw[:10]}), more than {SOURCE_WINDOW_DAYS} days before the run: "
+                        f"{s.url}")
     return None
 
 
 def _gate_facts(d, sources) -> tuple[list[str], list[dict]]:
     fails = []
-    src_texts = [s.text or "" for s in sources]
+    src_texts = [(s.text or "")[:SOURCE_CHARS] for s in sources]  # only what the writer was shown
     known = set().union(*(_numbers(t) for t in src_texts)) if src_texts else set()
     prose = " ".join(_plain(t) for _, t in _texts(d))
     missing = sorted(n for n in _numbers(prose) if n not in known)
@@ -194,6 +206,8 @@ def _gate_links(d, index, related_texts) -> str | None:
     for p in d["paragraphs"]:
         for m in LINK.finditer(p):
             anchor, url = m.group(1), m.group(2)
+            if not anchor.strip():
+                return f"links: empty anchor for {url[:80]}"
             slug = url[len(SITE_TREND):] if url.startswith(SITE_TREND) else ""
             if not SLUG_RE.match(slug):
                 return f"links: only {SITE_TREND}<slug> links are allowed, got {url[:80]}"
@@ -233,14 +247,16 @@ def _gate_repeat(d, sources, index, subjects, event) -> str | None:
     return None
 
 
-def check_story(draft, *, sources, index, related_texts, event_date):
+def check_story(draft, *, sources, index, related_texts, event_date, now, lead_dates=None):
+    """`now` is the run's time (gate 3 fails a source dated more than 7 days before it); `lead_dates`
+    are the news leads' dates in source order (None where unknown)."""
     d = copy.deepcopy(draft)
     failures = []
     if len(d["title"]) > TITLE_MAX:
         failures.append(f"title: {len(d['title'])} characters, limit {TITLE_MAX}")
     if len(d["summary"]) > SUMMARY_MAX:
         failures.append(f"summary: {len(d['summary'])} characters, limit {SUMMARY_MAX}")
-    for g in (_gate_style(d), _gate_sources(sources, event_date)):
+    for g in (_gate_style(d), _gate_sources(sources, event_date, now, lead_dates)):
         if g:
             failures.append(g)
     fact_fails, kept = _gate_facts(d, sources)

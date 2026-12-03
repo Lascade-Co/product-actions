@@ -1,4 +1,5 @@
 import copy
+from datetime import datetime, timezone
 
 import tr_gates
 from tr_gates import check_story
@@ -15,6 +16,7 @@ def src(url="https://a.com/news/1", text=TEXT_A, published="2026-12-03", ok=True
 
 SOURCES = [src(), src("https://www.b.co.uk/world/2", TEXT_B, "2026-12-04")]
 EVENT = "2026-12-04"
+NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
 REL_URL = "https://www.marineradar.com/trends/old-story"
 
 
@@ -32,9 +34,9 @@ def draft(**kw):
     return d
 
 
-def run(d=None, sources=SOURCES, index=(), related_texts=None, event=EVENT):
+def run(d=None, sources=SOURCES, index=(), related_texts=None, event=EVENT, now=NOW, lead_dates=None):
     return check_story(d or draft(), sources=sources, index=list(index), related_texts=related_texts or {},
-                       event_date=event)
+                       event_date=event, now=now, lead_dates=lead_dates)
 
 
 def fails(d=None, gate=None, **kw):
@@ -281,3 +283,41 @@ def test_norm_url_site_equivalences():
     assert _same("https://a.com/x/../p/./", "https://a.com/p")
     assert _same("https://B\u00fccher.de/p", "https://xn--bcher-kva.de/p")
     assert not _same("https://a.com/p?b=1&a=2", "https://a.com/p?a=2&b=1")
+
+
+def test_sources_gate_stale_published_date_fails_against_now():
+    # within 7 days of the event, but more than 7 days before the run
+    f = fails(gate="sources", sources=[SOURCES[0], src("https://b.com/x", TEXT_B, "2026-11-26")],
+              event="2026-11-30")
+    assert f and f[0].startswith("sources: stale source")
+    assert "2026-11-26" in f[0]
+    edge = src("https://b.com/x", TEXT_B, "2026-11-27")
+    assert not fails(gate="sources", sources=[SOURCES[0], edge], event="2026-11-30")
+
+
+def test_sources_gate_stale_lead_date_fails_against_now():
+    f = fails(gate="sources", lead_dates=["2026-12-03", "2026-11-26"])
+    assert f and f[0].startswith("sources: stale source") and "2026-11-26" in f[0]
+    assert not fails(gate="sources", lead_dates=["2026-11-27", None])
+    assert not fails(gate="sources", lead_dates=[None, None])
+
+
+def test_sources_gate_undated_source_passes_the_freshness_check():
+    undated = [src(published=None), src("https://www.b.co.uk/world/2", TEXT_B, None)]
+    assert not fails(gate="sources", sources=undated)
+
+
+def test_facts_gate_reads_only_what_claude_saw():
+    far = TEXT_A + " " + "x" * 6000 + " The Aurora carried 4321 tonnes past Port Said."
+    sources = [src(text=far), SOURCES[1]]
+    f = fails(draft(paragraphs=["The Aurora carried 4321 tonnes near the Suez Canal."]), "facts", sources=sources)
+    assert f and "4321" in f[0]
+    f2, cleaned = run(draft(subjects=[{"kind": "keyword", "value": "Aurora"},
+                                      {"kind": "place", "value": "Port Said"}]), sources=sources)
+    assert [s["value"] for s in cleaned["subjects"]] == ["Aurora"]
+
+
+def test_links_gate_rejects_an_empty_anchor():
+    for anchor in ("", "   "):
+        f = fails(linked(anchor=anchor), "links", index=[REL], related_texts={"old-story": "text"})
+        assert f and "empty anchor" in f[0], repr(anchor)

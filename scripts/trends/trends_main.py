@@ -2,8 +2,8 @@
 
 Dry unless --live: a dry run uploads no media, calls the publish endpoint with ?dry=1 and writes each
 story's JSON and card to --out for the sealed preview. Exit 1 only for infrastructure failures (site
-index unreachable, Claude unavailable, every news provider failed); story-level failures are reported
-and the run continues.
+index unreachable, Claude unavailable, every news provider failed) and 2 for a --max-stories that is not a
+positive integer; story-level failures (including stale events) are reported and the run continues.
 """
 import argparse
 import json
@@ -40,6 +40,7 @@ INDEX_DAYS = 30
 RELATED_MAX = 4
 SUBJECTS_MAX = 40  # the site's subjects query limit
 SLUG_MAX = 80
+EVENT_MAX_AGE_DAYS = 3  # an event older than this (or after the run's UTC date) is not news any more
 CHECK_WORKERS = 8
 CARD_W, CARD_H = 1280, 720
 # Claude replies that are unusable for this one story; every other ClaudeError is infrastructure.
@@ -91,6 +92,17 @@ def card_inputs(draft: dict, event_date: str) -> tuple[str, str, str]:
     return title, kicker, date_label(event_date)
 
 
+def stale_event(event_date: str, now: datetime) -> bool:
+    """True when the event is more than EVENT_MAX_AGE_DAYS before the run's UTC date, or after it."""
+    today = now.astimezone(timezone.utc).date()
+    age = (today - date.fromisoformat(event_date)).days
+    return age < 0 or age > EVENT_MAX_AGE_DAYS
+
+
+def positive_int(raw: str) -> int | None:
+    return int(raw) if re.fullmatch(r"[0-9]+", raw or "") and int(raw) > 0 else None
+
+
 def cover_url(slug: str) -> str:
     return f"{CDN}/{slug}/{COVER_NAME}"
 
@@ -129,7 +141,7 @@ def assemble_story(draft, event, sources, cover, now, *, slug=None) -> dict:
         "publishedAt": iso_z(now),
         "eventDate": event["event_date"],
         "category": CATEGORY,
-        "contentHtml": to_html(draft["paragraphs"], cover, title, related=[r["slug"] for r in candidates]),
+        "contentHtml": to_html(draft["paragraphs"], related=[r["slug"] for r in candidates]),
         "cover16": {"url": cover, "alt": title, "width": CARD_W, "height": CARD_H},
         "cover1": None,
         "source": {"name": first["outlet"], "url": first["url"]},
@@ -260,7 +272,8 @@ class Run:
             self.report.skip(label, f"writer: Claude reply unusable ({e.reason})")
             return
         failures, clean = check_story(draft, sources=sources, index=self.index, related_texts=texts,
-                                      event_date=ev["event_date"])
+                                      event_date=ev["event_date"], now=self.now,
+                                      lead_dates=[lead.date for lead, _ in pairs])
         if failures:
             print(f"[trends] skipped '{draft['title']}': {'; '.join(failures)}")
             self.report.skip(draft["title"], "; ".join(failures))
@@ -321,7 +334,7 @@ class Run:
                            "sourceUrls": [n["url"] for n in story["newsSources"]]})
 
 
-def _run(args, env, session, generate, now, report: Report) -> None:
+def _run(args, env, session, generate, now, report: Report, max_stories: int) -> None:
     secret = env.get("TRENDS_PUBLISH_SECRET") or ""
     if not secret:
         raise Infra("TRENDS_PUBLISH_SECRET is not set")
@@ -343,12 +356,16 @@ def _run(args, env, session, generate, now, report: Report) -> None:
         return
     by_url = {lead.url: (lead, res) for lead, res in gated}
     try:
-        events = select([lead for lead, _ in gated], run.index, args.max_stories, generate=generate)
+        events = select([lead for lead, _ in gated], run.index, max_stories, generate=generate)
     except ValueError as e:
         report.skip("event selection", f"malformed model output: {e}")
         return
     print(f"[trends] {len(events)} events selected")
     for ev in events:
+        if stale_event(ev["event_date"], now):
+            print(f"[trends] skip: stale event ({ev['event_date']})")
+            report.skip(ev.get("why") or "event", f"stale event ({ev['event_date']})")
+            continue
         try:
             run.event(ev, by_url)
         except (ClaudeError, Infra):
@@ -373,7 +390,7 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--live", action="store_true", help="publish for real (default: dry run)")
     p.add_argument("--dry-run", action="store_true", help="force a dry run (wins over --live)")
-    p.add_argument("--max-stories", type=int, default=4)
+    p.add_argument("--max-stories", default="4", help="a positive integer (default 4)")
     p.add_argument("--out", default="out")
     p.add_argument("--topics", default=str(TOPICS))
     args = p.parse_args(argv)
@@ -382,10 +399,16 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
     dry = args.dry_run or not args.live
     Path(args.out).mkdir(parents=True, exist_ok=True)
     report = Report(dry=dry)
-    print(f"[trends] {'DRY RUN' if dry else 'LIVE'} run, at most {args.max_stories} stories")
+    max_stories = positive_int(args.max_stories)
+    if max_stories is None:
+        report.fatal = "--max-stories must be a positive integer"
+        print(f"[trends] run failed: {report.fatal}")
+        _deliver(report, env, send or telegram_send)
+        return 2
+    print(f"[trends] {'DRY RUN' if dry else 'LIVE'} run, at most {max_stories} stories")
     code = 0
     try:
-        _run(args, env, session or requests.Session(), generate or claude_api.generate_json, now, report)
+        _run(args, env, session or requests.Session(), generate or claude_api.generate_json, now, report, max_stories)
     except Infra as e:
         report.fatal, code = str(e), 1
     except ClaudeError as e:
