@@ -1,5 +1,6 @@
 import copy
 
+import tr_gates
 from tr_gates import check_story
 from tr_links import LinkResult
 
@@ -257,3 +258,26 @@ def test_repeat_with_undated_shared_subject_counts():
 def test_empty_domains_do_not_count():
     s = [src("https://a.com/news/1"), src("not a url")]
     assert fails(sources=s, gate="sources")
+
+
+def _same(a, b):
+    return tr_gates._norm_url(a) == tr_gates._norm_url(b)
+
+
+def test_norm_url_bad_port_fails_closed():
+    d = draft()
+    s = src("http://a.com:abc/x")
+    f, _ = run(d, sources=[s, SOURCES[1]], index=[idx_story(subjects=[], sourceUrls=["http://a.com:abc/x"])])
+    assert any(x.startswith("repeat: ") for x in f)
+    f, _ = run(d, sources=[s, SOURCES[1]], index=[idx_story(subjects=[], sourceUrls=["https://a.com/x"])])
+    assert not any(x.startswith("repeat: ") for x in f)
+
+
+def test_norm_url_site_equivalences():
+    assert _same("https://a.com:443/p", "http://a.com:80/p")
+    assert not _same("https://a.com:8080/p", "https://a.com/p")
+    assert _same("https://a.com/p?q=b%20c", "https://a.com/p?q=b+c")
+    assert _same("https://a.com/p?a", "https://a.com/p?a=")
+    assert _same("https://a.com/x/../p/./", "https://a.com/p")
+    assert _same("https://B\u00fccher.de/p", "https://xn--bcher-kva.de/p")
+    assert not _same("https://a.com/p?b=1&a=2", "https://a.com/p?a=2&b=1")

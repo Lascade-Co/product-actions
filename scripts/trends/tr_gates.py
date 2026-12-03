@@ -1,9 +1,11 @@
 """Deterministic story gates for the Trends pipeline. Failures read `<gate>: <reason>`."""
 import copy
+import posixpath
 import re
 from datetime import date
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
+from tr_site import form_encode
 from tr_writer import LINK, registrable_domain
 
 TITLE_MAX = 60
@@ -95,21 +97,30 @@ def _url_value(u) -> str:
 
 
 def _norm_url(u: str) -> str:
-    """Scheme ignored, host lowercased without www., no fragment or tracking params, no trailing slash."""
-    u = (u or "").strip()
+    """Scheme ignored, host IDNA-lowercased without www. or default port, dot-segments resolved, query
+    canonicalised (form-encoded, tracking params and fragment dropped), no trailing slash.
+    An unparseable URL becomes a sentinel that only matches an identical raw string."""
+    raw = (u or "").strip()
     try:
-        parts = urlsplit(u)
+        parts = urlsplit(raw)
         host = (parts.hostname or "").lower()
+        port = parts.port
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
     except ValueError:
-        return u.rstrip("/")
+        return "\0raw:" + raw
     if host.startswith("www."):
         host = host[4:]
-    if parts.port:
-        host += f":{parts.port}"
-    kept = [q for q in parts.query.split("&")
-            if q and not re.match(r"(utm_[^=]*|fbclid|gclid)(=|$)", q, re.I)]
-    query = "?" + "&".join(kept) if kept else ""
-    return f"{host}{parts.path.rstrip('/')}{query}"
+    try:
+        host = host.encode("idna").decode()
+    except UnicodeError:
+        pass
+    if port and port not in (80, 443):
+        host += f":{port}"
+    path = posixpath.normpath(parts.path) if parts.path else ""
+    path = "" if path in (".", "/") else path.rstrip("/")
+    kept = [(k, v) for k, v in pairs if not re.match(r"(utm_.*|fbclid|gclid)$", k, re.I)]
+    query = "?" + form_encode(kept) if kept else ""
+    return f"{host}{path}{query}"
 
 
 def _plain(t: str) -> str:
