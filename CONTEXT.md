@@ -286,6 +286,52 @@ _Avoid_: transcript digest, SalesIQ report.
 - A **chat summary** reads one sheet tab per product and combines saved and newly summarised chats.
 
 
+## Language — Trends pipeline
+
+The scheduled job (`.github/workflows/trends-pipeline.yml`, every 6 hours) that writes and publishes
+**Trends stories** to www.marineradar.com: find news → link-check every lead → Claude selects events
+→ Claude writes each story → deterministic gates → headline card → signed publish → one Telegram
+report. Terms below are marineradar's (its `CONTEXT.md`); this repo only produces the stories.
+
+**Trends story**:
+One news article in marineradar's **Trends** section, with the outlets it's based on, the vessels
+and places it is about (its subjects) and its social copy. Stored by marineradar, published here
+through the signed `POST /api/trends/stories`.
+_Avoid_: post, blog post (those are Hub terms).
+
+**Story index**:
+marineradar's list of published **Trends stories** with their subjects and source URLs, read here
+through the signed `GET /api/trends/stories` (last 30 days). It drives event selection and the
+repeat gate, and a source URL already in it can't ground a new story (the site answers
+`409 duplicate-source`).
+
+**Follow-up story**:
+A new **Trends story** about a further development of an earlier one, which it links to. A
+published story is never edited; each development gets its own story.
+
+**Lead**:
+One news item a provider (Gemini, OpenAI, ScrapeCreators) returned for a topic in
+`data/trends_topics.json`, dated within the last 48 hours.
+
+**Gated source**:
+A **lead** whose page passed the link check (live article, not a search page, a social host or a
+redirect wrapper). Only gated sources reach Claude's writer and the story's `newsSources`.
+
+**Dry run**:
+The default. Posts with `?dry=1`, uploads no card, and keeps each story's JSON and card as the
+sealed artifact `trends-preview`. A run is live only when the repository variable `TRENDS_LIVE`
+is `true` and it is scheduled, or dispatched with `dry_run=false`.
+
+## Relationships — Trends pipeline
+
+- Every event needs at least two **gated sources** from different sites; the story's numbers and
+  subjects must appear in their texts.
+- A **follow-up story** links the earlier story, which must be in the **story index**.
+- A card is uploaded only after a dry publish settles the slug, so a slug collision never
+  overwrites another story's card.
+- Only an unreachable **story index**, an unavailable Claude or every provider failing makes a red
+  run; a skipped or failed story is reported and the run continues.
+
 ## Example dialogue
 
 > **Dev:** "How do I keep a noisy repo out of the email?"

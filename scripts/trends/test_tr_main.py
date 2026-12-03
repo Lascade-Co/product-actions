@@ -1,0 +1,448 @@
+"""Trends orchestrator: every external call is faked (site, news, links, Claude, card, Telegram)."""
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+import yaml
+
+import trends_main
+import tr_report
+from claude_api import ClaudeError
+from tr_links import LinkResult
+from tr_news import Lead
+from tr_testkit import Resp
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+FIXTURE = json.loads((HERE / "fixtures" / "tr_story_valid.json").read_text())
+NOW = datetime(2026, 12, 4, 12, 20, tzinfo=timezone.utc)
+ENV = {
+    "TRENDS_PUBLISH_SECRET": "site-secret", "MARINERADAR_SITE_ORIGIN": "https://www.marineradar.com",
+    "GEMINI_API_KEY": "g", "OPEN_AI_KEY": "o", "SCRAPECREATORS_API_KEY": "s",
+    "TELEGRAM_BOT_TOKEN": "bot-token", "TELEGRAM_CHAT_ID": "-100",
+}
+WEBP = b"RIFF\x00\x00\x00\x00WEBPfake"
+TEXT_A = ("Iranian forces seized the tanker Talara in the Strait of Hormuz on Wednesday. "
+          "The crew of 21 is safe, officials said. ") * 4
+TEXT_B = ("Panama Canal officials paused transits after a bulk carrier ran aground near Gatun. "
+          "Traffic for 12 ships was held. ") * 4
+
+
+def lead(url, outlet, title="Headline"):
+    return Lead(url=url, title=title, outlet=outlet, date="2026-12-03", provider="gemini", topic="ship seized")
+
+
+LEADS = [
+    lead("https://gcaptain.com/news/tanker-seized", "gcaptain.com", "Tanker seized"),
+    lead("https://www.reuters.com/world/tanker-talara-seized", "reuters.com", "Talara seized"),
+    lead("https://maritime-executive.com/article/canal-grounding", "maritime-executive.com", "Canal grounding"),
+    lead("https://splash247.com/bulker-aground-panama", "", "Bulker aground"),
+]
+TEXTS = {LEADS[0].url: TEXT_A, LEADS[1].url: TEXT_A, LEADS[2].url: TEXT_B, LEADS[3].url: TEXT_B}
+
+DRAFT_A = {
+    "title": "Tanker Talara seized in the Strait of Hormuz",
+    "summary": "Iranian forces seized the tanker Talara in the Strait of Hormuz, gCaptain and Reuters report.",
+    "paragraphs": ["gCaptain reports that Iranian forces seized the tanker Talara on Wednesday.",
+                   "Reuters says the crew of 21 is safe."],
+    "subjects": [{"kind": "place", "value": "Strait of Hormuz"}, {"kind": "keyword", "value": "Talara"}],
+    "social": {"x": "Tanker Talara seized near Hormuz.", "instagram": "Talara seized.", "forum": "Talara seized."},
+    "follow_up_of": None,
+}
+DRAFT_B = {
+    "title": "Bulk carrier aground near Gatun halts Panama Canal",
+    "summary": "A bulk carrier ran aground near Gatun and Panama Canal transits paused.",
+    "paragraphs": ["Maritime Executive reports a bulk carrier ran aground near Gatun.",
+                   "Splash says traffic for 12 ships was held."],
+    "subjects": [{"kind": "place", "value": "Gatun"}],
+    "social": {"x": "Panama Canal transits paused.", "instagram": "Canal paused.", "forum": "Canal paused."},
+    "follow_up_of": None,
+}
+
+
+class FakeSite:
+    """SiteClient session: routes by method and path; records every call."""
+
+    def __init__(self, index=None, index_status=200, dry=None, live=None, media=None, related=None, pages=None):
+        self.index_rows = index or []
+        self.index_status = index_status
+        self.dry = list(dry or [])
+        self.live = list(live or [])
+        self.media = media
+        self.related = related or []
+        self.pages = pages or {}
+        self.calls = []
+
+    @staticmethod
+    def _next(queue, default):
+        if not queue:
+            return default
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url, kw))
+        path = url.split("://", 1)[1].split("/", 1)[1]
+        if method == "GET" and path.startswith("api/trends/stories?"):
+            if self.index_status != 200:
+                return Resp(self.index_status)
+            if "subjects=" in path:
+                return Resp(200, {"stories": self.related})
+            return Resp(200, {"stories": self.index_rows})
+        if method == "POST" and path.startswith("api/trends/stories?dry=1"):
+            return self._next(self.dry, Resp(200, {"ok": True, "would": "created"}))
+        if method == "POST" and path == "api/trends/stories":
+            return self._next(self.live, Resp(201, {"slug": "x", "url": "/trends/x"}))
+        if method == "POST" and path.startswith("api/trends/media?"):
+            if self.media is not None:
+                return self.media
+            slug = path.split("slug=", 1)[1].split("&", 1)[0]
+            return Resp(201, {"url": f"https://cdn.marineradar.com/marineradar/trends/{slug}/cover.webp"})
+        if method == "GET" and path.startswith("trends/"):
+            slug = path[len("trends/"):]
+            if slug in self.pages:
+                return Resp(200, text=f"<html><body><article>{self.pages[slug]}</article></body></html>")
+            return Resp(404)
+        raise AssertionError(f"unexpected {method} {url}")
+
+    def posts(self, frag):
+        return [c for c in self.calls if c[0] == "POST" and frag in c[1]]
+
+    def bodies(self, frag):
+        return [json.loads(c[2]["data"]) for c in self.posts(frag)]
+
+
+def gen(events, drafts=(DRAFT_A, DRAFT_B), seen=None):
+    """Claude stub: selection returns `events`; writing returns the draft whose source URL is in the prompt."""
+    def generate(prompt):
+        if seen is not None:
+            seen.append(prompt)
+        if prompt.startswith("You choose"):
+            return {"stories": events}
+        if "gcaptain.com" in prompt:
+            return json.loads(json.dumps(drafts[0]))
+        return json.loads(json.dumps(drafts[1]))
+    return generate
+
+
+EVENT_A = {"lead_ids": [1, 2], "event_date": "2026-12-03", "follow_up_of": None, "why": "seizure"}
+EVENT_B = {"lead_ids": [3, 4], "event_date": "2026-12-03", "follow_up_of": None, "why": "grounding"}
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    state = {"leads": LEADS, "failed": [], "sent": [], "cards": []}
+
+    def fake_find_news(session, topics, now, keys):
+        assert topics and keys == {"gemini": "g", "openai": "o", "scrapecreators": "s"}
+        return [Lead(**vars(l)) for l in state["leads"]], list(state["failed"])
+
+    def fake_check_url(session, url, *, source):
+        assert source is True
+        final = state.get("finals", {}).get(url, url)
+        return LinkResult(url, final, 200, True, "HTTP 200", TEXTS.get(url, TEXT_A), "2026-12-03")
+
+    def fake_card(title, kicker, date_label):
+        state["cards"].append((title, kicker, date_label))
+        return WEBP
+
+    monkeypatch.setattr(trends_main, "find_news", fake_find_news)
+    monkeypatch.setattr(trends_main, "check_url", fake_check_url)
+    monkeypatch.setattr(trends_main, "render_card", fake_card)
+
+    def run(site, generate, argv=(), env=None, send=None):
+        def default_send(token, chat_id, text, parse_mode=None):
+            state["sent"].append((token, chat_id, text, parse_mode))
+        return trends_main.main(["--out", str(tmp_path / "out"), *argv], session=site, generate=generate,
+                                send=send or default_send, now=NOW, environ=env or ENV)
+
+    state["run"] = run
+    state["out"] = tmp_path / "out"
+    return state
+
+
+# ---- story shape ---------------------------------------------------------
+
+def _shape(v):
+    if isinstance(v, dict):
+        return {k: _shape(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_shape(v[0])] if v else []
+    return type(v).__name__
+
+
+def test_assemble_story_matches_the_valid_fixture_shape():
+    sources = [{"url": LEADS[0].url, "title": "Tanker seized", "outlet": "gcaptain.com"},
+               {"url": LEADS[1].url, "title": "Talara seized", "outlet": "reuters.com"}]
+    event = {"event_date": "2026-12-03", "related": [{"slug": "older-story", "title": "Older"}]}
+    draft = dict(DRAFT_A, paragraphs=["See [the earlier story](https://www.marineradar.com/trends/older-story).",
+                                      "Reuters says the crew of 21 is safe."])
+    cover = "https://cdn.marineradar.com/marineradar/trends/tanker-talara-seized-in-the-strait-of-hormuz/cover.webp"
+    story = trends_main.assemble_story(draft, event, sources, cover, NOW)
+    assert list(story) == list(FIXTURE)
+    assert _shape(story) == _shape(FIXTURE)
+    assert story["slug"] == "tanker-talara-seized-in-the-strait-of-hormuz"
+    assert story["category"] == "marine-news"
+    assert story["publishedAt"] == "2026-12-04T12:20:00Z"
+    assert story["eventDate"] == "2026-12-03"
+    assert story["source"] == {"name": "gcaptain.com", "url": LEADS[0].url}
+    assert story["newsSources"] == sources
+    assert story["cover16"] == {"url": cover, "alt": DRAFT_A["title"], "width": 1280, "height": 720}
+    assert story["related"] == [{"slug": "older-story", "title": "Older"}]
+    assert story["subjects"] == [{"kind": "place", "value": "strait of hormuz"}, {"kind": "keyword", "value": "talara"}]
+    for key in ("tracking", "trackingSpec", "backtrack", "vesselMmsi", "track", "cover1"):
+        assert story[key] is None
+    assert story["tracks"] == []
+    html = story["contentHtml"]
+    assert html.startswith("<p>See <a href=\"https://www.marineradar.com/trends/older-story\"")
+    assert f'<figure><img src="{cover}"' in html
+
+
+def test_slug_is_ascii_words_cut_at_a_word_within_80():
+    assert trends_main.make_slug("Tanker 'Talara' seized: Hormuz, again!") == "tanker-talara-seized-hormuz-again"
+    assert trends_main.make_slug("Gdańsk port closure") == "gdansk-port-closure"
+    long = trends_main.make_slug(" ".join(["shipping"] * 20))
+    assert len(long) <= 80 and long.endswith("shipping") and "--" not in long
+    assert trends_main.make_slug("Порт закрыт", "2026-12-03") == "marine-news-2026-12-03"
+
+
+def test_card_inputs_kicker_and_fallbacks():
+    title, kicker, label = trends_main.card_inputs(DRAFT_A, "2026-12-04")
+    assert (title, kicker, label) == (DRAFT_A["title"], "Strait of Hormuz", "4 Dec 2026")
+    only_kw = dict(DRAFT_A, subjects=[{"kind": "keyword", "value": "Talara"}])
+    assert trends_main.card_inputs(only_kw, "2026-12-04")[1] == "Talara"
+    assert trends_main.card_inputs(dict(DRAFT_A, subjects=[]), "2026-12-04")[1] == "Maritime"
+    cyr = dict(DRAFT_A, title="Танкер задержан")
+    assert trends_main.card_inputs(cyr, "2026-12-04")[0] == DRAFT_A["summary"]
+    assert trends_main.card_inputs(dict(cyr, summary="Танкер"), "2026-12-04")[0] == "Maritime news"
+
+
+# ---- runs ----------------------------------------------------------------
+
+def test_happy_path_publishes_one_story_and_reports_it(world):
+    site = FakeSite()
+    code = world["run"](site, gen([EVENT_A]), argv=["--live"])
+    assert code == 0
+    slug = "tanker-talara-seized-in-the-strait-of-hormuz"
+    assert len(site.posts("/api/trends/media?")) == 1
+    assert f"slug={slug}" in site.posts("/api/trends/media?")[0][1]
+    live = site.bodies("/api/trends/stories")
+    live = [b for b, c in zip(live, site.posts("/api/trends/stories")) if "dry=1" not in c[1]]
+    assert len(live) == 1 and live[0]["slug"] == slug
+    assert live[0]["cover16"]["url"] == f"https://cdn.marineradar.com/marineradar/trends/{slug}/cover.webp"
+    assert [n["outlet"] for n in live[0]["newsSources"]] == ["gcaptain.com", "reuters.com"]
+    assert world["cards"] == [(DRAFT_A["title"], "Strait of Hormuz", "3 Dec 2026")]
+    [(token, chat, text, mode)] = world["sent"]
+    assert (token, chat, mode) == ("bot-token", "-100", "HTML")
+    assert "DRY RUN" not in text
+    assert DRAFT_A["title"] in text and f"https://www.marineradar.com/trends/{slug}" in text
+    assert "gcaptain.com" in text and "reuters.com" in text
+
+
+def test_dry_run_uploads_nothing_and_calls_publish_with_dry(world):
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A])) == 0
+    assert site.posts("/api/trends/media") == []
+    posts = site.posts("/api/trends/stories")
+    assert posts and all("?dry=1" in c[1] for c in posts)
+    slug = "tanker-talara-seized-in-the-strait-of-hormuz"
+    saved = json.loads((world["out"] / f"{slug}.json").read_text())
+    assert saved["cover16"]["url"] == f"https://cdn.marineradar.com/marineradar/trends/{slug}/cover.webp"
+    assert (world["out"] / f"{slug}.webp").read_bytes() == WEBP
+    text = world["sent"][0][2]
+    assert text.startswith("<b>DRY RUN</b>") and DRAFT_A["title"] in text
+
+
+def test_duplicate_source_409_is_reported_and_the_run_continues(world):
+    site = FakeSite(dry=[Resp(409, {"reason": "duplicate-source"}), Resp(200, {"ok": True, "would": "created"})])
+    code = world["run"](site, gen([EVENT_A, EVENT_B]), argv=["--live"])
+    assert code == 0
+    live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
+    assert [b["title"] for b in live] == [DRAFT_B["title"]]
+    assert len(site.posts("/api/trends/media")) == 1, "the skipped story uploads no card"
+    text = world["sent"][0][2]
+    assert "duplicate-source" in text and DRAFT_A["title"] in text and DRAFT_B["title"] in text
+
+
+def test_duplicate_slug_retries_once_with_the_event_date(world):
+    site = FakeSite(dry=[Resp(409, {"reason": "duplicate-slug"}), Resp(200, {"ok": True, "would": "created"})])
+    assert world["run"](site, gen([EVENT_A]), argv=["--live"]) == 0
+    slug = "tanker-talara-seized-in-the-strait-of-hormuz-2026-12-03"
+    dry = site.bodies("/api/trends/stories?dry=1")
+    assert [b["slug"] for b in dry] == ["tanker-talara-seized-in-the-strait-of-hormuz", slug]
+    assert f"slug={slug}" in site.posts("/api/trends/media?")[0][1]
+    live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
+    assert live[0]["slug"] == slug and f"/{slug}/cover.webp" in live[0]["contentHtml"]
+
+
+def test_second_duplicate_slug_is_skipped(world):
+    site = FakeSite(dry=[Resp(409, {"reason": "duplicate-slug"})])
+    assert world["run"](site, gen([EVENT_A]), argv=["--live"]) == 0
+    assert len(site.posts("/api/trends/stories?dry=1")) == 2
+    assert site.posts("/api/trends/media") == []
+    assert "duplicate-slug" in world["sent"][0][2]
+
+
+def test_site_index_unreachable_reports_and_exits_1_without_publishing(world):
+    site = FakeSite(index_status=503)
+    seen = []
+    assert world["run"](site, gen([EVENT_A], seen=seen), argv=["--live"]) == 1
+    assert [c for c in site.calls if c[0] == "POST"] == []
+    assert seen == []
+    text = world["sent"][0][2]
+    assert "index" in text.lower() and "503" in text
+
+
+def test_story_post_500_after_upload_is_reported_as_failed(world):
+    site = FakeSite(live=[Resp(500)])
+    assert world["run"](site, gen([EVENT_A, EVENT_B]), argv=["--live"]) == 0
+    assert len(site.posts("/api/trends/media")) == 2
+    assert len([c for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]) == 2
+    text = world["sent"][0][2]
+    assert "failed" in text.lower() and "500" in text
+
+
+def test_zero_events_sends_the_no_story_line(world):
+    site = FakeSite()
+    assert world["run"](site, gen([])) == 0
+    assert site.posts("/api/trends/stories") == []
+    assert "No new qualifying story this run." in world["sent"][0][2]
+
+
+def test_claude_unavailable_reports_and_exits_1(world):
+    def generate(prompt):
+        raise ClaudeError("overloaded")
+    site = FakeSite()
+    assert world["run"](site, generate, argv=["--live"]) == 1
+    assert [c for c in site.calls if c[0] == "POST"] == []
+    assert "Claude" in world["sent"][0][2]
+
+
+def test_every_news_provider_failed_exits_1(world):
+    world["leads"] = []
+    world["failed"] = ["gemini", "openai", "scrapecreators: no key"]
+    assert world["run"](FakeSite(), gen([EVENT_A])) == 1
+    text = world["sent"][0][2]
+    assert "gemini" in text and "openai" in text
+
+
+def test_one_failed_provider_is_named_and_the_run_continues(world):
+    world["failed"] = ["openai"]
+    assert world["run"](FakeSite(), gen([EVENT_A])) == 0
+    text = world["sent"][0][2]
+    assert "openai" in text and DRAFT_A["title"] in text
+
+
+def test_gate_failure_skips_the_story_with_its_reason(world):
+    bad = dict(DRAFT_A, paragraphs=["gCaptain reports 99 crew were detained."])
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A], drafts=(bad, DRAFT_B))) == 0
+    assert site.posts("/api/trends/stories") == []
+    assert "facts: number not in any source: 99" in world["sent"][0][2]
+
+
+def test_wrapper_final_urls_are_never_sources(world):
+    world["finals"] = {LEADS[1].url: "https://news.google.com/articles/abc"}
+    seen = []
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A], seen=seen)) == 0
+    select_prompt = next(p for p in seen if p.startswith("You choose"))
+    assert "news.google.com" not in select_prompt and "Talara seized" not in select_prompt
+    for story in site.bodies("/api/trends/stories"):
+        assert all("news.google.com" not in n["url"] and "reuters" not in n["url"] for n in story["newsSources"])
+
+
+def test_empty_outlet_falls_back_to_the_final_host(world):
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_B])) == 0
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert [n["outlet"] for n in story["newsSources"]] == ["maritime-executive.com", "splash247.com"]
+
+
+def test_follow_up_story_is_related_linked_and_its_text_fetched(world):
+    older = {"slug": "talara-detained-near-hormuz", "title": "Talara detained near Hormuz",
+             "publishedAt": "2026-11-20T08:00:00Z", "eventDate": "2026-11-20",
+             "subjects": [{"kind": "keyword", "value": "talara"}], "sourceUrls": ["https://example.com/old"]}
+    site = FakeSite(index=[older], related=[{k: older[k] for k in ("slug", "title", "publishedAt")}],
+                    pages={older["slug"]: "Talara was detained near Hormuz in November."})
+    draft = dict(DRAFT_A, paragraphs=[
+        "gCaptain reports Iranian forces seized the tanker Talara again, after it was "
+        "[detained near Hormuz](https://www.marineradar.com/trends/talara-detained-near-hormuz).",
+        "Reuters says the crew of 21 is safe."])
+    seen = []
+    event = dict(EVENT_A, follow_up_of=older["slug"])
+    assert world["run"](site, gen([event], drafts=(draft, DRAFT_B), seen=seen)) == 0
+    write_prompt = next(p for p in seen if p.startswith("You write"))
+    assert "follow_up_of: talara-detained-near-hormuz" in write_prompt
+    assert 'slug="talara-detained-near-hormuz"' in write_prompt
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert story["related"] == [{"slug": older["slug"], "title": older["title"]}]
+    assert 'href="https://www.marineradar.com/trends/talara-detained-near-hormuz"' in story["contentHtml"]
+    assert any(c[1].endswith("/trends/talara-detained-near-hormuz") for c in site.calls if c[0] == "GET")
+
+
+def test_telegram_failure_does_not_change_the_exit_code(world):
+    def boom(*a, **kw):
+        raise RuntimeError("telegram down")
+    assert world["run"](FakeSite(), gen([EVENT_A]), send=boom) == 0
+    assert world["run"](FakeSite(index_status=500), gen([EVENT_A]), send=boom) == 1
+
+
+def test_secrets_never_reach_stdout(world, capsys):
+    world["run"](FakeSite(), gen([EVENT_A]), argv=["--live"])
+    world["run"](FakeSite(index_status=500), gen([EVENT_A]))
+    out = capsys.readouterr()
+    for name in ("TRENDS_PUBLISH_SECRET", "TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY"):
+        assert ENV[name] not in out.out + out.err
+
+
+# ---- report --------------------------------------------------------------
+
+def test_report_escapes_and_caps_at_telegram_limit():
+    rep = tr_report.Report(dry=False)
+    rep.skip("A <b> & c", "facts: x < y")
+    for i in range(200):
+        rep.fail(f"Story {i} " + "x" * 50, "publish: site returned 500")
+    text = rep.render()
+    assert "A &lt;b&gt; &amp; c" in text and "x &lt; y" in text
+    assert len(text) <= 4096
+
+
+# ---- workflow ------------------------------------------------------------
+
+def test_workflow_contract():
+    path = ROOT / ".github" / "workflows" / "trends-pipeline.yml"
+    text = path.read_text()
+    wf = yaml.load(text, Loader=yaml.BaseLoader)
+    assert wf["on"]["schedule"] == [{"cron": "20 */6 * * *"}]
+    inputs = wf["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["dry_run"]["type"] == "boolean" and inputs["dry_run"]["default"] == "true"
+    assert inputs["max_stories"]["default"] == "4"
+    assert wf["concurrency"] == {"group": "trends-pipeline", "cancel-in-progress": "false"}
+    assert wf["permissions"] == {"contents": "read"}
+    job = wf["jobs"]["publish"]
+    assert list(wf["jobs"]) == ["publish"]
+    assert job["environment"] == "production" and job["timeout-minutes"] == "40"
+    assert job["env"]["LIVE"] == ("${{ vars.TRENDS_LIVE == 'true' && (github.event_name == 'schedule' || "
+                                  "(github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) }}")
+    steps = job["steps"]
+    assert steps[0]["uses"] == "Lascade-Co/actions/actions/seal@seal-v1"
+    assert steps[-1] == {"if": "always()", "uses": "Lascade-Co/actions/actions/seal-upload@seal-v1"}
+    infisical = next(s for s in steps if s.get("uses", "").startswith("Infisical/secrets-action"))
+    assert infisical["uses"] == "Infisical/secrets-action@v1.0.16"
+    assert {k: infisical["with"][k] for k in ("project-slug", "env-slug", "secret-path", "export-type")} == {
+        "project-slug": "marine-web", "env-slug": "prod", "secret-path": "/trends-pipeline", "export-type": "env"}
+    names = [s.get("uses") or s.get("name") for s in steps]
+    assert names.index("./.github/actions/fetch-ai") > names.index("Infisical/secrets-action@v1.0.16")
+    run = next(s for s in steps if "trends_main.py" in s.get("run", ""))
+    assert run["env"]["CLAUDE_API_KEY"] == "${{ secrets.CLAUDE_API_KEY }}"
+    assert run["env"]["PYTHONPATH"] == "scripts/common:scripts/ai:scripts/trends"
+    assert '"$LIVE" = "true"' in run["run"] and "--live" in run["run"]
+    upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact"))
+    assert upload["with"]["name"] == "trends-preview" and upload["with"]["retention-days"] == "7"
+    assert "env.LIVE != 'true'" in upload["if"]
+    assert "seal-pack --allow-empty trends-preview out" in steps[steps.index(upload) - 1]["run"]
+    checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout"))
+    assert checkout["with"]["persist-credentials"] == "false"
+    sparse = checkout["with"]["sparse-checkout"].split()
+    assert {"data", "scripts/common", "scripts/trends", "requirements.txt", ".github/actions/fetch-ai"} <= set(sparse)

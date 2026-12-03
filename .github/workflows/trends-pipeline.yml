@@ -1,0 +1,119 @@
+name: Trends Pipeline
+
+# Finds fresh maritime news, has Claude write Trends stories, gates them, renders a headline card
+# and publishes to www.marineradar.com through the signed Trends API. One Telegram report per run.
+# Dry unless the repository variable TRENDS_LIVE is 'true' and the run is scheduled, or dispatched
+# with dry_run=false. A dry run posts with ?dry=1, uploads no media and keeps the stories and cards
+# as the sealed artifact trends-preview.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Validate and preview only (no upload, no publish); live also needs TRENDS_LIVE=true
+        type: boolean
+        default: true
+      max_stories:
+        description: At most this many stories this run
+        default: '4'
+  schedule:
+    - cron: '20 */6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trends-pipeline
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: "seal-bash-e {0}"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 40
+    env:
+      LIVE: ${{ vars.TRENDS_LIVE == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)) }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Check out scripts
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            data
+            scripts/common
+            scripts/trends
+            requirements.txt
+            .github/actions/fetch-ai
+
+      - name: Install dependencies
+        run: pip install --quiet -r requirements.txt
+
+      - name: Import secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.16
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: marine-web
+          env-slug: prod
+          domain: ${{ secrets.INFISICAL_DOMAIN }}
+          secret-path: /trends-pipeline
+          export-type: env
+
+      # The imported values reach this job's environment; mask each one (line by line) before any
+      # later step could print it. The site origin is public and stays unmasked.
+      - name: Mask imported secrets
+        run: |
+          python3 - <<'PY'
+          import os
+          for name in ("TRENDS_PUBLISH_SECRET", "GEMINI_API_KEY", "OPEN_AI_KEY", "SCRAPECREATORS_API_KEY",
+                       "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+              value = os.environ.get(name) or ""
+              for part in {value.strip(), *(p.strip() for p in value.splitlines())}:
+                  if part:
+                      print("::add-mask::" + part.replace("%", "%25"))
+          PY
+
+      - uses: ./.github/actions/fetch-ai
+
+      - name: Run the Trends pipeline
+        id: run
+        env:
+          CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+          PYTHONPATH: scripts/common:scripts/ai:scripts/trends
+          MAX_STORIES: ${{ inputs.max_stories || '4' }}
+        run: |
+          ARGS=(--max-stories "$MAX_STORIES" --out out)
+          if [ "$LIVE" = "true" ]; then ARGS+=(--live); fi
+          python3 scripts/trends/trends_main.py "${ARGS[@]}"
+
+      - name: Seal the dry-run preview
+        id: pack_preview
+        if: ${{ !cancelled() && env.LIVE != 'true' }}
+        run: seal-pack --allow-empty trends-preview out
+
+      - name: Upload the dry-run preview
+        if: ${{ !cancelled() && env.LIVE != 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: trends-preview
+          path: ${{ runner.temp }}/seal/art/trends-preview/
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
+
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
