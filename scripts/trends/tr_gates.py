@@ -1,6 +1,8 @@
 """Deterministic story gates for the Trends pipeline. Failures read `<gate>: <reason>`."""
+import copy
 import re
 from datetime import date
+from urllib.parse import urlsplit
 
 from tr_writer import LINK, registrable_domain
 
@@ -32,7 +34,7 @@ HARD_PHRASES = [
     "in today's world", "when it comes to", "at the end of the day",
     "i hope this helps", "here's the", "certainly,", "as an ai",
 ]
-WORD_RE = re.compile(r"(?<![\w-])(" + "|".join(re.escape(w) for w in BANNED_WORDS) + r")(?![\w-])", re.I)
+WORD_RE = re.compile(r"(?<!\w)(" + "|".join(re.escape(w) for w in BANNED_WORDS) + r")(?!\w)", re.I)
 PHRASE_RE = re.compile("(" + "|".join(re.escape(p) for p in HARD_PHRASES) + ")", re.I)
 TRAILING_ING = re.compile(
     r",\s+(highlighting|underscoring|marking|showcasing|reflecting|demonstrating|signalling|signaling|"
@@ -93,7 +95,26 @@ def _url_value(u) -> str:
 
 
 def _norm_url(u: str) -> str:
-    return (u or "").strip().rstrip("/")
+    """Scheme ignored, host lowercased without www., no fragment or tracking params, no trailing slash."""
+    u = (u or "").strip()
+    try:
+        parts = urlsplit(u)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return u.rstrip("/")
+    if host.startswith("www."):
+        host = host[4:]
+    if parts.port:
+        host += f":{parts.port}"
+    kept = [q for q in parts.query.split("&")
+            if q and not re.match(r"(utm_[^=]*|fbclid|gclid)(=|$)", q, re.I)]
+    query = "?" + "&".join(kept) if kept else ""
+    return f"{host}{parts.path.rstrip('/')}{query}"
+
+
+def _plain(t: str) -> str:
+    """Markdown links reduced to their anchor text."""
+    return LINK.sub(lambda m: m.group(1), t)
 
 
 def _texts(d) -> list[tuple[str, str]]:
@@ -105,7 +126,8 @@ def _texts(d) -> list[tuple[str, str]]:
 
 def _gate_style(d) -> str | None:
     hits = []
-    for where, t in _texts(d):
+    for where, raw in _texts(d):
+        t = _plain(raw)
         for m in WORD_RE.finditer(t):
             hits.append(f'banned word "{m.group(1).lower()}" in {where}')
         for m in PHRASE_RE.finditer(t):
@@ -124,12 +146,14 @@ def _gate_sources(sources, event) -> str | None:
     bad = [s.url for s in sources if not s.ok]
     if bad:
         return f"sources: not ok: {bad[0]}"
-    if len({registrable_domain(s.final_url or s.url) for s in sources}) < 2:
+    if len({registrable_domain(s.final_url or s.url) for s in sources} - {""}) < 2:
         return "sources: need at least 2 different domains"
     ev = _day(event)
+    if not ev:
+        return "sources: invalid event_date"
     for s in sources:
         pub = _day(s.published)
-        if pub and ev and abs((pub - ev).days) > SOURCE_WINDOW_DAYS:
+        if pub and abs((pub - ev).days) > SOURCE_WINDOW_DAYS:
             return f"sources: {s.url} published {s.published}, more than {SOURCE_WINDOW_DAYS} days from the event"
     return None
 
@@ -138,7 +162,7 @@ def _gate_facts(d, sources) -> tuple[list[str], list[dict]]:
     fails = []
     src_texts = [s.text or "" for s in sources]
     known = set().union(*(_numbers(t) for t in src_texts)) if src_texts else set()
-    prose = " ".join([d["title"], d["summary"]] + [LINK.sub(lambda m: m.group(1), p) for p in d["paragraphs"]])
+    prose = " ".join(_plain(t) for _, t in _texts(d))
     missing = sorted(n for n in _numbers(prose) if n not in known)
     if missing:
         fails.append(f"facts: number not in any source: {', '.join(missing[:5])}")
@@ -193,13 +217,13 @@ def _gate_repeat(d, sources, index, subjects, event) -> str | None:
             continue
         when = _day(row.get("eventDate")) or _day(row.get("publishedAt"))
         shared = mine & _index_subjects(row)
-        if shared and when and ev and abs((when - ev).days) <= REPEAT_WINDOW_DAYS:
+        if shared and (not when or not ev or abs((when - ev).days) <= REPEAT_WINDOW_DAYS):
             return f'repeat: {row.get("slug", "?")} covers "{sorted(shared)[0]}" within {REPEAT_WINDOW_DAYS} days'
     return None
 
 
 def check_story(draft, *, sources, index, related_texts, event_date):
-    d = dict(draft)
+    d = copy.deepcopy(draft)
     failures = []
     if len(d["title"]) > TITLE_MAX:
         failures.append(f"title: {len(d['title'])} characters, limit {TITLE_MAX}")

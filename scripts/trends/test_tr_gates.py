@@ -215,3 +215,45 @@ def test_repeat_gate_needs_shared_subject_and_allows_declared_follow_up():
 def test_repeat_gate_compares_cleaned_subjects():
     d = draft(subjects=[{"kind": "place", "value": "Suez Canal"}, {"kind": "place", "value": "Rotterdam"}])
     assert fails(d, "repeat", index=[idx_story(subjects=["rotterdam"])]) == []
+
+
+def test_social_numbers_are_checked():
+    assert fails(draft(social={"x": "Seized 777 tonnes", "instagram": "ok", "forum": "ok"}), "facts")
+    assert not fails(draft(social={"x": "Seized 1200 tonnes", "instagram": "ok", "forum": "ok"}), "facts")
+
+
+def test_repeat_gate_url_variants():
+    for u in ("http://a.com/news/1", "https://www.a.com/news/1", "https://A.com/news/1/",
+              "https://a.com/news/1#top", "https://a.com/news/1?utm_source=x&fbclid=2&gclid=3"):
+        assert fails(gate="repeat", index=[idx_story(subjects=[], sourceUrls=[u])]), u
+    assert not fails(gate="repeat", index=[idx_story(subjects=[], sourceUrls=["https://a.com/news/1?id=5"])])
+    assert not fails(gate="repeat", index=[idx_story(subjects=[], sourceUrls=["https://a.com/news/12"])])
+
+
+def test_repeat_gate_query_order_kept_and_final_url_match():
+    s = LinkResult("https://short.com/x", "http://www.a.com/news/1?utm_medium=m", 200, True, "", TEXT_A, "2026-12-03")
+    assert fails(sources=[s, SOURCES[1]], gate="repeat", index=[idx_story(subjects=[], sourceUrls=["https://a.com/news/1"])])
+    s2 = src("https://a.com/p?a=1&b=2")
+    assert fails(sources=[s2, SOURCES[1]], gate="repeat",
+                 index=[idx_story(subjects=[], sourceUrls=["https://www.a.com/p?a=1&utm_x=1&b=2"])])
+    assert not fails(sources=[s2, SOURCES[1]], gate="repeat",
+                     index=[idx_story(subjects=[], sourceUrls=["https://a.com/p?b=2&a=1"])])
+
+
+def test_style_hyphen_boundary_and_link_urls():
+    assert fails(draft(paragraphs=["A non-comprehensive list."]), "style")
+    d = draft(paragraphs=["See [earlier](https://www.marineradar.com/trends/robust-seizure) for the Aurora."])
+    assert not fails(d, "style")
+
+
+def test_invalid_event_date_fails_closed():
+    assert fails(gate="sources", event="soon") == ["sources: invalid event_date"]
+
+
+def test_repeat_with_undated_shared_subject_counts():
+    assert fails(gate="repeat", index=[idx_story(eventDate=None, publishedAt=None)])
+
+
+def test_empty_domains_do_not_count():
+    s = [src("https://a.com/news/1"), src("not a url")]
+    assert fails(sources=s, gate="sources")
