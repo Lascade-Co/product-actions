@@ -164,4 +164,4 @@ def test_page_wrapped_in_form_is_not_near_empty(monkeypatch):
     html = f"<html><body><form><p>{BODY}</p></form></body></html>"
     r = check({"news.example.com": Resp(200, text=html)}, monkeypatch=monkeypatch)
     assert r.ok and not r.blocked
-    assert r.text == ""  # returned text keeps the stronger chrome stripping
+    assert r.text.startswith("The tanker was seized")  # short chrome-stripped text falls back to light-stripped

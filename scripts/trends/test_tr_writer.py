@@ -173,3 +173,13 @@ def test_source_cannot_close_its_block():
 def test_to_html_rejects_protocol_relative_cover():
     with pytest.raises(ValueError):
         to_html(["a"], "//evil.com/x.webp", "a")
+
+
+def test_injection_note_names_related_block():
+    assert "<related>" in tr_writer.INJECTION_NOTE
+
+
+def test_select_why_is_optional():
+    out = select(LEADS, [], 2, generate=stub({"stories": [
+        {"lead_ids": [1, 2], "event_date": "2026-12-04", "follow_up_of": None}]}))
+    assert out[0]["why"] == ""

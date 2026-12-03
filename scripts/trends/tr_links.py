@@ -299,6 +299,8 @@ def check_url(session, url: str, *, source: bool) -> LinkResult:
             if len(check_text) < 200:
                 return res(False, f"HTTP {status} with a near-empty body (bot wall?)", current, status,
                            blocked=True)
+            if len(text) < 200 and len(check_text) > len(text):
+                text = check_text  # e.g. the whole article sits inside a <form>
             return res(True, f"HTTP {status}", current, status, text[:TEXT_LIMIT], _published(html))
         return res(False, f"HTTP {status} (blocked to automated fetch, not confirmed dead)", current, status,
                    blocked=True)
