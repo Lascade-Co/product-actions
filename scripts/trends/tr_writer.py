@@ -26,6 +26,9 @@ WRITE_RULES = """Rules:
 - List every vessel and place the story is about as subjects. Vessel names are kind "keyword"; places are kind "place".
 - Internal links are markdown [anchor](https://www.marineradar.com/trends/<slug>) and may point only at the slugs listed under related stories."""
 
+RELATED_LINK_RULE = ("\n- Link at least one of the related stories below where it is relevant to this story; "
+                     "use the exact URL https://www.marineradar.com/trends/<slug>")
+
 
 def registrable_domain(url: str) -> str:
     host = (urlparse(url).hostname or "").lower().rstrip(".")
@@ -136,7 +139,7 @@ def write(event, sources, related, generate=generate_json, outlets=None):
 Event date: {ed if _real_date(ed) else 'unknown'}
 follow_up_of: {_esc(fu) if fu else 'null'}
 
-{WRITE_RULES}
+{WRITE_RULES}{RELATED_LINK_RULE if related else ""}
 
 Related stories (slugs you may link):
 <related>

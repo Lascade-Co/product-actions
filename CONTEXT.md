@@ -319,8 +319,9 @@ redirect wrapper). Only gated sources reach Claude's writer and the story's `new
 
 **Dry run**:
 The default. Posts with `?dry=1`, uploads no card, and keeps each story's JSON and card as the
-sealed artifact `trends-preview`. A run is live only when the repository variable `TRENDS_LIVE`
-is `true` and it is scheduled, or dispatched with `dry_run=false`.
+sealed artifact `trends-preview`. While the repository variable `TRENDS_LIVE` is not `true`, every
+run is dry, scheduled or dispatched. Once it is `true`, scheduled runs are live and a dispatched run
+is live only with `dry_run=false`.
 
 ## Relationships — Trends pipeline
 

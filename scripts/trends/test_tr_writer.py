@@ -183,3 +183,15 @@ def test_select_why_is_optional():
     out = select(LEADS, [], 2, generate=stub({"stories": [
         {"lead_ids": [1, 2], "event_date": "2026-12-04", "follow_up_of": None}]}))
     assert out[0]["why"] == ""
+
+
+def test_write_requires_a_related_link_only_when_related_stories_are_given():
+    rule = ("Link at least one of the related stories below where it is relevant to this story; "
+            "use the exact URL https://www.marineradar.com/trends/<slug>")
+    sources = [src("https://a.com/1", "a"), src("https://b.com/2", "b")]
+    with_related = stub(dict(GOOD))
+    write(story([1, 2]), sources, [{"slug": "old", "title": "Old tale"}], generate=with_related)
+    assert rule in with_related.calls[0]
+    without = stub(dict(GOOD, paragraphs=["One.", "Two."]))
+    write(story([1, 2]), sources, [], generate=without)
+    assert rule not in without.calls[0]

@@ -18,9 +18,10 @@ ROOT = HERE.parents[1]
 FIXTURE = json.loads((HERE / "fixtures" / "tr_story_valid.json").read_text())
 NOW = datetime(2026, 12, 4, 12, 20, tzinfo=timezone.utc)
 ENV = {
-    "TRENDS_PUBLISH_SECRET": "site-secret", "MARINERADAR_SITE_ORIGIN": "https://www.marineradar.com",
-    "GEMINI_API_KEY": "g", "OPEN_AI_KEY": "o", "SCRAPECREATORS_API_KEY": "s",
-    "TELEGRAM_BOT_TOKEN": "bot-token", "TELEGRAM_CHAT_ID": "-100",
+    "TRENDS_PUBLISH_SECRET": "SENTINEL-site-secret-7f3a9c", "MARINERADAR_SITE_ORIGIN": "https://www.marineradar.com",
+    "GEMINI_API_KEY": "SENTINEL-gemini-key-41b2", "OPEN_AI_KEY": "SENTINEL-openai-key-9d0e",
+    "SCRAPECREATORS_API_KEY": "SENTINEL-scrapecreators-key-5c7a",
+    "TELEGRAM_BOT_TOKEN": "SENTINEL-bot-token-2e8f", "TELEGRAM_CHAT_ID": "-100",
 }
 WEBP = b"RIFF\x00\x00\x00\x00WEBPfake"
 TEXT_A = ("Iranian forces seized the tanker Talara in the Strait of Hormuz on Wednesday. "
@@ -134,7 +135,8 @@ def world(monkeypatch, tmp_path):
     state = {"leads": LEADS, "failed": [], "sent": [], "cards": []}
 
     def fake_find_news(session, topics, now, keys):
-        assert topics and keys == {"gemini": "g", "openai": "o", "scrapecreators": "s"}
+        assert topics and keys == {"gemini": ENV["GEMINI_API_KEY"], "openai": ENV["OPEN_AI_KEY"],
+                                   "scrapecreators": ENV["SCRAPECREATORS_API_KEY"]}
         return [Lead(**vars(l)) for l in state["leads"]], list(state["failed"])
 
     def fake_check_url(session, url, *, source):
@@ -178,6 +180,7 @@ def test_assemble_story_matches_the_valid_fixture_shape():
     draft = dict(DRAFT_A, paragraphs=["See [the earlier story](https://www.marineradar.com/trends/older-story).",
                                       "Reuters says the crew of 21 is safe."])
     cover = "https://cdn.marineradar.com/marineradar/trends/tanker-talara-seized-in-the-strait-of-hormuz/cover.webp"
+    event["related"].append({"slug": "not-linked", "title": "Not linked"})
     story = trends_main.assemble_story(draft, event, sources, cover, NOW)
     assert list(story) == list(FIXTURE)
     assert _shape(story) == _shape(FIXTURE)
@@ -203,7 +206,15 @@ def test_slug_is_ascii_words_cut_at_a_word_within_80():
     assert trends_main.make_slug("Gdańsk port closure") == "gdansk-port-closure"
     long = trends_main.make_slug(" ".join(["shipping"] * 20))
     assert len(long) <= 80 and long.endswith("shipping") and "--" not in long
-    assert trends_main.make_slug("Порт закрыт", "2026-12-03") == "marine-news-2026-12-03"
+    assert trends_main.make_slug("Порт закрыт") == "marine-news"
+    room = trends_main.make_slug(" ".join(["shipping"] * 20), reserve=len("-2026-12-03"))
+    assert len(room + "-2026-12-03") <= 80 and room.endswith("shipping")
+
+
+def test_retry_slug_stays_within_80_and_never_doubles_the_date():
+    assert trends_main.retry_slug("Порт закрыт", "2026-12-03") == "marine-news-2026-12-03"
+    long = trends_main.retry_slug(" ".join(["shipping"] * 20), "2026-12-03")
+    assert len(long) <= 80 and long.endswith("shipping-2026-12-03")
 
 
 def test_card_inputs_kicker_and_fallbacks():
@@ -233,7 +244,7 @@ def test_happy_path_publishes_one_story_and_reports_it(world):
     assert [n["outlet"] for n in live[0]["newsSources"]] == ["gcaptain.com", "reuters.com"]
     assert world["cards"] == [(DRAFT_A["title"], "Strait of Hormuz", "3 Dec 2026")]
     [(token, chat, text, mode)] = world["sent"]
-    assert (token, chat, mode) == ("bot-token", "-100", "HTML")
+    assert (token, chat, mode) == (ENV["TELEGRAM_BOT_TOKEN"], "-100", "HTML")
     assert "DRY RUN" not in text
     assert DRAFT_A["title"] in text and f"https://www.marineradar.com/trends/{slug}" in text
     assert "gcaptain.com" in text and "reuters.com" in text
@@ -309,6 +320,74 @@ def test_unexpected_story_error_is_reported_and_the_run_continues(world, monkeyp
     live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
     assert [b["title"] for b in live] == [DRAFT_B["title"]]
     assert "internal error: OSError" in world["sent"][0][2]
+
+
+OLDER = {"slug": "talara-detained-near-hormuz", "title": "Talara detained near Hormuz",
+         "publishedAt": "2026-11-20T08:00:00Z", "eventDate": "2026-11-20",
+         "subjects": [{"kind": "keyword", "value": "talara"}], "sourceUrls": ["https://example.com/old"]}
+OLDER_TEXT = "Talara was detained near Hormuz in November."
+
+
+def _related_site():
+    return FakeSite(index=[OLDER], related=[{k: OLDER[k] for k in ("slug", "title", "publishedAt")}],
+                    pages={OLDER["slug"]: OLDER_TEXT})
+
+
+def test_related_story_linked_publishes_with_only_linked_related(world):
+    draft = dict(DRAFT_A, paragraphs=[
+        "gCaptain reports Iranian forces seized the tanker Talara, which was "
+        "[detained near Hormuz](https://www.marineradar.com/trends/talara-detained-near-hormuz) before.",
+        "Reuters says the crew of 21 is safe."])
+    site = _related_site()
+    seen = []
+    assert world["run"](site, gen([EVENT_A], drafts=(draft, DRAFT_B), seen=seen)) == 0
+    assert "Link at least one of the related stories" in next(p for p in seen if p.startswith("You write"))
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert story["related"] == [{"slug": OLDER["slug"], "title": OLDER["title"]}]
+
+
+def test_related_story_not_linked_is_skipped_by_the_links_gate(world):
+    site = _related_site()
+    assert world["run"](site, gen([EVENT_A])) == 0
+    assert site.posts("/api/trends/stories") == []
+    assert "links: no internal link" in world["sent"][0][2]
+
+
+@pytest.mark.parametrize("reason", ["invalid-json", "incomplete-response:max_tokens", "empty-response"])
+def test_malformed_claude_reply_skips_the_story_and_the_run_continues(world, reason):
+    def generate(prompt):
+        if prompt.startswith("You write") and "gcaptain.com" in prompt:
+            raise ClaudeError(reason)
+        return gen([EVENT_A, EVENT_B])(prompt)
+    site = FakeSite()
+    assert world["run"](site, generate, argv=["--live"]) == 0
+    live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
+    assert [b["title"] for b in live] == [DRAFT_B["title"]]
+    assert f"writer: Claude reply unusable ({reason})" in world["sent"][0][2]
+
+
+@pytest.mark.parametrize("reason", ["auth", "rate-limit", "timeout", "request-failed:overloaded",
+                                    "sdk-unavailable", "cli-failed"])
+def test_claude_infrastructure_errors_in_writing_are_fatal(world, reason):
+    def generate(prompt):
+        if prompt.startswith("You write"):
+            raise ClaudeError(reason)
+        return gen([EVENT_A])(prompt)
+    site = FakeSite()
+    assert world["run"](site, generate, argv=["--live"]) == 1
+    assert [c for c in site.calls if c[0] == "POST"] == []
+    assert f"Claude unavailable ({reason})" in world["sent"][0][2]
+
+
+def test_unexpected_error_outside_a_story_reports_and_exits_1(world, monkeypatch, capsys):
+    def boom(session, topics, now, keys):
+        raise RuntimeError("https://secret.example/?key=SENTINEL-leak")
+    monkeypatch.setattr(trends_main, "find_news", boom)
+    assert world["run"](FakeSite(), gen([EVENT_A])) == 1
+    text = world["sent"][0][2]
+    assert "internal error: RuntimeError" in text and "SENTINEL-leak" not in text
+    out = capsys.readouterr()
+    assert "SENTINEL-leak" not in out.out + out.err
 
 
 def test_site_index_unreachable_reports_and_exits_1_without_publishing(world):
@@ -420,8 +499,10 @@ def test_secrets_never_reach_stdout(world, capsys):
     world["run"](FakeSite(), gen([EVENT_A]), argv=["--live"])
     world["run"](FakeSite(index_status=500), gen([EVENT_A]))
     out = capsys.readouterr()
-    for name in ("TRENDS_PUBLISH_SECRET", "TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY"):
+    for name in ("TRENDS_PUBLISH_SECRET", "TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "OPEN_AI_KEY",
+                 "SCRAPECREATORS_API_KEY"):
         assert ENV[name] not in out.out + out.err
+    assert "SENTINEL" not in out.out + out.err
 
 
 # ---- report --------------------------------------------------------------
@@ -470,6 +551,9 @@ def test_workflow_contract():
     assert upload["with"]["name"] == "trends-preview" and upload["with"]["retention-days"] == "7"
     assert "env.LIVE != 'true'" in upload["if"]
     assert "seal-pack --allow-empty trends-preview out" in steps[steps.index(upload) - 1]["run"]
+    mask = next(s for s in steps if s.get("name") == "Mask imported secrets")
+    assert "TELEGRAM_CHAT_ID" not in mask["run"] and "TRENDS_PUBLISH_SECRET" in mask["run"]
+    assert '"\\n" not in part and "\\r" not in part' in mask["run"]
     checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout"))
     assert checkout["with"]["persist-credentials"] == "false"
     sparse = checkout["with"]["sparse-checkout"].split()

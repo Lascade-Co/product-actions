@@ -2,9 +2,10 @@ name: Trends Pipeline
 
 # Finds fresh maritime news, has Claude write Trends stories, gates them, renders a headline card
 # and publishes to www.marineradar.com through the signed Trends API. One Telegram report per run.
-# Dry unless the repository variable TRENDS_LIVE is 'true' and the run is scheduled, or dispatched
-# with dry_run=false. A dry run posts with ?dry=1, uploads no media and keeps the stories and cards
-# as the sealed artifact trends-preview.
+# Every run is dry while the repository variable TRENDS_LIVE is not 'true', scheduled or dispatched.
+# With TRENDS_LIVE 'true', a scheduled run is live and a dispatched run is live only with
+# dry_run=false. A dry run posts with ?dry=1, uploads no media and keeps the stories and cards as the
+# sealed artifact trends-preview.
 
 on:
   workflow_dispatch:
@@ -73,17 +74,19 @@ jobs:
           secret-path: /trends-pipeline
           export-type: env
 
-      # The imported values reach this job's environment; mask each one (line by line) before any
-      # later step could print it. The site origin is public and stays unmasked.
+      # Mask the private imported values (each line too) before any later step could print them.
+      # The Infisical action also masks every value it imports, so MARINERADAR_SITE_ORIGIN and
+      # TELEGRAM_CHAT_ID (public) read as *** in the logs as well.
       - name: Mask imported secrets
         run: |
           python3 - <<'PY'
           import os
           for name in ("TRENDS_PUBLISH_SECRET", "GEMINI_API_KEY", "OPEN_AI_KEY", "SCRAPECREATORS_API_KEY",
-                       "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+                       "TELEGRAM_BOT_TOKEN"):
               value = os.environ.get(name) or ""
+              # Workflow commands cannot carry a raw CR or LF, so mask each line on its own.
               for part in {value.strip(), *(p.strip() for p in value.splitlines())}:
-                  if part:
+                  if part and "\n" not in part and "\r" not in part:
                       print("::add-mask::" + part.replace("%", "%25"))
           PY
 

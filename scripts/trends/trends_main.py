@@ -28,7 +28,7 @@ from tr_links import WRAPPER_HOSTS, check_url
 from tr_news import PROVIDERS, find_news
 from tr_report import Report
 from tr_site import SiteClient, SiteError
-from tr_writer import select, to_html, write
+from tr_writer import LINK, SITE_TREND, select, to_html, write
 
 ROOT = Path(__file__).resolve().parents[2]
 TOPICS = ROOT / "data" / "trends_topics.json"
@@ -42,6 +42,8 @@ SUBJECTS_MAX = 40  # the site's subjects query limit
 SLUG_MAX = 80
 CHECK_WORKERS = 8
 CARD_W, CARD_H = 1280, 720
+# Claude replies that are unusable for this one story; every other ClaudeError is infrastructure.
+MALFORMED_REPLY = ("invalid-json", "incomplete-response", "empty-response")
 
 
 class Infra(Exception):
@@ -54,19 +56,23 @@ def iso_z(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def make_slug(title: str, event_date: str | None = None) -> str:
-    """Lowercase ASCII words of the title joined by '-', at most 80 characters, cut at a word."""
+def make_slug(title: str, *, reserve: int = 0) -> str:
+    """Lowercase ASCII words of the title joined by '-', at most 80 - `reserve` characters, cut at a word."""
     ascii_text = unicodedata.normalize("NFKD", title or "").encode("ascii", "ignore").decode().lower()
     words = re.findall(r"[a-z0-9]+", ascii_text.replace("'", ""))
     slug = ""
     for w in words:
         nxt = f"{slug}-{w}" if slug else w
-        if len(nxt) > SLUG_MAX:
+        if len(nxt) > SLUG_MAX - reserve:
             break
         slug = nxt
-    if not slug:
-        slug = f"marine-news-{event_date}" if event_date else "marine-news"
-    return slug
+    return slug or "marine-news"
+
+
+def retry_slug(title: str, event_date: str) -> str:
+    """The one retry after a duplicate slug: the base slug, shortened at a word to leave room, plus the date."""
+    suffix = f"-{event_date}"
+    return make_slug(title, reserve=len(suffix)) + suffix
 
 
 def date_label(event_date: str) -> str:
@@ -98,15 +104,23 @@ def _subjects(draft: dict) -> list[dict]:
     return out
 
 
-def assemble_story(draft, event, sources, cover_url, now, *, slug=None) -> dict:
+def _linked_slugs(paragraphs) -> set[str]:
+    return {m.group(2)[len(SITE_TREND):] for p in paragraphs for m in LINK.finditer(p)
+            if m.group(2).startswith(SITE_TREND)}
+
+
+def assemble_story(draft, event, sources, cover, now, *, slug=None) -> dict:
     """A TrendStory (marine_radar_blog lib/trendStory.mjs) from a gated draft.
 
     `sources` are the gated news sources as {url, title, outlet}, first one credited as `source`;
-    `event` carries `event_date` and `related` ([{slug, title}] the story may link to).
+    `event` carries `event_date` and `related` ([{slug, title}] the story may link to). The story's
+    `related` keeps only the candidates the paragraphs actually link; `cover` is the card's URL.
     """
-    related = [{"slug": r["slug"], "title": r["title"]} for r in event.get("related") or []]
+    candidates = [{"slug": r["slug"], "title": r["title"]} for r in event.get("related") or []]
+    linked = _linked_slugs(draft["paragraphs"])
+    related = [r for r in candidates if r["slug"] in linked]
     title = draft["title"]
-    slug = slug or make_slug(title, event.get("event_date"))
+    slug = slug or make_slug(title)
     first = sources[0]
     return {
         "slug": slug,
@@ -115,8 +129,8 @@ def assemble_story(draft, event, sources, cover_url, now, *, slug=None) -> dict:
         "publishedAt": iso_z(now),
         "eventDate": event["event_date"],
         "category": CATEGORY,
-        "contentHtml": to_html(draft["paragraphs"], cover_url, title, related=[r["slug"] for r in related]),
-        "cover16": {"url": cover_url, "alt": title, "width": CARD_W, "height": CARD_H},
+        "contentHtml": to_html(draft["paragraphs"], cover, title, related=[r["slug"] for r in candidates]),
+        "cover16": {"url": cover, "alt": title, "width": CARD_W, "height": CARD_H},
         "cover1": None,
         "source": {"name": first["outlet"], "url": first["url"]},
         "social": dict(draft["social"]),
@@ -239,6 +253,12 @@ class Run:
         except ValueError as e:
             self.report.skip(label, f"writer: {e}")
             return
+        except ClaudeError as e:
+            if not e.reason.startswith(MALFORMED_REPLY):
+                raise
+            print(f"[trends] skipped '{label}': Claude reply unusable ({e.reason})")
+            self.report.skip(label, f"writer: Claude reply unusable ({e.reason})")
+            return
         failures, clean = check_story(draft, sources=sources, index=self.index, related_texts=texts,
                                       event_date=ev["event_date"])
         if failures:
@@ -276,8 +296,8 @@ class Run:
     def preflight(self, clean, story_ev, news):
         """Dry publish to settle the slug (one -<eventDate> retry) before any upload, so a live card
         upload never lands on another story's slug. Returns the story, or None when skipped."""
-        base = make_slug(clean["title"], story_ev["event_date"])
-        for attempt, slug in enumerate((base, f"{base}-{story_ev['event_date']}")):
+        slugs = (make_slug(clean["title"]), retry_slug(clean["title"], story_ev["event_date"]))
+        for attempt, slug in enumerate(slugs):
             story = assemble_story(clean, story_ev, news, cover_url(slug), self.now, slug=slug)
             try:
                 status, data = self.client.publish(story, dry=True)
@@ -333,8 +353,8 @@ def _run(args, env, session, generate, now, report: Report) -> None:
             run.event(ev, by_url)
         except (ClaudeError, Infra):
             raise
-        except Exception as e:  # one broken story must not stop the others
-            traceback.print_exc()
+        except Exception as e:  # one broken story must not stop the others; frames only, never the message
+            print(f"[trends] internal error: {type(e).__name__}\n" + "".join(traceback.format_tb(e.__traceback__)))
             report.fail(ev.get("why") or "event", f"internal error: {type(e).__name__}")
 
 
@@ -370,6 +390,8 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
         report.fatal, code = str(e), 1
     except ClaudeError as e:
         report.fatal, code = f"Claude unavailable ({e.reason})", 1
+    except Exception as e:  # never print the message: it may hold a URL
+        report.fatal, code = f"internal error: {type(e).__name__}", 1
     if code:
         print(f"[trends] run failed: {report.fatal}")
     _deliver(report, env, send or telegram_send)
