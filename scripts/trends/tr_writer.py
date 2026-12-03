@@ -1,6 +1,7 @@
 """Claude event selection and story writing for the Trends pipeline."""
 import html
 import re
+from datetime import datetime
 from urllib.parse import urlparse
 
 from claude_api import generate_json
@@ -8,6 +9,7 @@ from claude_api import generate_json
 SOURCE_CHARS = 6000
 SITE_TREND = "https://www.marineradar.com/trends/"
 SECOND_LEVEL = {"co", "com", "org", "net", "gov", "ac"}
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SUBJECT_KINDS = {"place", "keyword"}
 
 INJECTION_NOTE = (
@@ -48,13 +50,23 @@ def _is_str_list(v) -> bool:
 
 
 def _fence(text) -> str:
-    """Truncate and stop the text closing its own block."""
-    return re.sub(r"<(/?)(source|lead)", r"<\1 \2", (text or "")[:SOURCE_CHARS], flags=re.I)
+    """Truncate, then escape so the text cannot open or close a block."""
+    return (text or "")[:SOURCE_CHARS].replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _real_date(v) -> bool:
+    if not isinstance(v, str) or not DATE_RE.match(v):
+        return False
+    try:
+        datetime.strptime(v, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
 
 
 def select(leads, index, max_stories, generate=generate_json):
     lead_blocks = "\n".join(
-        f'<lead id="{i}" url="{_esc(l.url)}" date="{_esc(l.date or "")}" outlet="{_esc(l.outlet)}">'
+        f'<lead id="{i}" date="{_esc(l.date or "")}" outlet="{_esc(l.outlet)}">'
         f"{_esc(l.title)}</lead>" for i, l in enumerate(leads, 1))
     covered = "\n".join(
         f"- slug {e.get('slug', '')}: {e.get('title', '')} (eventDate {e.get('eventDate', '')}; subjects: "
@@ -63,7 +75,7 @@ def select(leads, index, max_stories, generate=generate_json):
 {INJECTION_NOTE}
 
 Group the leads below into events (several outlets reporting the same event). Pick at most {max_stories} events,
-each needing at least 2 leads from different outlets (different websites). Use only lead urls exactly as given.
+each needing at least 2 leads from different outlets (different websites). Refer to leads only by their id number.
 Skip events already covered in the last 30 days (list below) unless there is a new development; for such a
 development set "follow_up_of" to the slug of the earlier story, otherwise null.
 
@@ -73,19 +85,20 @@ Already covered:
 Leads:
 {lead_blocks}
 
-Reply with a single JSON object: {{"stories":[{{"lead_urls":["..."],"event_date":"YYYY-MM-DD","follow_up_of":null,"why":"..."}}]}}"""
+Reply with a single JSON object: {{"stories":[{{"lead_ids":[1,2],"event_date":"YYYY-MM-DD","follow_up_of":null,"why":"..."}}]}}"""
     data = generate(prompt)
     stories = data.get("stories") if isinstance(data, dict) else None
     if not isinstance(stories, list):
         raise ValueError("stories must be a list")
-    known = {l.url for l in leads}
+    seen: set[str] = set()
     slugs = {e.get("slug") for e in index}
     out = []
     for s in stories:
         if not isinstance(s, dict):
             raise ValueError("stories must contain objects")
-        if not _is_str_list(s.get("lead_urls")):
-            raise ValueError("lead_urls must be a list of strings")
+        ids = s.get("lead_ids")
+        if not isinstance(ids, list) or not all(isinstance(x, int) and not isinstance(x, bool) for x in ids):
+            raise ValueError("lead_ids must be a list of integers")
         if not isinstance(s.get("event_date"), str):
             raise ValueError("event_date must be a string")
         fu = s.get("follow_up_of")
@@ -93,37 +106,48 @@ Reply with a single JSON object: {{"stories":[{{"lead_urls":["..."],"event_date"
             raise ValueError("follow_up_of must be a string or null")
         if not isinstance(s.get("why"), str):
             raise ValueError("why must be a string")
-        urls = list(dict.fromkeys(u for u in s["lead_urls"] if u in known))
-        if len({registrable_domain(u) for u in urls}) < 2:
+        urls = list(dict.fromkeys(leads[i - 1].url for i in ids if 1 <= i <= len(leads)))
+        domains = {registrable_domain(u) for u in urls} - {""}
+        if len(domains) < 2 or not _real_date(s["event_date"]) or seen & set(urls):
             continue
+        seen.update(urls)
         out.append({"lead_urls": urls, "event_date": s["event_date"],
                     "follow_up_of": fu if fu in slugs else None, "why": s["why"]})
     return out[:max_stories]
 
 
-def write(event, sources, related, generate=generate_json):
-    src_blocks = "\n".join(
-        f'<source id="{i}" url="{_esc(s.final_url or s.url)}">{_fence(s.text)}</source>'
-        for i, s in enumerate(sources, 1))
-    rel = "\n".join(f"- slug {r.get('slug', '')}: {r.get('title', '')}" for r in related) or "(none)"
+def write(event, sources, related, generate=generate_json, outlets=None):
+    outlets = outlets or {}
+
+    def block(i, s):
+        u = s.final_url or s.url
+        o = outlets.get(u) or outlets.get(s.url) or ""
+        return (f'<source id="{i}" url="{_esc(u)}" outlet="{_esc(o)}">{_fence(s.text)}</source>')
+
+    src_blocks = "\n".join(block(i, s) for i, s in enumerate(sources, 1))
+    rel = "\n".join(f'<story slug="{_esc(r.get("slug", ""))}">{_esc(r.get("title", ""))}</story>'
+                    for r in related) or "(none)"
+    fu = event.get("follow_up_of")
+    ed = event.get("event_date")
     prompt = f"""You write a short news story for the MarineRadar Trends page.
 {INJECTION_NOTE}
 
-Event date: {event.get('event_date', '')}
-follow_up_of: {event.get('follow_up_of') or 'null'}
-Why it matters: {event.get('why', '')}
+Event date: {ed if _real_date(ed) else 'unknown'}
+follow_up_of: {_esc(fu) if fu else 'null'}
 
 {WRITE_RULES}
 
 Related stories (slugs you may link):
+<related>
 {rel}
+</related>
 
 Sources:
 {src_blocks}
 
 Reply with a single JSON object with exactly these keys: "title" (string), "summary" (string), "paragraphs" (list of strings),
 "subjects" (list of {{"kind":"place"|"keyword","value":string}}), "social" ({{"x":string,"instagram":string,"forum":string}}),
-"follow_up_of" (slug or null)."""
+"follow_up_of" (the same value as given above)."""
     data = generate(prompt)
     if not isinstance(data, dict):
         raise ValueError("output must be an object")
@@ -140,9 +164,10 @@ Reply with a single JSON object with exactly these keys: "title" (string), "summ
     social = data.get("social")
     if not isinstance(social, dict) or not all(isinstance(social.get(k), str) for k in ("x", "instagram", "forum")):
         raise ValueError("social must have string keys x, instagram, forum")
-    fu = data.get("follow_up_of")
-    if fu is not None and not isinstance(fu, str):
-        raise ValueError("follow_up_of must be a string or null")
+    paras = [p.strip() for p in paras if p.strip()]
+    if not paras:
+        raise ValueError("paragraphs must be a non-empty list of strings")
+    subs = [{"kind": "keyword" if s["kind"] == "vessel" else s["kind"], "value": s["value"]} for s in subs]
     return {
         "title": data["title"].strip(), "summary": data["summary"].strip(), "paragraphs": paras,
         "subjects": [{"kind": s["kind"], "value": s["value"].strip()} for s in subs
@@ -171,7 +196,7 @@ def _paragraph(text: str, related: set[str]) -> str:
 
 
 def to_html(paragraphs, cover_url, cover_alt, related=()):
-    if not (cover_url.startswith("https://") or cover_url.startswith("/")):
+    if not (cover_url.startswith("https://") or cover_url.startswith("/") and not cover_url.startswith("//")):
         raise ValueError("cover_url must be https or root-relative")
     allowed = set(related)
     figure = (f'<figure><img src="{_esc(cover_url)}" alt="{_esc(cover_alt)}" width="1280" height="720">'
