@@ -536,11 +536,13 @@ def test_stale_lead_date_fails_the_sources_gate(world):
     assert "sources: stale source" in world["sent"][0][2]
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "abc", "", "2.5"])
-def test_bad_max_stories_reports_and_exits_2(world, value):
+@pytest.mark.parametrize("argv", [["--max-stories=0"], ["--max-stories=-1"], ["--max-stories=abc"],
+                                  ["--max-stories="], ["--max-stories=2.5"], ["--max-stories=-x"],
+                                  ["--max-stories", "-1"], ["--max-stories", "abc"], ["--max-stories", ""]])
+def test_bad_max_stories_reports_and_exits_2(world, argv):
     site = FakeSite()
     seen = []
-    assert world["run"](site, gen([EVENT_A], seen=seen), argv=[f"--max-stories={value}"]) == 2
+    assert world["run"](site, gen([EVENT_A], seen=seen), argv=argv) == 2
     assert site.calls == [] and seen == []
     text = world["sent"][0][2]
     assert "max-stories" in text and "positive integer" in text
@@ -588,6 +590,8 @@ def test_workflow_contract():
     assert run["env"]["CLAUDE_API_KEY"] == "${{ secrets.CLAUDE_API_KEY }}"
     assert run["env"]["PYTHONPATH"] == "scripts/common:scripts/ai:scripts/trends"
     assert '"$LIVE" = "true"' in run["run"] and "--live" in run["run"]
+    # the = form, so a dash-led input value reaches main()'s own check instead of an argparse exit
+    assert '"--max-stories=$MAX_STORIES"' in run["run"]
     upload = next(s for s in steps if s.get("uses", "").startswith("actions/upload-artifact"))
     assert upload["with"]["name"] == "trends-preview" and upload["with"]["retention-days"] == "7"
     assert "env.LIVE != 'true'" in upload["if"]

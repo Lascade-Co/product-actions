@@ -99,7 +99,7 @@ jobs:
           PYTHONPATH: scripts/common:scripts/ai:scripts/trends
           MAX_STORIES: ${{ inputs.max_stories || '4' }}
         run: |
-          ARGS=(--max-stories "$MAX_STORIES" --out out)
+          ARGS=("--max-stories=$MAX_STORIES" --out out)
           if [ "$LIVE" = "true" ]; then ARGS+=(--live); fi
           python3 scripts/trends/trends_main.py "${ARGS[@]}"
 
