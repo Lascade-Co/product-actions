@@ -4,45 +4,10 @@ import requests
 
 import tr_links
 import tr_news
+from tr_testkit import Fake, Resp
 
 NOW = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
 KEYS = {"gemini": "G-SECRET", "openai": "O-SECRET", "scrapecreators": "S-SECRET"}
-
-
-class Resp:
-    def __init__(self, status=200, payload=None, headers=None, text=""):
-        self.status_code = status
-        self._p = payload if payload is not None else {}
-        self.headers = headers or {}
-        self.text = text
-
-    def json(self):
-        return self._p
-
-
-class Fake:
-    """Routes by URL substring; a value may be a Resp, a list of Resps, or an exception."""
-
-    def __init__(self, routes):
-        self.routes = routes
-        self.calls = []
-
-    def _go(self, method, url, **kw):
-        self.calls.append((method, url, kw))
-        for frag, v in self.routes.items():
-            if frag in url:
-                if isinstance(v, list):
-                    v = v.pop(0) if len(v) > 1 else v[0]
-                if isinstance(v, Exception):
-                    raise v
-                return v
-        return Resp(404)
-
-    def get(self, url, **kw):
-        return self._go("get", url, **kw)
-
-    def post(self, url, **kw):
-        return self._go("post", url, **kw)
 
 
 def gemini(text="2026-12-03 Tanker seized off Oman - Reuters", chunks=None):
@@ -174,3 +139,69 @@ def test_none_answer_gives_no_leads(monkeypatch):
     leads, failed = tr_news.find_news(Fake(routes(g=gemini(text="NONE"), o=Resp(payload={"output": []}),
                                                   s=sc([]))), ["a"], NOW, KEYS)
     assert leads == [] and failed == []
+
+
+def test_wrapper_lead_outlet_is_the_chunk_domain_not_the_wrapper(monkeypatch):
+    no_sleep(monkeypatch)
+    wrapped = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"
+    f = Fake({wrapped: Resp(302, headers={"location": "https://www.reuters.com/world/tanker-seized-1"}),
+              "generativelanguage": gemini(chunks=[{"web": {"uri": wrapped, "title": "reuters.com"}}])})
+    leads, _ = tr_news.find_news(f, ["a"], NOW, {"gemini": "k"})
+    assert leads[0].outlet == "reuters.com" and leads[0].url.startswith("https://www.reuters.com/")
+
+
+def test_wrapper_outlet_recomputed_when_title_is_not_a_domain(monkeypatch):
+    no_sleep(monkeypatch)
+    wrapped = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"
+    f = Fake({wrapped: Resp(302, headers={"location": "https://www.gcaptain.com/x/y"}),
+              "generativelanguage": gemini(chunks=[{"web": {"uri": wrapped, "title": "Some Headline"}}])})
+    leads, _ = tr_news.find_news(f, ["a"], NOW, {"gemini": "k"})
+    assert leads[0].outlet == "gcaptain.com"
+
+
+def test_good_copy_survives_a_stale_duplicate_of_the_same_url(monkeypatch):
+    no_sleep(monkeypatch)
+    url = "https://a.com/b/c"
+    f = Fake(routes(g=gemini(chunks=[]), o=Resp(payload={"output": []}), s=sc([
+        {"url": url, "title": "Seizure", "date": "2026-12-04"},
+        {"url": url, "title": "Seizure", "date": "2026-11-20"}])))
+    leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
+    assert [l.date for l in leads] == ["2026-12-04"]
+
+
+def test_undated_first_copy_does_not_hide_dated_old_duplicate(monkeypatch):
+    no_sleep(monkeypatch)
+    url = "https://a.com/b/c"
+    f = Fake(routes(g=gemini(chunks=[]), o=Resp(payload={"output": []}), s=sc([
+        {"url": url, "title": "Seizure"},
+        {"url": url, "title": "Seizure", "date": "2026-11-20"}])))
+    leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
+    assert leads == []
+
+
+def test_routine_copy_merged_with_newsworthy_copy_is_kept(monkeypatch):
+    no_sleep(monkeypatch)
+    url = "https://a.com/b/c"
+    f = Fake(routes(g=gemini(chunks=[]), o=Resp(payload={"output": []}), s=sc([
+        {"url": url, "title": "MV Star departed, ETA Dubai", "date": "2026-12-04"},
+        {"url": url, "title": "MV Star fire", "date": "2026-12-04"}])))
+    leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
+    assert len(leads) == 1
+
+
+def test_wrappers_not_resolved_for_filtered_leads(monkeypatch):
+    no_sleep(monkeypatch)
+    wrapped = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc"
+    f = Fake({wrapped: Resp(302, headers={"location": "https://x.com/a/b"}),
+              "generativelanguage": gemini(text="2026-11-01 Tanker seized off Oman", chunks=[{"web": {"uri": wrapped, "title": "x.com"}}])})
+    leads, _ = tr_news.find_news(f, ["a"], NOW, {"gemini": "k"})
+    assert leads == [] and not any(wrapped in c[1] for c in f.calls)
+
+
+def test_unexpected_200_shapes_are_provider_failures(monkeypatch):
+    no_sleep(monkeypatch)
+    null = Resp()
+    null._p = None
+    for g in (null, Resp(payload=[]), Resp(payload={"candidates": [None]})):
+        leads, failed = tr_news.find_news(Fake(routes(g=g)), ["a"], NOW, KEYS)
+        assert failed == ["gemini"] and leads

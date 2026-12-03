@@ -74,11 +74,15 @@ def _post_json(session, url, **kw):
     raise ProviderError(last)
 
 
+DOMAIN_LIKE = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}$", re.I)
+
+
 def _outlet(url: str, fallback: str = "") -> str:
-    host = (urlparse(url).hostname or "").lower()
-    host = re.sub(r"^www\.", "", host)
-    if fallback and "." not in fallback.strip():
-        return fallback.strip()
+    """Host of the URL; for a redirect wrapper the provider's domain-like title, else '' (recompute later)."""
+    host = re.sub(r"^www\.", "", (urlparse(url).hostname or "").lower())
+    fb = re.sub(r"^www\.", "", fallback.strip().lower())
+    if urlparse(url).hostname in WRAPPER_HOSTS:
+        return fb if DOMAIN_LIKE.match(fb) else ""
     return host or fallback.strip()
 
 
@@ -223,28 +227,39 @@ def find_news(session, topics: list[str], now: datetime, keys: dict) -> tuple[li
             try:
                 rows = fn(session, topic, now, keys)
                 streak[name] = 0
-            except ProviderError as e:
+            except (ProviderError, AttributeError, TypeError, KeyError, IndexError, ValueError) as e:
                 if name not in failed:
                     failed.append(name)
                 streak[name] += 1
-                print(f"[tr_news] {name} '{topic}': {e}")
+                print(f"[tr_news] {name} '{topic}': {type(e).__name__}")
                 if streak[name] >= GIVE_UP_AFTER:
                     del active[name]
                 continue
             for url, title, outlet, date, ctx in rows:
                 raw.append((Lead(url, title, outlet, date, name, topic), f"{title} {ctx}"))
 
-    seen, leads = set(), []
-    for lead, ctx in raw:
+    def merge(items):
+        """Collapse copies of one URL: first non-None date, contexts joined."""
+        merged: dict[str, list] = {}
+        for lead, ctx in items:
+            key = normalize_url(lead.url)
+            if key not in merged:
+                merged[key] = [lead, ctx]
+                continue
+            m = merged[key]
+            if m[0].date is None and lead.date:
+                m[0].date = lead.date
+            m[1] = f"{m[1]} {ctx}"
+        return [(m[0], m[1]) for m in merged.values()]
+
+    def keep(items):
+        return [(l, c) for l, c in items
+                if not (l.date and l.date < cutoff) and not _routine_only(c)]
+
+    survivors = keep(merge(raw))
+    for lead, _ctx in survivors:  # resolve wrappers only for leads that passed the filters
         if urlparse(lead.url).hostname in WRAPPER_HOSTS:
             lead.url = resolve_redirects(session, lead.url)
-        key = normalize_url(lead.url)
-        if key in seen:
-            continue
-        seen.add(key)
-        if lead.date and lead.date < cutoff:
-            continue
-        if _routine_only(ctx):
-            continue
-        leads.append(lead)
-    return leads, failed
+            if not lead.outlet or lead.outlet in WRAPPER_HOSTS:
+                lead.outlet = _outlet(lead.url)
+    return [l for l, _ in keep(merge(survivors))], failed

@@ -3,7 +3,7 @@ import json
 import requests
 
 import tr_links
-from test_tr_news import Fake, Resp
+from tr_testkit import Fake, Resp
 
 BODY = ("The tanker was seized by naval forces on Thursday after it left port, officials said. " * 6)
 
@@ -149,3 +149,19 @@ def test_user_agent_and_timeout_sent(monkeypatch):
     kw = f.calls[0][2]
     assert kw["headers"]["User-Agent"].startswith("Mozilla/5.0 (compatible; MarineRadarBot/1.0")
     assert kw["timeout"] == 20 and kw["allow_redirects"] is False
+
+
+def test_410_451_400_dead_401_402_blocked(monkeypatch):
+    for st in (410, 451, 400):
+        r = check({"news.example.com": Resp(st)}, monkeypatch=monkeypatch)
+        assert not r.ok and not r.blocked, st
+    for st in (401, 402):
+        r = check({"news.example.com": Resp(st)}, monkeypatch=monkeypatch)
+        assert r.blocked and not r.ok, st
+
+
+def test_page_wrapped_in_form_is_not_near_empty(monkeypatch):
+    html = f"<html><body><form><p>{BODY}</p></form></body></html>"
+    r = check({"news.example.com": Resp(200, text=html)}, monkeypatch=monkeypatch)
+    assert r.ok and not r.blocked
+    assert r.text == ""  # returned text keeps the stronger chrome stripping

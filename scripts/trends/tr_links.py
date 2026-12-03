@@ -76,9 +76,14 @@ def _strip_chrome(soup: BeautifulSoup) -> None:
         t.decompose()
 
 
-def readable_text(html: str) -> str:
+def readable_text(html: str, light: bool = False) -> str:
+    """Visible text. `light` strips only script/style/svg (for checks); else also nav/footer/forms."""
     soup = BeautifulSoup(html, "html.parser")
-    _strip_chrome(soup)
+    if light:
+        for t in soup(["script", "style", "svg", "noscript", "template"]):
+            t.decompose()
+    else:
+        _strip_chrome(soup)
     return re.sub(r"\s+", " ", soup.get_text(" ")).strip()
 
 
@@ -284,13 +289,14 @@ def check_url(session, url: str, *, source: bool) -> LinkResult:
                             current, status)
             html = (resp.text or "")[:BODY_LIMIT]
             text = readable_text(html)
-            soft = _soft_not_found(html, text)
+            check_text = readable_text(html, light=True)
+            soft = _soft_not_found(html, check_text)
             if soft:
                 return dead(f"HTTP {status} but {soft}", current, status)
-            empty = _empty_search_page(html, text, looks_like_search_url(current))
+            empty = _empty_search_page(html, check_text, looks_like_search_url(current))
             if empty:
                 return dead(f"HTTP {status} but {empty}", current, status)
-            if len(text) < 200:
+            if len(check_text) < 200:
                 return res(False, f"HTTP {status} with a near-empty body (bot wall?)", current, status,
                            blocked=True)
             return res(True, f"HTTP {status}", current, status, text[:TEXT_LIMIT], _published(html))
