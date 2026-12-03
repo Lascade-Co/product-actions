@@ -1,0 +1,299 @@
+"""Link checks for Trends sources: port of check-links.mjs verifyUrl."""
+import json
+import re
+import time
+from dataclasses import dataclass
+from urllib.parse import parse_qs, urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+BROWSER_UA = "Mozilla/5.0 (compatible; MarineRadarBot/1.0; +https://www.marineradar.com)"
+TIMEOUT = 20
+MAX_REDIRECTS = 5
+RETRIES = 1
+TEXT_LIMIT = 20_000
+BODY_LIMIT = 200_000
+
+_sleep = time.sleep
+
+WRAPPER_HOSTS = ("vertexaisearch.cloud.google.com", "news.google.com")
+
+SOFT_404 = [re.compile(p, re.I) for p in (
+    r"\b(page|article|story|content) (you (are|were) looking for )?(could not|couldn'?t|cannot|can'?t) be found\b",
+    r"\bpage not found\b",
+    r"\b(this )?(page|article|story) (is )?no longer (available|exists|published)\b",
+    r"\bthe (page|article) you requested (was not found|does not exist|has been removed)\b",
+    r"\bsorry,? (we )?(can'?t|cannot|could not) find (that|this|the) page\b",
+    r"\bwe can'?t seem to find the page\b",
+)]
+NO_RESULTS = [re.compile(p, re.I) for p in (
+    r"\bsorry,? no results matched your query\b",
+    r"\bno (search )?results (were )?found\b",
+    r"\bno results for\b",
+    r"\byour search (did not|didn'?t) match any\b",
+    r"\bno (articles|stories|posts|items|matches|entries) (were )?found\b",
+    r"\bnothing (was )?found (for|matching)\b",
+    r"\bwe (could ?n'?t|couldn'?t|cannot|can'?t) find any (results|articles|matches)\b",
+    r"\b0 results\b",
+    r"\btry (again with )?(different|other) (keywords|search terms)\b",
+)]
+SEARCHY_SEGMENT = {
+    "search", "searches", "search-results", "searchresults", "results", "find",
+    "suche", "recherche", "busqueda", "busca", "pesquisa", "cerca", "sok",
+}
+SEARCHY_PARAM = re.compile(
+    r"^(s|q|query|search|searchterm|keyword|keywords|term|terms|blob|text)$", re.I)
+NON_OUTLET_HOST = re.compile(
+    r"(^|\.)(facebook\.com|fb\.watch|x\.com|twitter\.com|t\.co|instagram\.com|threads\.net|"
+    r"tiktok\.com|youtube\.com|youtu\.be|linkedin\.com|lnkd\.in|reddit\.com|redd\.it|t\.me|"
+    r"telegram\.me|pinterest\.[a-z.]+|news\.google\.com|google\.[a-z.]+|bing\.com|"
+    r"duckduckgo\.com|vertexaisearch\.cloud\.google\.com)$", re.I)
+DNS_FAILURE = re.compile(
+    r"ENOTFOUND|EAI_AGAIN|getaddrinfo|could not resolve host|name or service not known|"
+    r"nodename nor servname|failed to resolve|name resolution", re.I)
+ARTICLE_META = [
+    re.compile(r"<meta[^>]+og:type[^>]+content=[\"']article[\"']", re.I),
+    re.compile(r"<meta[^>]+content=[\"']article[\"'][^>]+og:type", re.I),
+    re.compile(r"\"@type\"\s*:\s*\"?(NewsArticle|ReportageNewsArticle|Article|BlogPosting|LiveBlogPosting)\"?"),
+]
+
+
+@dataclass
+class LinkResult:
+    url: str
+    final_url: str
+    status: int | None
+    ok: bool
+    reason: str
+    text: str = ""
+    published: str | None = None
+    blocked: bool = False  # not ok, but only because we were not allowed to look
+
+
+def _strip_chrome(soup: BeautifulSoup) -> None:
+    for t in soup(["script", "style", "svg", "noscript", "nav", "footer", "form", "template"]):
+        t.decompose()
+
+
+def readable_text(html: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    _strip_chrome(soup)
+    return re.sub(r"\s+", " ", soup.get_text(" ")).strip()
+
+
+def _looks_like_article(html: str) -> bool:
+    return any(p.search(html) for p in ARTICLE_META)
+
+
+def _head_title(html: str) -> str:
+    m = re.search(r"<title[^>]*>([^<]{0,300})</title>", html[:30_000], re.I)
+    return m.group(1).strip() if m else ""
+
+
+def _soft_not_found(html: str, text: str) -> str | None:
+    title = _head_title(html)
+    if re.match(r"\s*(404|error 404)\b", title, re.I) or re.search(r"\b(404|page not found)\b", title, re.I):
+        if not _looks_like_article(html):
+            return f'title says "{title[:60]}"'
+    if any(p.search(text[:40_000]) for p in SOFT_404) and not _looks_like_article(html):
+        return 'the page body is a "not found" page'
+    return None
+
+
+def _empty_search_page(html: str, text: str, searchy: bool) -> str | None:
+    if not any(p.search(text[:40_000]) for p in NO_RESULTS):
+        return None
+    if not searchy and _looks_like_article(html):
+        return None
+    return "it is a site search page that found no results" if searchy else "the page reports no results found"
+
+
+def looks_like_search_url(url: str) -> bool:
+    u = urlparse(url)
+    for seg in u.path.split("/"):
+        if re.sub(r"\.\w+$", "", seg.lower()) in SEARCHY_SEGMENT:
+            return True
+    return any(SEARCHY_PARAM.match(k) for k in parse_qs(u.query, keep_blank_values=True))
+
+
+def _segments(path: str) -> list[str]:
+    return [s for s in (path or "/").split("/") if s]
+
+
+def is_shallow_path(path: str) -> bool:
+    segs = _segments(path)
+    if not segs:
+        return True
+    return len(segs) == 1 and len(segs[0]) <= 12
+
+
+def _is_wrapper(host: str) -> bool:
+    return host in WRAPPER_HOSTS
+
+
+def _published(html: str) -> str | None:
+    soup = BeautifulSoup(html, "html.parser")
+    for attrs in ({"property": "article:published_time"}, {"name": "article:published_time"},
+                  {"itemprop": "datePublished"}):
+        tag = soup.find("meta", attrs=attrs)
+        d = _day(tag.get("content") if tag else None)
+        if d:
+            return d
+    for s in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(s.string or s.get_text() or "")
+        except ValueError:
+            continue
+        d = _find_date_published(data)
+        if d:
+            return d
+    return None
+
+
+def _find_date_published(node) -> str | None:
+    if isinstance(node, dict):
+        d = _day(node.get("datePublished"))
+        if d:
+            return d
+        node = list(node.values())
+    if isinstance(node, list):
+        for v in node:
+            if isinstance(v, (dict, list)):
+                d = _find_date_published(v)
+                if d:
+                    return d
+    return None
+
+
+def _day(v) -> str | None:
+    if isinstance(v, str):
+        m = re.match(r"\s*(\d{4}-\d{2}-\d{2})", v)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _hop(session, url: str):
+    """One HTTP hop. Never raises: returns (response|None, error text)."""
+    try:
+        resp = session.get(
+            url,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=TIMEOUT,
+            allow_redirects=False,
+        )
+        return resp, ""
+    except requests.RequestException as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _transient(resp, err: str) -> bool:
+    if resp is None:
+        return not DNS_FAILURE.search(err)
+    return resp.status_code in (408, 425, 429) or resp.status_code >= 500
+
+
+def resolve_redirects(session, url: str) -> str:
+    """Follow redirects manually (wrappers only need this); returns the last URL reached."""
+    current = url
+    for _ in range(MAX_REDIRECTS):
+        resp, _err = _hop(session, current)
+        if resp is None or not 300 <= resp.status_code < 400:
+            return current
+        loc = resp.headers.get("location") or resp.headers.get("Location")
+        if not loc:
+            return current
+        current = urljoin(current, loc)
+    return current
+
+
+def check_url(session, url: str, *, source: bool) -> LinkResult:
+    url = (url or "").strip()
+
+    def res(ok, reason, final=None, status=None, text="", published=None, blocked=False):
+        return LinkResult(url, final or url, status, ok, reason, text, published, blocked)
+
+    def dead(reason, final=None, status=None):
+        return res(False, reason, final, status)
+
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return dead("not a URL")
+    if parsed.scheme not in ("http", "https") or not host:
+        return dead("not a URL" if not host else f"unsupported scheme {parsed.scheme}:")
+    if "." not in host:
+        return dead("hostname is not a domain")
+    wrapper = _is_wrapper(host)
+    if source and NON_OUTLET_HOST.search(host) and not wrapper:
+        return dead(f"{host} is a social/aggregator host, not an outlet; cite the outlet that reported it")
+    if source and not wrapper and is_shallow_path(parsed.path) and not parsed.query:
+        return dead("not an article URL (bare domain or section index); cite the story, not the front page")
+    if not wrapper and looks_like_search_url(url):
+        return dead("a site search / query-results page, not an article; cite the story itself")
+
+    start_depth = len(_segments(parsed.path))
+    current = url
+    for i in range(MAX_REDIRECTS + 1):
+        resp, err = _hop(session, current)
+        for _ in range(RETRIES):
+            if not _transient(resp, err):
+                break
+            _sleep(0.6)
+            resp, err = _hop(session, current)
+
+        if resp is None:
+            if DNS_FAILURE.search(err):
+                return dead(f"host does not resolve ({err[:120]})", current)
+            return res(False, f"unreachable ({err[:120]})", current, blocked=True)
+
+        status = resp.status_code
+        if 300 <= status < 400:
+            loc = resp.headers.get("location") or resp.headers.get("Location")
+            if not loc:
+                return res(False, f"HTTP {status} with no Location header", current, status, blocked=True)
+            try:
+                nxt = urljoin(current, loc)
+                nxt_path = urlparse(nxt).path
+                urlparse(nxt).hostname  # noqa: B018  (validates)
+            except ValueError:
+                return dead(f"HTTP {status} to an unparseable Location", current, status)
+            from_wrapper = _is_wrapper((urlparse(current).hostname or "").lower())
+            if not from_wrapper and start_depth >= 2 and is_shallow_path(nxt_path):
+                return dead(f"redirects to {nxt_path or '/'} (article gone / never existed)", nxt, status)
+            if not from_wrapper and start_depth >= 2 and looks_like_search_url(nxt):
+                return dead("redirects to a site search page (article gone / never existed)", nxt, status)
+            current = nxt
+            continue
+
+        final_host = (urlparse(current).hostname or "").lower()
+        if status in (404, 410, 451, 400):
+            return dead(f"HTTP {status}", current, status)
+        if 200 <= status < 300:
+            if source and NON_OUTLET_HOST.search(final_host):
+                return dead(f"{final_host} is a social/aggregator host, not an outlet; cite the outlet that reported it",
+                            current, status)
+            if source and is_shallow_path(urlparse(current).path) and not urlparse(current).query:
+                return dead("not an article URL (bare domain or section index); cite the story, not the front page",
+                            current, status)
+            html = (resp.text or "")[:BODY_LIMIT]
+            text = readable_text(html)
+            soft = _soft_not_found(html, text)
+            if soft:
+                return dead(f"HTTP {status} but {soft}", current, status)
+            empty = _empty_search_page(html, text, looks_like_search_url(current))
+            if empty:
+                return dead(f"HTTP {status} but {empty}", current, status)
+            if len(text) < 200:
+                return res(False, f"HTTP {status} with a near-empty body (bot wall?)", current, status,
+                           blocked=True)
+            return res(True, f"HTTP {status}", current, status, text[:TEXT_LIMIT], _published(html))
+        return res(False, f"HTTP {status} (blocked to automated fetch, not confirmed dead)", current, status,
+                   blocked=True)
+    return dead(f"more than {MAX_REDIRECTS} redirects", current)
