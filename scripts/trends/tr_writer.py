@@ -141,7 +141,7 @@ def write(event, sources, related, generate=generate_json, outlets=None, retry_n
     prompt = f"""You write a short news story for the MarineRadar Trends page.
 {INJECTION_NOTE}
 
-Event date: {ed if _real_date(ed) else 'unknown'}
+Event date chosen from the news snippets (check it against the sources): {ed if _real_date(ed) else 'unknown'}
 follow_up_of: {_esc(fu) if fu else 'null'}
 
 {WRITE_RULES}{RELATED_LINK_RULE if related else ""}{RETRY_HEAD + retry_note if retry_note else ""}
@@ -155,6 +155,7 @@ Sources:
 {src_blocks}
 
 Reply with a single JSON object with exactly these keys: "title" (string), "summary" (string), "paragraphs" (list of strings),
+"event_date" (YYYY-MM-DD: the day the event itself happened, as the sources state it; not the day an article was published),
 "subjects" (list of {{"kind":"place"|"keyword","value":string}}), "social" ({{"x":string,"instagram":string,"forum":string}}),
 "follow_up_of" (the same value as given above)."""
     data = generate(prompt)
@@ -166,6 +167,8 @@ Reply with a single JSON object with exactly these keys: "title" (string), "summ
     paras = data.get("paragraphs")
     if not _is_str_list(paras) or not paras:
         raise ValueError("paragraphs must be a non-empty list of strings")
+    if not _real_date(data.get("event_date")):
+        raise ValueError("event_date must be a YYYY-MM-DD date")
     subs = data.get("subjects")
     if not isinstance(subs, list) or not all(
             isinstance(s, dict) and isinstance(s.get("kind"), str) and isinstance(s.get("value"), str) for s in subs):
@@ -179,6 +182,7 @@ Reply with a single JSON object with exactly these keys: "title" (string), "summ
     subs = [{"kind": "keyword" if s["kind"] == "vessel" else s["kind"], "value": s["value"]} for s in subs]
     return {
         "title": data["title"].strip(), "summary": data["summary"].strip(), "paragraphs": paras,
+        "event_date": data["event_date"],
         "subjects": [{"kind": s["kind"], "value": s["value"].strip()} for s in subs
                      if s["kind"] in SUBJECT_KINDS and s["value"].strip()],
         "social": {k: social[k] for k in ("x", "instagram", "forum")},

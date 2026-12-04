@@ -50,6 +50,7 @@ DRAFT_A = {
     "subjects": [{"kind": "place", "value": "Strait of Hormuz"}, {"kind": "keyword", "value": "Talara"}],
     "social": {"x": "Tanker Talara seized near Hormuz.", "instagram": "Talara seized.", "forum": "Talara seized."},
     "follow_up_of": None,
+    "event_date": "2026-12-03",
 }
 DRAFT_B = {
     "title": "Bulk carrier aground near Gatun halts Panama Canal",
@@ -59,6 +60,7 @@ DRAFT_B = {
     "subjects": [{"kind": "place", "value": "Gatun"}],
     "social": {"x": "Panama Canal transits paused.", "instagram": "Canal paused.", "forum": "Canal paused."},
     "follow_up_of": None,
+    "event_date": "2026-12-03",
 }
 
 
@@ -142,7 +144,8 @@ def world(monkeypatch, tmp_path):
     def fake_check_url(session, url, *, source):
         assert source is True
         final = state.get("finals", {}).get(url, url)
-        return LinkResult(url, final, 200, True, "HTTP 200", TEXTS.get(url, TEXT_A), "2026-12-03")
+        return LinkResult(url, final, 200, True, "HTTP 200", TEXTS.get(url, TEXT_A), "2026-12-03",
+                          site_name=state.get("site_names", {}).get(url, ""))
 
     def fake_card(title, kicker, date_label):
         state["cards"].append((title, kicker, date_label))
@@ -555,7 +558,8 @@ def test_stale_and_future_events_are_skipped_before_writing(world, bad_date):
     writes = [p for p in seen if p.startswith("You write")]
     assert len(writes) == 1 and "maritime-executive.com" in writes[0], "a stale event never reaches the writer"
     [story] = site.bodies("/api/trends/stories?dry=1")
-    assert story["title"] == DRAFT_B["title"] and story["eventDate"] == "2026-12-01"
+    assert story["title"] == DRAFT_B["title"]
+    assert story["eventDate"] == DRAFT_B["event_date"]  # the writer's date, read from the full sources
     assert f"Skipped: seizure (stale event ({bad_date}))" in world["sent"][0][2]
 
 
@@ -643,3 +647,43 @@ def test_workflow_contract():
     assert checkout["with"]["persist-credentials"] == "false"
     sparse = checkout["with"]["sparse-checkout"].split()
     assert {"data", "scripts/common", "scripts/trends", "requirements.txt", ".github/actions/fetch-ai"} <= set(sparse)
+
+
+# ---- event date and outlets ------------------------------------------------
+
+def test_the_writers_event_date_replaces_the_selections(world):
+    # TEXT_A says "on Wednesday" and the sources were published Thursday 3 Dec: Wednesday is 2 Dec
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A], drafts=(dict(DRAFT_A, event_date="2026-12-02"), DRAFT_B))) == 0
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert story["eventDate"] == "2026-12-02"
+    assert world["cards"] == [(DRAFT_A["title"], "Strait of Hormuz", "2 Dec 2026")]
+
+
+def test_an_event_date_no_source_supports_skips_the_story(world):
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A], drafts=(dict(DRAFT_A, event_date="2026-12-01"), DRAFT_B))) == 0
+    assert site.posts("/api/trends/stories") == []
+    assert "date: event date 2026-12-01 is not supported by any source" in world["sent"][0][2]
+
+
+def test_a_stale_writer_date_skips_the_story_without_a_retry(world):
+    site = _related_site()
+    seen = []
+    assert world["run"](site, gen([EVENT_A], drafts=(dict(DRAFT_A, event_date="2026-11-28"), DRAFT_B),
+                                  seen=seen)) == 0
+    assert len(_writes(seen)) == 1
+    assert site.posts("/api/trends/stories") == []
+    assert "stale event (2026-11-28)" in world["sent"][0][2]
+
+
+def test_outlets_use_the_page_site_name_and_source_urls_lose_tracking(world):
+    world["site_names"] = {LEADS[0].url: "gCaptain", LEADS[1].url: "Reuters"}
+    world["finals"] = {LEADS[1].url: LEADS[1].url + "?utm_source=openai"}
+    site = FakeSite()
+    seen = []
+    assert world["run"](site, gen([EVENT_A], seen=seen)) == 0
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert [n["outlet"] for n in story["newsSources"]] == ["gCaptain", "Reuters"]
+    assert [n["url"] for n in story["newsSources"]] == [LEADS[0].url, LEADS[1].url]
+    assert 'outlet="Reuters"' in _writes(seen)[0]

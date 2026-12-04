@@ -182,6 +182,36 @@ def _gate_sources(sources, event, now, lead_dates) -> str | None:
     return None
 
 
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def _date_phrases(day: date) -> list[re.Pattern]:
+    """`day` written as a source would: 2026-11-28, November 28, Nov. 28th, 28 Nov, 28th of November."""
+    names = [MONTHS[day.month - 1], MONTHS[day.month - 1][:3]] + (["sept"] if day.month == 9 else [])
+    mon = "(?:" + "|".join(names) + r")\.?"
+    d = rf"0?{day.day}(?:st|nd|rd|th)?"
+    return [re.compile(re.escape(day.isoformat())),
+            re.compile(rf"(?<![A-Za-z]){mon}\s+{d}(?!\d)", re.I),
+            re.compile(rf"(?<!\d){d}\s+(?:of\s+)?{mon}(?![A-Za-z])", re.I)]
+
+
+def _gate_event_date(event_date, sources) -> str | None:
+    """The event date must be one a source supports: written out in its text, the source's own publish date,
+    or a weekday the text names within the 6 days before that publish date ("on Saturday")."""
+    ev = _day(event_date)
+    if not ev:
+        return "date: invalid event_date"
+    weekday = re.compile(rf"(?<![A-Za-z]){WEEKDAYS[ev.weekday()]}(?![A-Za-z])", re.I)
+    for s in sources:
+        text = (s.text or "")[:SOURCE_CHARS]
+        if any(p.search(text) for p in _date_phrases(ev)):
+            return None
+        pub = _day(s.published)
+        if pub == ev or (pub and 0 < (pub - ev).days <= 6 and weekday.search(text)):
+            return None
+    return f"date: event date {ev.isoformat()} is not supported by any source"
+
+
 def _gate_facts(d, sources) -> tuple[list[str], list[dict]]:
     fails = []
     src_texts = [(s.text or "")[:SOURCE_CHARS] for s in sources]  # only what the writer was shown
@@ -257,7 +287,8 @@ def check_story(draft, *, sources, index, related_texts, event_date, now, lead_d
         failures.append(f"title: {len(d['title'])} characters, limit {TITLE_MAX}")
     if len(d["summary"]) > SUMMARY_MAX:
         failures.append(f"summary: {len(d['summary'])} characters, limit {SUMMARY_MAX}")
-    for g in (_gate_style(d), _gate_sources(sources, event_date, now, lead_dates)):
+    for g in (_gate_style(d), _gate_sources(sources, event_date, now, lead_dates),
+              _gate_event_date(event_date, sources)):
         if g:
             failures.append(g)
     fact_fails, kept = _gate_facts(d, sources)

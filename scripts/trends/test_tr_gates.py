@@ -1,6 +1,8 @@
 import copy
 from datetime import datetime, timezone
 
+import pytest
+
 import tr_gates
 from tr_gates import check_story
 from tr_links import LinkResult
@@ -321,3 +323,31 @@ def test_links_gate_rejects_an_empty_anchor():
     for anchor in ("", "   "):
         f = fails(linked(anchor=anchor), "links", index=[REL], related_texts={"old-story": "text"})
         assert f and "empty anchor" in f[0], repr(anchor)
+
+
+# ---- event date ---------------------------------------------------------
+
+def test_event_date_written_in_a_source_passes():
+    # TEXT_A says "3 December 2026"; neither source was published that day
+    srcs = [src(published="2026-12-04"), src("https://www.b.co.uk/world/2", TEXT_B, "2026-12-04")]
+    assert not [f for f in run(sources=srcs, event="2026-12-03")[0] if f.startswith("date")]
+
+
+@pytest.mark.parametrize("phrase", ["on November 28", "on Nov. 28", "on Nov 28th", "on 28 November",
+                                    "on the 28th of November", "dated 2026-11-28"])
+def test_event_date_phrasings(phrase):
+    s = src(text=f"Armed men took the ship {phrase}, officials said.", published="2026-12-04")
+    assert tr_gates._gate_event_date("2026-11-28", [s]) is None
+
+
+def test_event_date_on_a_named_weekday_before_publication_passes():
+    s = src(text="Armed men boarded the ship on Saturday, the agency said.", published="2026-12-02")
+    assert tr_gates._gate_event_date("2026-11-28", [s]) is None  # 28 Nov 2026 is a Saturday
+    assert tr_gates._gate_event_date("2026-11-27", [s])  # a Friday: not named
+
+
+def test_event_date_that_no_source_supports_fails():
+    s = src(text="Armed men took the ship on November 28, officials said.", published="2026-12-04")
+    assert tr_gates._gate_event_date("2026-12-02", [s]) == "date: event date 2026-12-02 is not supported by any source"
+    assert tr_gates._gate_event_date("2026-11-08", [s]), "Nov 28 must not match Nov 8"
+    assert tr_gates._gate_event_date("2026-11-02", [s]), "Nov 28 must not match Nov 2"
