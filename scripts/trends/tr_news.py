@@ -1,0 +1,265 @@
+"""Maritime news search: Gemini, OpenAI and ScrapeCreators leads, as find-news.mjs does."""
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import requests
+
+from tr_links import WRAPPER_HOSTS, resolve_redirects
+
+TIMEOUT = 30
+RETRIES = 2
+BACKOFF = 0.4
+WINDOW_HOURS = 48
+GIVE_UP_AFTER = 2  # consecutive failed topics before a provider is skipped
+
+_sleep = time.sleep
+
+ROUTINE = re.compile(r"\b(eta|en route|departed|arriv\w*|berth\w*|position|knots)\b", re.I)
+NEWSWORTHY = re.compile(
+    r"\b(fire|collision|seiz\w*|attack|explosion|sank|aground|detain\w*|closure|strike|spill|hijack\w*)\b", re.I)
+DATE_LINE = re.compile(r"^[\s>*\-•\d.)]*\**\[?(\d{4}-\d{2}-\d{2})\b")
+TRACKING_PARAM = re.compile(r"^(utm_\w+|fbclid|gclid|mc_cid|mc_eid|ocid|cmpid)$", re.I)
+
+
+@dataclass
+class Lead:
+    url: str
+    title: str
+    outlet: str
+    date: str | None
+    provider: str
+    topic: str
+
+
+class ProviderError(Exception):
+    """A provider call failed; the message never carries the URL or key."""
+
+
+def _prompt(topic: str, now: datetime, bullet_dates: bool) -> str:
+    today = now.strftime("%Y-%m-%d")
+    base = (
+        f'Today is {today}. Using web search, find genuinely newsworthy maritime events about "{topic}" '
+        f"from the last {WINDOW_HOURS} hours. Newsworthy = an incident, seizure, attack, collision, fire, "
+        f"grounding, closure, strike, spill or a major geopolitical disruption affecting ships. NOT ETAs, "
+        f"routine positions or port calls. "
+    )
+    fmt = ("List up to 6 items, each on its own line STARTING with the date as YYYY-MM-DD, then the event "
+           "and the outlet. " if bullet_dates else
+           "For each story give one line starting with the date (YYYY-MM-DD), then the event and the outlet. ")
+    return base + fmt + "If there is none, reply exactly NONE."
+
+
+def _post_json(session, url, **kw):
+    """POST/GET with retries on 5xx and network errors. Raises ProviderError without leaking the URL."""
+    method = kw.pop("method", "post")
+    last = "unknown"
+    for i in range(RETRIES + 1):
+        try:
+            resp = getattr(session, method)(url, timeout=TIMEOUT, **kw)
+            if resp.status_code < 500:
+                if resp.status_code >= 400:
+                    raise ProviderError(f"HTTP {resp.status_code}")
+                try:
+                    return resp.json()
+                except ValueError:
+                    raise ProviderError("malformed JSON") from None
+            last = f"HTTP {resp.status_code}"
+        except requests.RequestException as e:
+            last = type(e).__name__
+        if i < RETRIES:
+            _sleep(BACKOFF * (i + 1))
+    raise ProviderError(last)
+
+
+DOMAIN_LIKE = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}$", re.I)
+
+
+def _outlet(url: str, fallback: str = "") -> str:
+    """Host of the URL; for a redirect wrapper the provider's domain-like title, else '' (recompute later)."""
+    host = re.sub(r"^www\.", "", (urlparse(url).hostname or "").lower())
+    fb = re.sub(r"^www\.", "", fallback.strip().lower())
+    if urlparse(url).hostname in WRAPPER_HOSTS:
+        return fb if DOMAIN_LIKE.match(fb) else ""
+    return host or fallback.strip()
+
+
+def _is_none(text: str) -> bool:
+    return not text or bool(re.match(r"\s*none\b", text, re.I))
+
+
+def _line_around(text: str, needle: str) -> str:
+    """The answer line containing `needle` (empty when absent)."""
+    if not needle:
+        return ""
+    idx = text.find(needle)
+    if idx < 0:
+        return ""
+    start = text.rfind("\n", 0, idx) + 1
+    end = text.find("\n", idx)
+    return text[start:end if end >= 0 else len(text)]
+
+
+def _line_date(line: str) -> str | None:
+    m = DATE_LINE.match(line)
+    return m.group(1) if m else None
+
+
+def _norm_date(v) -> str | None:
+    if isinstance(v, str):
+        m = re.match(r"\s*(\d{4}-\d{2}-\d{2})", v)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _gemini(session, topic, now, keys):
+    model = keys.get("gemini_model") or "gemini-2.5-flash"
+    j = _post_json(
+        session,
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        headers={"Content-Type": "application/json", "x-goog-api-key": keys["gemini"]},
+        json={"contents": [{"parts": [{"text": _prompt(topic, now, False)}]}],
+              "tools": [{"google_search": {}}]},
+    )
+    cand = (j.get("candidates") or [{}])[0]
+    text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or []).strip()
+    if _is_none(text):
+        return []
+    meta = cand.get("groundingMetadata") or {}
+    chunks = meta.get("groundingChunks") or []
+    lines_for: dict[int, list[str]] = {}
+    for sup in meta.get("groundingSupports") or []:
+        line = _line_around(text, (sup.get("segment") or {}).get("text", ""))
+        for ci in sup.get("groundingChunkIndices") or []:
+            lines_for.setdefault(ci, []).append(line)
+    out = []
+    for ci, c in enumerate(chunks):
+        web = c.get("web") or {}
+        if not web.get("uri"):
+            continue
+        lines = [ln for ln in lines_for.get(ci, []) if ln]
+        date = next((d for d in map(_line_date, lines) if d), None)
+        title = (web.get("title") or "").strip()
+        out.append((web["uri"], title, _outlet(web["uri"], title), date, " ".join(lines)))
+    return out
+
+
+def _openai(session, topic, now, keys):
+    model = keys.get("openai_model") or "gpt-4o-mini"
+    j = _post_json(
+        session, "https://api.openai.com/v1/responses",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {keys['openai']}"},
+        json={"model": model, "tools": [{"type": "web_search_preview"}], "input": _prompt(topic, now, True)},
+    )
+    msg = next((o for o in j.get("output") or [] if o.get("type") == "message"), None)
+    item = next((c for c in (msg or {}).get("content") or [] if c.get("type") == "output_text"), None)
+    text = ((item or {}).get("text") or "").strip()
+    if _is_none(text):
+        return []
+    out, seen = [], set()
+    for a in (item or {}).get("annotations") or []:
+        url = a.get("url")
+        if a.get("type") != "url_citation" or not url or url in seen:
+            continue
+        seen.add(url)
+        start = a.get("start_index")
+        line = ""
+        if isinstance(start, int) and 0 <= start <= len(text):
+            ls = text.rfind("\n", 0, start) + 1
+            le = text.find("\n", start)
+            line = text[ls:le if le >= 0 else len(text)]
+        title = (a.get("title") or "").strip() or url
+        out.append((url, title, _outlet(url), _line_date(line), line))
+    return out
+
+
+def _scrapecreators(session, topic, now, keys):
+    j = _post_json(
+        session, "https://api.scrapecreators.com/v1/google/search", method="get",
+        headers={"x-api-key": keys["scrapecreators"]},
+        params={"query": f"{topic} news", "region": "US", "date_posted": "last-week"},
+    )
+    out = []
+    for r in (j.get("results") or [])[:8]:
+        url = r.get("url")
+        if not url:
+            continue
+        title = (r.get("title") or "").strip()
+        out.append((url, title, _outlet(url, str(r.get("source") or "")), _norm_date(r.get("date")),
+                    str(r.get("description") or r.get("snippet") or "")))
+    return out
+
+
+PROVIDERS = [("gemini", _gemini), ("openai", _openai), ("scrapecreators", _scrapecreators)]
+
+
+def normalize_url(url: str) -> str:
+    p = urlparse(url.strip())
+    q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if not TRACKING_PARAM.match(k)]
+    path = p.path.rstrip("/") or "/"
+    return urlunparse((p.scheme.lower(), p.netloc.lower(), path, "", urlencode(q), ""))
+
+
+def _routine_only(text: str) -> bool:
+    return bool(ROUTINE.search(text)) and not NEWSWORTHY.search(text)
+
+
+def find_news(session, topics: list[str], now: datetime, keys: dict) -> tuple[list[Lead], list[str]]:
+    """Leads from every provider for every topic, plus the names of providers that failed."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = (now - timedelta(hours=WINDOW_HOURS)).astimezone(timezone.utc).strftime("%Y-%m-%d")
+    failed: list[str] = []
+    streak = {name: 0 for name, _ in PROVIDERS}
+    active = {}
+    for name, fn in PROVIDERS:
+        if keys.get(name):
+            active[name] = fn
+        else:
+            failed.append(f"{name}: no key")
+
+    raw = []  # (Lead, context text)
+    for topic in topics:
+        for name, fn in list(active.items()):
+            try:
+                rows = fn(session, topic, now, keys)
+                streak[name] = 0
+            except (ProviderError, AttributeError, TypeError, KeyError, IndexError, ValueError) as e:
+                if name not in failed:
+                    failed.append(name)
+                streak[name] += 1
+                print(f"[tr_news] {name} '{topic}': {type(e).__name__}")
+                if streak[name] >= GIVE_UP_AFTER:
+                    del active[name]
+                continue
+            for url, title, outlet, date, ctx in rows:
+                raw.append((Lead(url, title, outlet, date, name, topic), f"{title} {ctx}"))
+
+    def merge(items):
+        """Collapse copies of one URL: first non-None date, contexts joined."""
+        merged: dict[str, list] = {}
+        for lead, ctx in items:
+            key = normalize_url(lead.url)
+            if key not in merged:
+                merged[key] = [lead, ctx]
+                continue
+            m = merged[key]
+            if m[0].date is None and lead.date:
+                m[0].date = lead.date
+            m[1] = f"{m[1]} {ctx}"
+        return [(m[0], m[1]) for m in merged.values()]
+
+    def keep(items):
+        return [(l, c) for l, c in items
+                if not (l.date and l.date < cutoff) and not _routine_only(c)]
+
+    survivors = keep(merge(raw))
+    for lead, _ctx in survivors:  # resolve wrappers only for leads that passed the filters
+        if urlparse(lead.url).hostname in WRAPPER_HOSTS:
+            lead.url = resolve_redirects(session, lead.url)
+            if not lead.outlet or lead.outlet in WRAPPER_HOSTS:
+                lead.outlet = _outlet(lead.url)
+    return [l for l, _ in keep(merge(survivors))], failed

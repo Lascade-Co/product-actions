@@ -1,0 +1,167 @@
+import json
+
+import requests
+
+import tr_links
+from tr_testkit import Fake, Resp
+
+BODY = ("The tanker was seized by naval forces on Thursday after it left port, officials said. " * 6)
+
+
+def page(extra_head="", body=BODY, title="Tanker seized"):
+    return Resp(200, text=f"<html><head><title>{title}</title>{extra_head}</head>"
+                          f"<body><nav>Home World</nav><script>var x=1;</script><p>{body}</p>"
+                          f"<footer>Copyright</footer></body></html>")
+
+
+def check(routes, url="https://news.example.com/world/2026/tanker-seized", source=True, monkeypatch=None):
+    if monkeypatch:
+        monkeypatch.setattr(tr_links, "_sleep", lambda s: None)
+    return tr_links.check_url(Fake(routes), url, source=source)
+
+
+def test_live_page_text_is_readable_and_chrome_stripped(monkeypatch):
+    r = check({"news.example.com": page()}, monkeypatch=monkeypatch)
+    assert r.ok and r.status == 200 and "seized by naval forces" in r.text
+    assert "Copyright" not in r.text and "var x" not in r.text and "Home World" not in r.text
+
+
+def test_text_capped_at_20000(monkeypatch):
+    r = check({"news.example.com": page(body="word " * 30000)}, monkeypatch=monkeypatch)
+    assert len(r.text) == 20000
+
+
+def test_404_dead(monkeypatch):
+    r = check({"news.example.com": Resp(404)}, monkeypatch=monkeypatch)
+    assert not r.ok and not r.blocked and "404" in r.reason
+
+
+def test_403_blocked(monkeypatch):
+    r = check({"news.example.com": Resp(403)}, monkeypatch=monkeypatch)
+    assert not r.ok and r.blocked and r.status == 403
+
+
+def test_5xx_retried_once_then_blocked(monkeypatch):
+    f = Fake({"news.example.com": Resp(503)})
+    monkeypatch.setattr(tr_links, "_sleep", lambda s: None)
+    r = tr_links.check_url(f, "https://news.example.com/world/a-story", source=True)
+    assert r.blocked and len(f.calls) == 2
+
+
+def test_timeout_blocked(monkeypatch):
+    r = check({"news.example.com": requests.Timeout("t")}, monkeypatch=monkeypatch)
+    assert r.blocked and not r.ok
+
+
+def test_dns_failure_dead(monkeypatch):
+    err = requests.ConnectionError("Failed to resolve 'news.example.com' (Name or service not known)")
+    r = check({"news.example.com": err}, monkeypatch=monkeypatch)
+    assert not r.ok and not r.blocked and "resolve" in r.reason
+
+
+def test_homepage_source_dead_without_a_request():
+    f = Fake({})
+    r = tr_links.check_url(f, "https://news.example.com/", source=True)
+    assert not r.ok and f.calls == []
+    assert not tr_links.check_url(f, "https://news.example.com/world", source=True).ok
+
+
+def test_homepage_lead_is_not_rejected_for_shallow_path(monkeypatch):
+    r = check({"news.example.com": page()}, url="https://news.example.com/", source=False,
+              monkeypatch=monkeypatch)
+    assert r.ok
+
+
+def test_social_host_source_dead_but_lead_allowed(monkeypatch):
+    f = Fake({"reddit.com": page()})
+    r = tr_links.check_url(f, "https://www.reddit.com/r/ships/comments/abc/tanker", source=True)
+    assert not r.ok and "aggregator" in r.reason and f.calls == []
+    monkeypatch.setattr(tr_links, "_sleep", lambda s: None)
+    assert tr_links.check_url(f, "https://www.reddit.com/r/ships/comments/abc/tanker", source=False).ok
+
+
+def test_wrapper_unwrapped_to_target(monkeypatch):
+    wrapped = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/AbC123"
+    r = check({wrapped: Resp(302, headers={"location": "https://gcaptain.com/ship-seized-off-oman"}),
+               "gcaptain.com": page()}, url=wrapped, monkeypatch=monkeypatch)
+    assert r.ok and r.final_url == "https://gcaptain.com/ship-seized-off-oman" and r.url == wrapped
+
+
+def test_wrapper_that_never_resolves_is_not_an_outlet(monkeypatch):
+    wrapped = "https://news.google.com/rss/articles/CBMi"
+    r = check({"news.google.com": page()}, url=wrapped, monkeypatch=monkeypatch)
+    assert not r.ok
+
+
+def test_soft_404_dead(monkeypatch):
+    r = check({"news.example.com": page(body="Sorry, we can't find that page. " + "Try the menu. " * 30,
+                                        title="Oops")}, monkeypatch=monkeypatch)
+    assert not r.ok and "not found" in r.reason
+
+
+def test_article_markup_vetoes_soft_404(monkeypatch):
+    head = '<meta property="og:type" content="article">'
+    r = check({"news.example.com": page(extra_head=head, body=BODY + " The page not found error hit users.")},
+              monkeypatch=monkeypatch)
+    assert r.ok
+
+
+def test_published_date_from_json_ld(monkeypatch):
+    ld = json.dumps({"@context": "https://schema.org", "@graph": [
+        {"@type": "NewsArticle", "datePublished": "2026-12-03T08:15:00+00:00"}]})
+    r = check({"news.example.com": page(extra_head=f'<script type="application/ld+json">{ld}</script>')},
+              monkeypatch=monkeypatch)
+    assert r.ok and r.published == "2026-12-03"
+
+
+def test_published_date_from_meta(monkeypatch):
+    head = '<meta property="article:published_time" content="2026-12-02T01:00:00Z">'
+    r = check({"news.example.com": page(extra_head=head)}, monkeypatch=monkeypatch)
+    assert r.published == "2026-12-02"
+
+
+def test_deep_url_redirecting_to_root_dead(monkeypatch):
+    r = check({"news.example.com/world": Resp(301, headers={"location": "https://news.example.com/"})},
+              monkeypatch=monkeypatch)
+    assert not r.ok and "redirects to" in r.reason
+
+
+def test_more_than_five_redirects_dead(monkeypatch):
+    f = Fake({"news.example.com": Resp(302, headers={"location": "https://news.example.com/world/next-story"})})
+    monkeypatch.setattr(tr_links, "_sleep", lambda s: None)
+    r = tr_links.check_url(f, "https://news.example.com/world/a-story", source=True)
+    assert not r.ok and "redirects" in r.reason and len(f.calls) == 6
+
+
+def test_search_url_dead():
+    assert not tr_links.check_url(Fake({}), "https://news.example.com/search?q=tanker", source=False).ok
+
+
+def test_near_empty_body_blocked(monkeypatch):
+    r = check({"news.example.com": Resp(200, text="<html><body>Enable JS</body></html>")},
+              monkeypatch=monkeypatch)
+    assert r.blocked and not r.ok
+
+
+def test_user_agent_and_timeout_sent(monkeypatch):
+    f = Fake({"news.example.com": page()})
+    tr_links.check_url(f, "https://news.example.com/world/a-story", source=True)
+    kw = f.calls[0][2]
+    assert kw["headers"]["User-Agent"].startswith("Mozilla/5.0 (compatible; MarineRadarBot/1.0")
+    assert kw["timeout"] == 20 and kw["allow_redirects"] is False
+
+
+def test_410_451_400_dead_401_402_blocked(monkeypatch):
+    for st in (410, 451, 400):
+        r = check({"news.example.com": Resp(st)}, monkeypatch=monkeypatch)
+        assert not r.ok and not r.blocked, st
+    for st in (401, 402):
+        r = check({"news.example.com": Resp(st)}, monkeypatch=monkeypatch)
+        assert r.blocked and not r.ok, st
+
+
+def test_page_wrapped_in_form_is_not_near_empty(monkeypatch):
+    html = f"<html><body><form><p>{BODY}</p></form></body></html>"
+    r = check({"news.example.com": Resp(200, text=html)}, monkeypatch=monkeypatch)
+    assert r.ok and not r.blocked
+    assert r.text.startswith("The tanker was seized")  # short chrome-stripped text falls back to light-stripped

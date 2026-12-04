@@ -1,0 +1,25 @@
+{
+  "slug": "a-story-2026-12-03",
+  "title": "A story",
+  "summary": "2026-12-02: Something happened.",
+  "publishedAt": "2026-12-03T10:00:00Z",
+  "eventDate": "2026-12-02",
+  "category": "marine-news",
+  "contentHtml": "<p>Body</p><figure><img src=\"https://cdn.marineradar.com/marineradar/trends/a-story-2026-12-03/cover.webp\" alt=\"A story\" width=\"1280\" height=\"720\"><figcaption>A story</figcaption></figure><p>More body</p>",
+  "cover16": {"url": "https://cdn.marineradar.com/marineradar/trends/a-story-2026-12-03/cover.webp", "alt": "A story", "width": 1280, "height": 720},
+  "cover1": null,
+  "source": {"name": "gCaptain", "url": "https://gcaptain.com/a"},
+  "social": {"x": "post", "instagram": "post", "forum": "post"},
+  "newsSources": [
+    {"url": "https://gcaptain.com/a", "title": "A", "outlet": "gCaptain"},
+    {"url": "https://www.reuters.com/world/b", "title": "B", "outlet": "reuters.com"}
+  ],
+  "tracking": null,
+  "trackingSpec": null,
+  "backtrack": null,
+  "vesselMmsi": null,
+  "track": null,
+  "tracks": [],
+  "related": [{"slug": "other-2026-11-01", "title": "Other"}],
+  "subjects": [{"kind": "place", "value": "hormuz"}, {"kind": "keyword", "value": "talara"}]
+}

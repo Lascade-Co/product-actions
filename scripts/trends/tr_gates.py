@@ -1,0 +1,268 @@
+"""Deterministic story gates for the Trends pipeline. Failures read `<gate>: <reason>`."""
+import copy
+import posixpath
+import re
+from datetime import date, datetime, timezone
+from urllib.parse import parse_qsl, urlsplit
+
+from tr_site import form_encode
+from tr_writer import LINK, SOURCE_CHARS, registrable_domain
+
+TITLE_MAX = 60
+SUMMARY_MAX = 160
+SOURCE_WINDOW_DAYS = 7
+REPEAT_WINDOW_DAYS = 2
+SITE_TREND = "https://www.marineradar.com/trends/"
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+# HARD style rules ported from marineradar-trends/scripts/humanize-check.mjs
+BANNED_WORDS = [
+    "delve", "tapestry", "underscore", "underscores", "underscoring", "showcase",
+    "showcases", "showcasing", "leverage", "leverages", "leveraging", "robust",
+    "realm", "landscape", "testament", "navigate", "navigating", "foster",
+    "fostering", "garner", "garnered", "pivotal", "multifaceted", "nuanced",
+    "intricate", "comprehensive", "seamless", "seamlessly", "boasts", "boasting",
+    "renowned", "world-renowned", "world-class", "state-of-the-art", "cutting-edge",
+    "firstly", "secondly", "thirdly", "moreover", "furthermore", "additionally",
+    "importantly", "arguably", "overall",
+]
+HARD_PHRASES = [
+    "serves as", "serve as", "stands as", "emerges as", "emerged as",
+    "not only", "it's not just", "it is not just", "not just a", "but also",
+    "experts say", "industry observers", "sources suggest", "it is widely believed",
+    "many believe", "it is believed that",
+    "it is worth noting", "it's worth noting", "needless to say",
+    "in conclusion", "in summary", "to summarize", "to sum up", "a testament to",
+    "in today's world", "when it comes to", "at the end of the day",
+    "i hope this helps", "here's the", "certainly,", "as an ai",
+]
+WORD_RE = re.compile(r"(?<!\w)(" + "|".join(re.escape(w) for w in BANNED_WORDS) + r")(?!\w)", re.I)
+PHRASE_RE = re.compile("(" + "|".join(re.escape(p) for p in HARD_PHRASES) + ")", re.I)
+TRAILING_ING = re.compile(
+    r",\s+(highlighting|underscoring|marking|showcasing|reflecting|demonstrating|signalling|signaling|"
+    r"emphasizing|cementing|solidifying|illustrating|reinforcing)\b", re.I)
+STYLE_RULES = [
+    (re.compile(r"[—–]"), "em/en dash"),
+    (re.compile(r"[‘’“”]"), "curly quote"),
+    (re.compile(r"\*\*|__|^#{1,6}\s|\s#{1,6}\s", re.M), "markdown emphasis or header"),
+    (re.compile(r"!"), "exclamation mark"),
+    (re.compile("[\U0001F000-\U0001FAFF☀-➿←-⇿⬀-⯿]"), "emoji or symbol"),
+]
+
+NUMBER_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+          "october", "november", "december"]
+MONTH_WORDS = MONTHS + ["jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"]
+MONTH_RE = re.compile(r"(?<![A-Za-z])(" + "|".join(MONTH_WORDS) + r")(?![A-Za-z])", re.I)
+BARE_URL_RE = re.compile(r"https?://|www\.", re.I)
+
+
+def _numbers(text: str) -> set[str]:
+    out = set()
+    for m in NUMBER_RE.findall(text or ""):
+        n = m.replace(",", "")
+        whole, _, frac = n.partition(".")
+        whole = whole.lstrip("0") or "0"
+        out.add(f"{whole}.{frac}" if frac else whole)
+    return out
+
+
+def _day(v) -> date | None:
+    if isinstance(v, str) and re.match(r"\d{4}-\d{2}-\d{2}", v):
+        try:
+            return date.fromisoformat(v[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def _subject_value(s) -> str:
+    return str(s.get("value", "")) if isinstance(s, dict) else str(s)
+
+
+def _index_subjects(row) -> set[str]:
+    out = set()
+    for s in row.get("subjects") or []:
+        v = _subject_value(s).strip().lower()
+        if not v:
+            continue
+        out.add(v)
+        if not isinstance(s, dict) and ":" in v:
+            out.add(v.split(":", 1)[1])
+    return out
+
+
+def _url_value(u) -> str:
+    return str(u.get("url", "")) if isinstance(u, dict) else str(u)
+
+
+def _norm_url(u: str) -> str:
+    """Scheme ignored, host IDNA-lowercased without www. or default port, dot-segments resolved, query
+    canonicalised (form-encoded, tracking params and fragment dropped), no trailing slash.
+    An unparseable URL becomes a sentinel that only matches an identical raw string."""
+    raw = (u or "").strip()
+    try:
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return "\0raw:" + raw
+    if host.startswith("www."):
+        host = host[4:]
+    try:
+        host = host.encode("idna").decode()
+    except UnicodeError:
+        pass
+    if port and port not in (80, 443):
+        host += f":{port}"
+    path = posixpath.normpath(parts.path) if parts.path else ""
+    path = "" if path in (".", "/") else path.rstrip("/")
+    kept = [(k, v) for k, v in pairs if not re.match(r"(utm_.*|fbclid|gclid)$", k, re.I)]
+    query = "?" + form_encode(kept) if kept else ""
+    return f"{host}{path}{query}"
+
+
+def _plain(t: str) -> str:
+    """Markdown links reduced to their anchor text."""
+    return LINK.sub(lambda m: m.group(1), t)
+
+
+def _texts(d) -> list[tuple[str, str]]:
+    out = [("title", d["title"]), ("summary", d["summary"])]
+    out += [("paragraph", p) for p in d["paragraphs"]]
+    out += [(f"social {k}", v) for k, v in (d.get("social") or {}).items() if isinstance(v, str)]
+    return out
+
+
+def _gate_style(d) -> str | None:
+    hits = []
+    for where, raw in _texts(d):
+        t = _plain(raw)
+        for m in WORD_RE.finditer(t):
+            hits.append(f'banned word "{m.group(1).lower()}" in {where}')
+        for m in PHRASE_RE.finditer(t):
+            hits.append(f'banned phrase "{m.group(1).lower()}" in {where}')
+        if TRAILING_ING.search(t):
+            hits.append(f"trailing -ing clause in {where}")
+        for rx, msg in STYLE_RULES:
+            if rx.search(t):
+                hits.append(f"{msg} in {where}")
+    return "style: " + "; ".join(dict.fromkeys(hits))[:300] if hits else None
+
+
+def _today(now) -> date:
+    return now.astimezone(timezone.utc).date() if isinstance(now, datetime) else now
+
+
+def _gate_sources(sources, event, now, lead_dates) -> str | None:
+    if len(sources) < 2:
+        return f"sources: need at least 2 sources, got {len(sources)}"
+    bad = [s.url for s in sources if not s.ok]
+    if bad:
+        return f"sources: not ok: {bad[0]}"
+    if len({registrable_domain(s.final_url or s.url) for s in sources} - {""}) < 2:
+        return "sources: need at least 2 different domains"
+    ev = _day(event)
+    if not ev:
+        return "sources: invalid event_date"
+    for s in sources:
+        pub = _day(s.published)
+        if pub and abs((pub - ev).days) > SOURCE_WINDOW_DAYS:
+            return f"sources: {s.url} published {s.published}, more than {SOURCE_WINDOW_DAYS} days from the event"
+    today = _today(now)
+    leads = list(lead_dates or [])
+    for i, s in enumerate(sources):
+        for raw in (leads[i] if i < len(leads) else None, s.published):
+            known = _day(raw)
+            if known and (today - known).days > SOURCE_WINDOW_DAYS:
+                return (f"sources: stale source ({raw[:10]}), more than {SOURCE_WINDOW_DAYS} days before the run: "
+                        f"{s.url}")
+    return None
+
+
+def _gate_facts(d, sources) -> tuple[list[str], list[dict]]:
+    fails = []
+    src_texts = [(s.text or "")[:SOURCE_CHARS] for s in sources]  # only what the writer was shown
+    known = set().union(*(_numbers(t) for t in src_texts)) if src_texts else set()
+    prose = " ".join(_plain(t) for _, t in _texts(d))
+    missing = sorted(n for n in _numbers(prose) if n not in known)
+    if missing:
+        fails.append(f"facts: number not in any source: {', '.join(missing[:5])}")
+    kept = []
+    for s in d["subjects"]:
+        v = _subject_value(s).strip()
+        rx = re.compile(r"(?<!\w)" + re.escape(v) + r"(?!\w)", re.I)
+        if v and any(rx.search(t) for t in src_texts):
+            kept.append(s)
+    if not kept:
+        fails.append("facts: no supported subject")
+    return fails, kept
+
+
+def _gate_links(d, index, related_texts) -> str | None:
+    slugs = {r.get("slug") for r in index}
+    found = 0
+    for p in d["paragraphs"]:
+        for m in LINK.finditer(p):
+            anchor, url = m.group(1), m.group(2)
+            if not anchor.strip():
+                return f"links: empty anchor for {url[:80]}"
+            slug = url[len(SITE_TREND):] if url.startswith(SITE_TREND) else ""
+            if not SLUG_RE.match(slug):
+                return f"links: only {SITE_TREND}<slug> links are allowed, got {url[:80]}"
+            if slug not in slugs:
+                return f"links: slug not in the index: {slug}"
+            text = related_texts.get(slug, "")
+            known = _numbers(text)
+            for n in _numbers(anchor):
+                if n not in known:
+                    return f'links: anchor number {n} not in story {slug}'
+            for mo in MONTH_RE.findall(anchor):
+                if not re.search(r"(?<![A-Za-z])" + re.escape(mo) + r"(?![A-Za-z])", text, re.I):
+                    return f"links: anchor month {mo} not in story {slug}"
+            found += 1
+        if BARE_URL_RE.search(LINK.sub(lambda m: m.group(1), p)):
+            return "links: bare URL in text"
+    if related_texts and not found:
+        return "links: no internal link although related stories were given"
+    return None
+
+
+def _gate_repeat(d, sources, index, subjects, event) -> str | None:
+    urls = {_norm_url(u) for s in sources for u in (s.url, s.final_url) if u}
+    mine = {_subject_value(s).strip().lower() for s in subjects}
+    ev = _day(event)
+    for row in index:
+        seen = {_norm_url(_url_value(u)) for u in row.get("sourceUrls") or []}
+        if urls & seen:
+            return f"repeat: source already used by {row.get('slug', '?')}"
+    for row in index:
+        if d.get("follow_up_of") and row.get("slug") == d["follow_up_of"]:
+            continue
+        when = _day(row.get("eventDate")) or _day(row.get("publishedAt"))
+        shared = mine & _index_subjects(row)
+        if shared and (not when or not ev or abs((when - ev).days) <= REPEAT_WINDOW_DAYS):
+            return f'repeat: {row.get("slug", "?")} covers "{sorted(shared)[0]}" within {REPEAT_WINDOW_DAYS} days'
+    return None
+
+
+def check_story(draft, *, sources, index, related_texts, event_date, now, lead_dates=None):
+    """`now` is the run's time (gate 3 fails a source dated more than 7 days before it); `lead_dates`
+    are the news leads' dates in source order (None where unknown)."""
+    d = copy.deepcopy(draft)
+    failures = []
+    if len(d["title"]) > TITLE_MAX:
+        failures.append(f"title: {len(d['title'])} characters, limit {TITLE_MAX}")
+    if len(d["summary"]) > SUMMARY_MAX:
+        failures.append(f"summary: {len(d['summary'])} characters, limit {SUMMARY_MAX}")
+    for g in (_gate_style(d), _gate_sources(sources, event_date, now, lead_dates)):
+        if g:
+            failures.append(g)
+    fact_fails, kept = _gate_facts(d, sources)
+    failures += fact_fails
+    d["subjects"] = kept
+    for g in (_gate_links(d, index, related_texts), _gate_repeat(d, sources, index, kept, event_date)):
+        if g:
+            failures.append(g)
+    return failures, d
