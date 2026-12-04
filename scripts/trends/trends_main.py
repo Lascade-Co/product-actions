@@ -23,12 +23,12 @@ import claude_api
 from claude_api import ClaudeError
 from notify import telegram_send
 from tr_card import fold, render_card
-from tr_gates import check_story
+from tr_gates import NO_INTERNAL_LINK, check_story
 from tr_links import WRAPPER_HOSTS, check_url
 from tr_news import PROVIDERS, find_news
 from tr_report import Report
 from tr_site import SiteClient, SiteError
-from tr_writer import LINK, SITE_TREND, select, to_html, write
+from tr_writer import LINK, RELATED_LINK_RETRY, SITE_TREND, select, to_html, write
 
 ROOT = Path(__file__).resolve().parents[2]
 TOPICS = ROOT / "data" / "trends_topics.json"
@@ -260,20 +260,19 @@ class Run:
         related, texts = self.related_for(sources, ev.get("follow_up_of"))
         follow_up = ev.get("follow_up_of") if ev.get("follow_up_of") in texts else None
         ev = {**ev, "follow_up_of": follow_up}
-        try:
-            draft = write(ev, sources, related, generate=self.generate, outlets=outlets)
-        except ValueError as e:
-            self.report.skip(label, f"writer: {e}")
+        gate = dict(sources=sources, index=self.index, related_texts=texts, event_date=ev["event_date"],
+                    now=self.now, lead_dates=[lead.date for lead, _ in pairs])
+        draft = self.draft(ev, sources, related, outlets, label)
+        if draft is None:
             return
-        except ClaudeError as e:
-            if not e.reason.startswith(MALFORMED_REPLY):
-                raise
-            print(f"[trends] skipped '{label}': Claude reply unusable ({e.reason})")
-            self.report.skip(label, f"writer: Claude reply unusable ({e.reason})")
-            return
-        failures, clean = check_story(draft, sources=sources, index=self.index, related_texts=texts,
-                                      event_date=ev["event_date"], now=self.now,
-                                      lead_dates=[lead.date for lead, _ in pairs])
+        failures, clean = check_story(draft, **gate)
+        if failures == [NO_INTERNAL_LINK]:
+            # One rewrite when the only miss is the related-story link; the new draft passes every gate again.
+            print(f"[trends] '{draft['title']}' linked no related story; asking the writer once more")
+            draft = self.draft(ev, sources, related, outlets, label, retry_note=RELATED_LINK_RETRY)
+            if draft is None:
+                return
+            failures, clean = check_story(draft, **gate)
         if failures:
             print(f"[trends] skipped '{draft['title']}': {'; '.join(failures)}")
             self.report.skip(draft["title"], "; ".join(failures))
@@ -305,6 +304,19 @@ class Run:
             self.report.fail(title, f"publish after card upload: {_reason(status, data)}")
             return
         self.accept(story, f"{self.client.origin}/trends/{slug}")
+
+    def draft(self, ev, sources, related, outlets, label, retry_note=None):
+        """The writer's draft, or None after reporting the skip (bad shape or an unusable Claude reply)."""
+        try:
+            return write(ev, sources, related, generate=self.generate, outlets=outlets, retry_note=retry_note)
+        except ValueError as e:
+            self.report.skip(label, f"writer: {e}")
+        except ClaudeError as e:
+            if not e.reason.startswith(MALFORMED_REPLY):
+                raise
+            print(f"[trends] skipped '{label}': Claude reply unusable ({e.reason})")
+            self.report.skip(label, f"writer: Claude reply unusable ({e.reason})")
+        return None
 
     def preflight(self, clean, story_ev, news):
         """Dry publish to settle the slug (one -<eventDate> retry) before any upload, so a live card

@@ -14,6 +14,7 @@ SOURCE_WINDOW_DAYS = 7
 REPEAT_WINDOW_DAYS = 2
 SITE_TREND = "https://www.marineradar.com/trends/"
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+NO_INTERNAL_LINK = "links: no internal link although related stories were given"
 
 # HARD style rules ported from marineradar-trends/scripts/humanize-check.mjs
 BANNED_WORDS = [
@@ -225,7 +226,7 @@ def _gate_links(d, index, related_texts) -> str | None:
         if BARE_URL_RE.search(LINK.sub(lambda m: m.group(1), p)):
             return "links: bare URL in text"
     if related_texts and not found:
-        return "links: no internal link although related stories were given"
+        return NO_INTERNAL_LINK
     return None
 
 
