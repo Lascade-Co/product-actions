@@ -23,12 +23,12 @@ import claude_api
 from claude_api import ClaudeError
 from notify import telegram_send
 from tr_card import fold, render_card
-from tr_gates import NO_INTERNAL_LINK, check_story
+from tr_gates import check_story
 from tr_links import WRAPPER_HOSTS, check_url
 from tr_news import PROVIDERS, find_news, strip_tracking
 from tr_report import Report
 from tr_site import SiteClient, SiteError
-from tr_writer import LINK, RELATED_LINK_RETRY, SITE_TREND, select, to_html, write
+from tr_writer import LINK, SITE_TREND, select, to_html, write
 
 ROOT = Path(__file__).resolve().parents[2]
 TOPICS = ROOT / "data" / "trends_topics.json"
@@ -90,6 +90,15 @@ def card_inputs(draft: dict, event_date: str) -> tuple[str, str, str]:
     kicker = next((s["value"] for s in subjects if s.get("kind") == "place"), None) \
         or next((s["value"] for s in subjects if s.get("kind") == "keyword"), None) or "Maritime"
     return title, kicker, date_label(event_date)
+
+
+LENGTH_FAILURES = ("title:", "summary:")
+
+
+def length_retry_note(failures: list[str]) -> str:
+    """Our own retry text for length-only failures, e.g. "summary: 166 characters, limit 160"."""
+    return ("it was too long (" + "; ".join(failures) + "). Write the story again and keep the title and "
+            "summary within their limits.")
 
 
 def stale_event(event_date: str, now: datetime) -> bool:
@@ -272,10 +281,10 @@ class Run:
         if ev is None:
             return
         failures, clean = check_story(draft, **gate)
-        if failures == [NO_INTERNAL_LINK]:
-            # One rewrite when the only miss is the related-story link; the new draft passes every gate again.
-            print(f"[trends] '{draft['title']}' linked no related story; asking the writer once more")
-            draft = self.draft(ev, sources, related, outlets, label, retry_note=RELATED_LINK_RETRY)
+        if failures and all(f.startswith(LENGTH_FAILURES) for f in failures):
+            # One rewrite when the only misses are title/summary lengths; the new draft passes every gate again.
+            print(f"[trends] '{draft['title']}' over a length limit; asking the writer once more")
+            draft = self.draft(ev, sources, related, outlets, label, retry_note=length_retry_note(failures))
             if draft is None:
                 return
             ev, gate = self.dated(ev, gate, draft)

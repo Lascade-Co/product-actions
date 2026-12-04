@@ -180,9 +180,9 @@ def test_select_why_is_optional():
     assert out[0]["why"] == ""
 
 
-def test_write_requires_a_related_link_only_when_related_stories_are_given():
-    rule = ("Link at least one of the related stories below where it is relevant to this story; "
-            "use the exact URL https://www.marineradar.com/trends/<slug>")
+def test_write_offers_related_links_only_when_related_stories_are_given():
+    rule = tr_writer.RELATED_LINK_RULE
+    assert "only if it is about the same vessel, place or event" in rule and "link nothing" in rule
     sources = [src("https://a.com/1", "a"), src("https://b.com/2", "b")]
     with_related = stub(dict(GOOD))
     write(story([1, 2]), sources, [{"slug": "old", "title": "Old tale"}], generate=with_related)
@@ -199,9 +199,9 @@ def test_write_retry_note_follows_the_rules_only_when_given():
     write(story([1, 2]), sources, related, generate=plain)
     assert "previous draft" not in plain.calls[0]
     again = stub(dict(GOOD))
-    write(story([1, 2]), sources, related, generate=again, retry_note=tr_writer.RELATED_LINK_RETRY)
+    write(story([1, 2]), sources, related, generate=again, retry_note="it was too long (summary: 166 characters).")
     prompt = again.calls[0]
-    note = "Your previous draft of this story was rejected: " + tr_writer.RELATED_LINK_RETRY
+    note = "Your previous draft of this story was rejected: it was too long (summary: 166 characters)."
     assert note in prompt and prompt.index(note) < prompt.index("Related stories (slugs you may link)")
 
 

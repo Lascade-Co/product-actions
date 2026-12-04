@@ -344,50 +344,66 @@ def test_related_story_linked_publishes_with_only_linked_related(world):
     site = _related_site()
     seen = []
     assert world["run"](site, gen([EVENT_A], drafts=(draft, DRAFT_B), seen=seen)) == 0
-    assert "Link at least one of the related stories" in next(p for p in seen if p.startswith("You write"))
+    assert "Link a related story below only if" in next(p for p in seen if p.startswith("You write"))
     [story] = site.bodies("/api/trends/stories?dry=1")
     assert story["related"] == [{"slug": OLDER["slug"], "title": OLDER["title"]}]
-
-
-LINKED_A = dict(DRAFT_A, paragraphs=[
-    "gCaptain reports Iranian forces seized the tanker Talara, which was "
-    "[detained near Hormuz](https://www.marineradar.com/trends/talara-detained-near-hormuz) before.",
-    "Reuters says the crew of 21 is safe."])
 
 
 def _writes(seen):
     return [p for p in seen if p.startswith("You write")]
 
 
-def test_related_story_not_linked_twice_is_skipped_after_one_retry(world):
-    site = _related_site()
-    seen = []
-    assert world["run"](site, gen([EVENT_A], seen=seen)) == 0
-    first, second = _writes(seen)  # exactly one retry
-    assert "previous draft of this story was rejected" not in first
-    assert "previous draft of this story was rejected: it linked none of the related stories" in second
-    assert site.posts("/api/trends/stories") == []
-    assert "links: no internal link" in world["sent"][0][2]
-
-
-def test_related_story_linked_on_the_retry_publishes(world):
-    drafts = iter([DRAFT_A, LINKED_A])
+def _sequence(*drafts):
+    """Claude stub: selection returns EVENT_A; each writer call returns the next draft."""
+    it = iter(drafts)
 
     def generate(prompt):
         if prompt.startswith("You choose"):
             return {"stories": [EVENT_A]}
-        return json.loads(json.dumps(next(drafts)))
+        return json.loads(json.dumps(next(it)))
+    return generate
 
+
+LONG_SUMMARY = "Iranian forces seized the tanker Talara in the Strait of Hormuz on Wednesday, gCaptain and Reuters report. " * 2
+
+
+def test_related_story_not_linked_still_publishes_without_a_retry(world):
     site = _related_site()
-    assert world["run"](site, generate) == 0
+    seen = []
+    assert world["run"](site, gen([EVENT_A], seen=seen)) == 0
+    assert len(_writes(seen)) == 1
     [story] = site.bodies("/api/trends/stories?dry=1")
-    assert story["related"] == [{"slug": OLDER["slug"], "title": OLDER["title"]}]
-    assert "talara-detained-near-hormuz" in story["contentHtml"]
+    assert story["related"] == [] and "/trends/" not in story["contentHtml"]
+
+
+def test_over_long_summary_is_rewritten_once_and_published(world):
+    site = FakeSite()
+    seen = []
+    gen_ = _sequence(dict(DRAFT_A, summary=LONG_SUMMARY), DRAFT_A)
+    assert world["run"](site, lambda p: (seen.append(p), gen_(p))[1]) == 0
+    first, second = _writes(seen)
+    assert "previous draft of this story was rejected" not in first
+    assert (f"previous draft of this story was rejected: it was too long (summary: {len(LONG_SUMMARY.strip())} characters, "
+            "limit 160)") in second
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert story["summary"] == DRAFT_A["summary"]
+
+
+def test_over_long_twice_is_skipped_after_one_retry(world):
+    site = FakeSite()
+    seen = []
+    long_ = dict(DRAFT_A, summary=LONG_SUMMARY, title="T" * 61)
+    gen_ = _sequence(long_, long_)
+    assert world["run"](site, lambda p: (seen.append(p), gen_(p))[1]) == 0
+    assert len(_writes(seen)) == 2
+    assert "title: 61 characters, limit 60" in _writes(seen)[1]
+    assert site.posts("/api/trends/stories") == []
+    assert "summary: " in world["sent"][0][2]
 
 
 def test_no_retry_when_another_gate_also_fails(world):
-    bad = dict(DRAFT_A, paragraphs=["gCaptain reports 99 crew were detained."])
-    site = _related_site()
+    bad = dict(DRAFT_A, summary=LONG_SUMMARY, paragraphs=["gCaptain reports 99 crew were detained."])
+    site = FakeSite()
     seen = []
     assert world["run"](site, gen([EVENT_A], drafts=(bad, DRAFT_B), seen=seen)) == 0
     assert len(_writes(seen)) == 1
