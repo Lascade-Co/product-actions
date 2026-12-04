@@ -27,6 +27,9 @@ WRITE_RULES = """Rules:
 - List every vessel and place the story is about as subjects. Vessel names are kind "keyword"; places are kind "place".
 - Internal links are markdown [anchor](https://www.marineradar.com/trends/<slug>) and may point only at the slugs listed under related stories."""
 
+RETRY_HEAD = "\n\nYour previous draft of this story was rejected: "
+RELATED_LINK_RETRY = ("it linked none of the related stories. Write the story again and link at least one of them "
+                      "with its exact URL https://www.marineradar.com/trends/<slug>.")
 RELATED_LINK_RULE = ("\n- Link at least one of the related stories below where it is relevant to this story; "
                      "use the exact URL https://www.marineradar.com/trends/<slug>")
 
@@ -121,7 +124,8 @@ Reply with a single JSON object: {{"stories":[{{"lead_ids":[1,2],"event_date":"Y
     return out[:max_stories]
 
 
-def write(event, sources, related, generate=generate_json, outlets=None):
+def write(event, sources, related, generate=generate_json, outlets=None, retry_note=None):
+    """`retry_note`: our own fixed text saying why the previous draft was rejected (never third-party data)."""
     outlets = outlets or {}
 
     def block(i, s):
@@ -140,7 +144,7 @@ def write(event, sources, related, generate=generate_json, outlets=None):
 Event date: {ed if _real_date(ed) else 'unknown'}
 follow_up_of: {_esc(fu) if fu else 'null'}
 
-{WRITE_RULES}{RELATED_LINK_RULE if related else ""}
+{WRITE_RULES}{RELATED_LINK_RULE if related else ""}{RETRY_HEAD + retry_note if retry_note else ""}
 
 Related stories (slugs you may link):
 <related>

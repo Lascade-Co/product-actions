@@ -346,11 +346,49 @@ def test_related_story_linked_publishes_with_only_linked_related(world):
     assert story["related"] == [{"slug": OLDER["slug"], "title": OLDER["title"]}]
 
 
-def test_related_story_not_linked_is_skipped_by_the_links_gate(world):
+LINKED_A = dict(DRAFT_A, paragraphs=[
+    "gCaptain reports Iranian forces seized the tanker Talara, which was "
+    "[detained near Hormuz](https://www.marineradar.com/trends/talara-detained-near-hormuz) before.",
+    "Reuters says the crew of 21 is safe."])
+
+
+def _writes(seen):
+    return [p for p in seen if p.startswith("You write")]
+
+
+def test_related_story_not_linked_twice_is_skipped_after_one_retry(world):
     site = _related_site()
-    assert world["run"](site, gen([EVENT_A])) == 0
+    seen = []
+    assert world["run"](site, gen([EVENT_A], seen=seen)) == 0
+    first, second = _writes(seen)  # exactly one retry
+    assert "previous draft of this story was rejected" not in first
+    assert "previous draft of this story was rejected: it linked none of the related stories" in second
     assert site.posts("/api/trends/stories") == []
     assert "links: no internal link" in world["sent"][0][2]
+
+
+def test_related_story_linked_on_the_retry_publishes(world):
+    drafts = iter([DRAFT_A, LINKED_A])
+
+    def generate(prompt):
+        if prompt.startswith("You choose"):
+            return {"stories": [EVENT_A]}
+        return json.loads(json.dumps(next(drafts)))
+
+    site = _related_site()
+    assert world["run"](site, generate) == 0
+    [story] = site.bodies("/api/trends/stories?dry=1")
+    assert story["related"] == [{"slug": OLDER["slug"], "title": OLDER["title"]}]
+    assert "talara-detained-near-hormuz" in story["contentHtml"]
+
+
+def test_no_retry_when_another_gate_also_fails(world):
+    bad = dict(DRAFT_A, paragraphs=["gCaptain reports 99 crew were detained."])
+    site = _related_site()
+    seen = []
+    assert world["run"](site, gen([EVENT_A], drafts=(bad, DRAFT_B), seen=seen)) == 0
+    assert len(_writes(seen)) == 1
+    assert "facts: number not in any source: 99" in world["sent"][0][2]
 
 
 @pytest.mark.parametrize("reason", ["invalid-json", "incomplete-response:max_tokens", "empty-response"])
@@ -443,7 +481,9 @@ def test_one_failed_provider_is_named_and_the_run_continues(world):
 def test_gate_failure_skips_the_story_with_its_reason(world):
     bad = dict(DRAFT_A, paragraphs=["gCaptain reports 99 crew were detained."])
     site = FakeSite()
-    assert world["run"](site, gen([EVENT_A], drafts=(bad, DRAFT_B))) == 0
+    seen = []
+    assert world["run"](site, gen([EVENT_A], drafts=(bad, DRAFT_B), seen=seen)) == 0
+    assert len(_writes(seen)) == 1  # only the missing related link earns a retry
     assert site.posts("/api/trends/stories") == []
     assert "facts: number not in any source: 99" in world["sent"][0][2]
 

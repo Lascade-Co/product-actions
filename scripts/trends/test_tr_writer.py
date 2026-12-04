@@ -190,6 +190,19 @@ def test_write_requires_a_related_link_only_when_related_stories_are_given():
     assert rule not in without.calls[0]
 
 
+def test_write_retry_note_follows_the_rules_only_when_given():
+    sources = [src("https://a.com/1", "a"), src("https://b.com/2", "b")]
+    related = [{"slug": "old", "title": "Old tale"}]
+    plain = stub(dict(GOOD))
+    write(story([1, 2]), sources, related, generate=plain)
+    assert "previous draft" not in plain.calls[0]
+    again = stub(dict(GOOD))
+    write(story([1, 2]), sources, related, generate=again, retry_note=tr_writer.RELATED_LINK_RETRY)
+    prompt = again.calls[0]
+    note = "Your previous draft of this story was rejected: " + tr_writer.RELATED_LINK_RETRY
+    assert note in prompt and prompt.index(note) < prompt.index("Related stories (slugs you may link)")
+
+
 def test_write_rules_ask_for_english():
     assert "- Write in English." in tr_writer.WRITE_RULES
     gen = stub(dict(GOOD))
