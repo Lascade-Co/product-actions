@@ -165,3 +165,23 @@ def test_page_wrapped_in_form_is_not_near_empty(monkeypatch):
     r = check({"news.example.com": Resp(200, text=html)}, monkeypatch=monkeypatch)
     assert r.ok and not r.blocked
     assert r.text.startswith("The tanker was seized")  # short chrome-stripped text falls back to light-stripped
+
+
+def test_site_name_from_og_meta(monkeypatch):
+    head = '<meta property="og:site_name" content=" The Jerusalem Post ">'
+    r = check({"news.example.com": page(extra_head=head)}, monkeypatch=monkeypatch)
+    assert r.ok and r.site_name == "The Jerusalem Post"
+
+
+def test_site_name_from_json_ld_publisher(monkeypatch):
+    ld = json.dumps({"@type": "NewsArticle", "publisher": {"@type": "Organization", "name": "ABC News"}})
+    r = check({"news.example.com": page(extra_head=f'<script type="application/ld+json">{ld}</script>')},
+              monkeypatch=monkeypatch)
+    assert r.site_name == "ABC News"
+
+
+def test_site_name_rejects_urls_and_long_text():
+    assert tr_links.site_name('<meta property="og:site_name" content="https://www.example.com">') == ""
+    assert tr_links.site_name('<meta property="og:site_name" content="www.example.com">') == ""
+    assert tr_links.site_name(f'<meta property="og:site_name" content="{"x" * 61}">') == ""
+    assert tr_links.site_name("<html><head></head></html>") == ""

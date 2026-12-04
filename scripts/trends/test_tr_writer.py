@@ -100,7 +100,7 @@ GOOD = {"title": "Tanker fire off Fujairah", "summary": "A tanker caught fire.",
         "paragraphs": ["One [Old](https://www.marineradar.com/trends/old).", "Two."],
         "subjects": [{"kind": "place", "value": "Fujairah"}, {"kind": "keyword", "value": "MV Foo"},
                      {"kind": "company", "value": "Dropped"}],
-        "social": {"x": "x", "instagram": "i", "forum": "f"}, "follow_up_of": None}
+        "social": {"x": "x", "instagram": "i", "forum": "f"}, "follow_up_of": None, "event_date": "2026-12-03"}
 
 
 def test_write_passes_sources_and_related_into_prompt():
@@ -117,7 +117,9 @@ def test_write_passes_sources_and_related_into_prompt():
     assert "<related>" in p and 'outlet="Reuters &amp; Co"' in p
     assert out["follow_up_of"] == "old"
     assert out["subjects"] == [{"kind": "place", "value": "Fujairah"}, {"kind": "keyword", "value": "MV Foo"}]
-    assert set(out) == {"title", "summary", "paragraphs", "subjects", "social", "follow_up_of"}
+    assert set(out) == {"title", "summary", "paragraphs", "event_date", "subjects", "social", "follow_up_of"}
+    assert out["event_date"] == "2026-12-03"
+    assert '"event_date" (YYYY-MM-DD: the day the event itself happened' in p
 
 
 def test_write_ignores_model_follow_up_and_maps_vessel():

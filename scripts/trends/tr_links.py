@@ -69,6 +69,7 @@ class LinkResult:
     text: str = ""
     published: str | None = None
     blocked: bool = False  # not ok, but only because we were not allowed to look
+    site_name: str = ""  # the outlet's own name (og:site_name / JSON-LD publisher), when the page gives one
 
 
 def _strip_chrome(soup: BeautifulSoup) -> None:
@@ -156,6 +157,38 @@ def _published(html: str) -> str | None:
     return None
 
 
+SITE_NAME_MAX = 60
+
+
+def _clean_name(v) -> str:
+    name = re.sub(r"\s+", " ", v).strip() if isinstance(v, str) else ""
+    if not name or len(name) > SITE_NAME_MAX or re.search(r"https?://|www\.|[<>{}|]", name, re.I):
+        return ""
+    return name
+
+
+def site_name(html: str) -> str:
+    """The outlet's name as the page states it (og:site_name, application-name, JSON-LD publisher), or ""."""
+    soup = BeautifulSoup(html[:BODY_LIMIT], "html.parser")
+    for attrs in ({"property": "og:site_name"}, {"name": "og:site_name"}, {"name": "application-name"}):
+        tag = soup.find("meta", attrs=attrs)
+        name = _clean_name(tag.get("content") if tag else None)
+        if name:
+            return name
+    for s in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(s.string or s.get_text() or "")
+        except ValueError:
+            continue
+        for node in data if isinstance(data, list) else [data]:
+            pub = node.get("publisher") if isinstance(node, dict) else None
+            pub = pub[0] if isinstance(pub, list) and pub else pub
+            name = _clean_name(pub.get("name") if isinstance(pub, dict) else None)
+            if name:
+                return name
+    return ""
+
+
 def _find_date_published(node) -> str | None:
     if isinstance(node, dict):
         d = _day(node.get("datePublished"))
@@ -220,8 +253,8 @@ def resolve_redirects(session, url: str) -> str:
 def check_url(session, url: str, *, source: bool) -> LinkResult:
     url = (url or "").strip()
 
-    def res(ok, reason, final=None, status=None, text="", published=None, blocked=False):
-        return LinkResult(url, final or url, status, ok, reason, text, published, blocked)
+    def res(ok, reason, final=None, status=None, text="", published=None, blocked=False, site_name=""):
+        return LinkResult(url, final or url, status, ok, reason, text, published, blocked, site_name)
 
     def dead(reason, final=None, status=None):
         return res(False, reason, final, status)
@@ -301,7 +334,8 @@ def check_url(session, url: str, *, source: bool) -> LinkResult:
                            blocked=True)
             if len(text) < 200 and len(check_text) > len(text):
                 text = check_text  # e.g. the whole article sits inside a <form>
-            return res(True, f"HTTP {status}", current, status, text[:TEXT_LIMIT], _published(html))
+            return res(True, f"HTTP {status}", current, status, text[:TEXT_LIMIT], _published(html),
+                       site_name=site_name(html))
         return res(False, f"HTTP {status} (blocked to automated fetch, not confirmed dead)", current, status,
                    blocked=True)
     return dead(f"more than {MAX_REDIRECTS} redirects", current)

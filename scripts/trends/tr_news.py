@@ -196,6 +196,18 @@ def _scrapecreators(session, topic, now, keys):
 PROVIDERS = [("gemini", _gemini), ("openai", _openai), ("scrapecreators", _scrapecreators)]
 
 
+def strip_tracking(url: str) -> str:
+    """The URL without tracking query params (utm_*, fbclid, ...) or fragment; everything else as given."""
+    try:
+        p = urlparse(url.strip())
+    except ValueError:
+        return url
+    if not p.query and not p.fragment:
+        return url.strip()
+    q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if not TRACKING_PARAM.match(k)]
+    return urlunparse((p.scheme, p.netloc, p.path, p.params, urlencode(q), ""))
+
+
 def normalize_url(url: str) -> str:
     p = urlparse(url.strip())
     q = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=True) if not TRACKING_PARAM.match(k)]
@@ -262,4 +274,5 @@ def find_news(session, topics: list[str], now: datetime, keys: dict) -> tuple[li
             lead.url = resolve_redirects(session, lead.url)
             if not lead.outlet or lead.outlet in WRAPPER_HOSTS:
                 lead.outlet = _outlet(lead.url)
+        lead.url = strip_tracking(lead.url)
     return [l for l, _ in keep(merge(survivors))], failed

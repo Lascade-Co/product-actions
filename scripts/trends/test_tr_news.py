@@ -205,3 +205,19 @@ def test_unexpected_200_shapes_are_provider_failures(monkeypatch):
     for g in (null, Resp(payload=[]), Resp(payload={"candidates": [None]})):
         leads, failed = tr_news.find_news(Fake(routes(g=g)), ["a"], NOW, KEYS)
         assert failed == ["gemini"] and leads
+
+
+def test_strip_tracking_drops_only_tracking_params_and_the_fragment():
+    assert tr_news.strip_tracking(
+        "https://www.jpost.com/middle-east/article-916370?utm_source=openai") == \
+        "https://www.jpost.com/middle-east/article-916370"
+    assert tr_news.strip_tracking("https://a.com/News/1/?id=7&utm_medium=x&fbclid=y#top") == "https://a.com/News/1/?id=7"
+    assert tr_news.strip_tracking("https://a.com/News/1/") == "https://a.com/News/1/"  # case and slash kept
+
+
+def test_lead_urls_lose_tracking_params(monkeypatch):
+    no_sleep(monkeypatch)
+    f = Fake(routes(o=openai(url="https://gcaptain.com/ship-fire-at-port/?utm_source=openai"), s=sc([])))
+    leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
+    assert "https://gcaptain.com/ship-fire-at-port/" in [l.url for l in leads]
+    assert not any("utm_" in l.url for l in leads)

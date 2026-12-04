@@ -25,7 +25,7 @@ from notify import telegram_send
 from tr_card import fold, render_card
 from tr_gates import NO_INTERNAL_LINK, check_story
 from tr_links import WRAPPER_HOSTS, check_url
-from tr_news import PROVIDERS, find_news
+from tr_news import PROVIDERS, find_news, strip_tracking
 from tr_report import Report
 from tr_site import SiteClient, SiteError
 from tr_writer import LINK, RELATED_LINK_RETRY, SITE_TREND, select, to_html, write
@@ -165,7 +165,10 @@ def _host(url: str) -> str:
         return ""
 
 
-def _outlet(lead, final_url: str) -> str:
+def _outlet(lead, final_url: str, site_name: str = "") -> str:
+    """The outlet's own name from its page, else the provider's outlet, else the final host."""
+    if site_name:
+        return site_name
     if lead.outlet and lead.outlet not in WRAPPER_HOSTS:
         return lead.outlet
     return re.sub(r"^www\.", "", _host(final_url))
@@ -252,9 +255,9 @@ class Run:
         sources = [res for _, res in pairs]
         outlets, news = {}, []
         for lead, res in pairs:
-            outlet = _outlet(lead, res.final_url)
+            outlet = _outlet(lead, res.final_url, res.site_name)
             outlets[res.final_url] = outlets[lead.url] = outlet
-            news.append({"url": res.final_url, "title": lead.title, "outlet": outlet})
+            news.append({"url": strip_tracking(res.final_url), "title": lead.title, "outlet": outlet})
         label = ev.get("why") or ", ".join(lead.title for lead, _ in pairs)[:120] or "event"
 
         related, texts = self.related_for(sources, ev.get("follow_up_of"))
@@ -265,12 +268,18 @@ class Run:
         draft = self.draft(ev, sources, related, outlets, label)
         if draft is None:
             return
+        ev, gate = self.dated(ev, gate, draft)
+        if ev is None:
+            return
         failures, clean = check_story(draft, **gate)
         if failures == [NO_INTERNAL_LINK]:
             # One rewrite when the only miss is the related-story link; the new draft passes every gate again.
             print(f"[trends] '{draft['title']}' linked no related story; asking the writer once more")
             draft = self.draft(ev, sources, related, outlets, label, retry_note=RELATED_LINK_RETRY)
             if draft is None:
+                return
+            ev, gate = self.dated(ev, gate, draft)
+            if ev is None:
                 return
             failures, clean = check_story(draft, **gate)
         if failures:
@@ -304,6 +313,18 @@ class Run:
             self.report.fail(title, f"publish after card upload: {_reason(status, data)}")
             return
         self.accept(story, f"{self.client.origin}/trends/{slug}")
+
+    def dated(self, ev, gate, draft):
+        """The event and gate inputs re-dated to the writer's event date (read from the full sources; the
+        selection only saw lead snippets). (None, None) after reporting the skip when that date is stale."""
+        when = draft["event_date"]
+        if when != ev["event_date"]:
+            print(f"[trends] event date {ev['event_date']} -> {when} (from the writer)")
+        if stale_event(when, self.now):
+            print(f"[trends] skipped '{draft['title']}': stale event ({when})")
+            self.report.skip(draft["title"], f"stale event ({when})")
+            return None, None
+        return {**ev, "event_date": when}, {**gate, "event_date": when}
 
     def draft(self, ev, sources, related, outlets, label, retry_note=None):
         """The writer's draft, or None after reporting the skip (bad shape or an unusable Claude reply)."""
