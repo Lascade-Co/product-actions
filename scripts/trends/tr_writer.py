@@ -28,10 +28,9 @@ WRITE_RULES = """Rules:
 - Internal links are markdown [anchor](https://www.marineradar.com/trends/<slug>) and may point only at the slugs listed under related stories."""
 
 RETRY_HEAD = "\n\nYour previous draft of this story was rejected: "
-RELATED_LINK_RETRY = ("it linked none of the related stories. Write the story again and link at least one of them "
-                      "with its exact URL https://www.marineradar.com/trends/<slug>.")
-RELATED_LINK_RULE = ("\n- Link at least one of the related stories below where it is relevant to this story; "
-                     "use the exact URL https://www.marineradar.com/trends/<slug>")
+RELATED_LINK_RULE = ("\n- Link a related story below only if it is about the same vessel, place or event as this story, "
+                     "with its exact URL https://www.marineradar.com/trends/<slug>. If none is, link nothing; "
+                     "never add a link just to have one.")
 
 
 def registrable_domain(url: str) -> str:

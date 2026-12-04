@@ -14,7 +14,6 @@ SOURCE_WINDOW_DAYS = 7
 REPEAT_WINDOW_DAYS = 2
 SITE_TREND = "https://www.marineradar.com/trends/"
 SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-NO_INTERNAL_LINK = "links: no internal link although related stories were given"
 
 # HARD style rules ported from marineradar-trends/scripts/humanize-check.mjs
 BANNED_WORDS = [
@@ -233,7 +232,6 @@ def _gate_facts(d, sources) -> tuple[list[str], list[dict]]:
 
 def _gate_links(d, index, related_texts) -> str | None:
     slugs = {r.get("slug") for r in index}
-    found = 0
     for p in d["paragraphs"]:
         for m in LINK.finditer(p):
             anchor, url = m.group(1), m.group(2)
@@ -252,11 +250,8 @@ def _gate_links(d, index, related_texts) -> str | None:
             for mo in MONTH_RE.findall(anchor):
                 if not re.search(r"(?<![A-Za-z])" + re.escape(mo) + r"(?![A-Za-z])", text, re.I):
                     return f"links: anchor month {mo} not in story {slug}"
-            found += 1
         if BARE_URL_RE.search(LINK.sub(lambda m: m.group(1), p)):
             return "links: bare URL in text"
-    if related_texts and not found:
-        return NO_INTERNAL_LINK
     return None
 
 

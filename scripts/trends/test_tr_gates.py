@@ -162,8 +162,8 @@ def test_links_gate_passes_valid_link():
     assert not fails(linked(), "links", index=[REL], related_texts={"old-story": "text"})
 
 
-def test_links_gate_requires_link_when_related_nonempty():
-    assert fails(gate="links", index=[REL], related_texts={"old-story": "text"})
+def test_links_gate_does_not_require_a_link():
+    assert not fails(gate="links", index=[REL], related_texts={"old-story": "text"})
     assert not fails(gate="links", index=[REL], related_texts={})
 
 
