@@ -626,7 +626,7 @@ def test_workflow_contract():
     path = ROOT / ".github" / "workflows" / "trends-pipeline.yml"
     text = path.read_text()
     wf = yaml.load(text, Loader=yaml.BaseLoader)
-    assert wf["on"]["schedule"] == [{"cron": "20 */6 * * *"}]
+    assert wf["on"]["schedule"] == [{"cron": "25 */6 * * *"}]
     inputs = wf["on"]["workflow_dispatch"]["inputs"]
     assert inputs["dry_run"]["type"] == "boolean" and inputs["dry_run"]["default"] == "true"
     assert inputs["max_stories"]["default"] == "4"

@@ -18,7 +18,7 @@ on:
         description: At most this many stories this run
         default: '4'
   schedule:
-    - cron: '20 */6 * * *'
+    - cron: '25 */6 * * *'
 
 permissions:
   contents: read
