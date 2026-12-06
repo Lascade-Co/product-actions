@@ -98,3 +98,22 @@ def test_workflow_inherits_all_optional_desk_configuration_without_overrides():
         assert optional.isdisjoint(scope.get('env', {}))
     assert 'env -i' not in run['run'] and 'unset ' not in run['run']
     assert all(name in workflow_text for name in optional)
+
+
+def test_measures_distinguishes_desk_and_editorial_corrections():
+    rows = [{'slug':'original','correctedBy':'follow-up'},
+            {'slug':'another','correctedBy':'correction'},
+            {'slug':'original','correctedBy':'follow-up'},
+            {'slug':'disputed-only','disputed':True}]
+    editorial = [{'slug':'original'}, {'slug':'editorial-only'}]
+    result = measures(rows, [], editorial, NOW)
+    assert result['desk_corrections'] == 2
+    assert result['wrong_stories'] == 2
+    rendered = Report(False, daily=result).render()
+    assert 'desk_corrections: 2' in rendered and 'editorial_takedowns_corrections: 2' in rendered
+
+
+def test_missing_editorial_log_does_not_hide_known_desk_corrections():
+    result = measures([{'slug':'original','correctedBy':'correction'}], [], None, NOW)
+    assert result['desk_corrections'] == 1
+    assert result['wrong_stories'] == 'not measured (corrections unavailable)'

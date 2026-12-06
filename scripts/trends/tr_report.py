@@ -39,7 +39,8 @@ class Report:
         lines.extend(escape(n) for n in self.notices)
         if self.daily:
             lines.append("<b>Daily measures</b>")
-            lines.extend(escape(f"{k}: {v}") for k, v in self.daily.items())
+            lines.extend(escape(f"{'editorial_takedowns_corrections' if k == 'wrong_stories' else k}: {v}")
+                         for k, v in self.daily.items())
         if self.fatal:
             lines.append(f"<b>Run failed:</b> {escape(self.fatal)}")
         verb = "Would publish" if self.dry else "Published"
@@ -98,6 +99,7 @@ def measures(index, leads, corrections, now, traffic=None):
         "coverage": f"{len(benchmark & covered)}/{len(benchmark)}",
         "median_minutes": round(median(delays), 1) if delays else "not measured (no timed leads)",
         "wrong_stories": len(corrections) if corrections is not None else "not measured (corrections unavailable)",
+        "desk_corrections": len({r['slug'] for r in index if r.get('slug') and r.get('correctedBy')}),
         "unconfirmed_72h": sum(r.get("status") == "developing" and bool(_timestamp(r.get("publishedAt")))
                                and now - _timestamp(r["publishedAt"]) >= timedelta(hours=72) for r in index),
         "traffic": traffic or "not measured (Search Console access not configured)",

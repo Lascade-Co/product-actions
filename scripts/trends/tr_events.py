@@ -57,7 +57,7 @@ def _tokens(text):
     return set(re.findall(r'[a-z0-9]{4,}', (text or '').lower())) - {'ship', 'vessel', 'after', 'with', 'near', 'port'}
 
 
-def group_events(leads, index, open_events=(), generate=None, now=None):
+def group_events(leads, index, open_events=(), generate=None, now=None, rejected=None):
     """Only new leads trigger grouping; IDs from open state or the 30-day index are authoritative."""
     if not leads:
         return []
@@ -118,13 +118,16 @@ Both must be real dates; incident <= development <= today. Return JSON {{"events
     if not isinstance(groups, list):
         raise ValueError('grouping must return events')
     by_slug = {r.get('slug'): r for r in indexed if r.get('slug')}
-    out, used = [], set()
+    out, used, referenced = [], set(), set()
     for group in groups:
         if not isinstance(group, dict):
-            continue
+            raise ValueError('grouping events must contain objects')
         ids = group.get('lead_ids')
         if not isinstance(ids, list) or any(type(i) is not int for i in ids):
-            continue
+            raise ValueError('grouping lead_ids must be integers')
+        if not ids or any(not 1 <= i <= len(leads) for i in ids):
+            raise ValueError('grouping lead_ids must identify submitted leads')
+        referenced.update(ids)
         selected = [leads[i - 1] for i in dict.fromkeys(ids) if 1 <= i <= len(leads)]
         urls = list(dict.fromkeys(_get(l, 'url') for l in selected if _get(l, 'url')))
         incident, development = _day(group.get('event_date')), _day(group.get('development_date'))
@@ -178,7 +181,39 @@ Both must be real dates; incident <= development <= today. Return JSON {{"events
         event['first_report_at'] = min(full_times, key=_time) if full_times else None
         used.update(urls)
         out.append(event)
+    if rejected is not None:
+        low_importance = {url for event in out if event['importance'] < 3 for url in event['new_lead_urls']}
+        for i, lead in enumerate(leads, 1):
+            if _get(lead, 'url') in low_importance:
+                rejected.append({'lead': lead, 'reason': 'grouping: below importance threshold'})
+            elif i not in referenced:
+                rejected.append({'lead': lead, 'reason': 'grouping: no qualifying maritime event'})
     return out
+
+
+_ORIGIN_ALIASES = {
+    'bloomberg': 'bloomberg', 'bloombergcom': 'bloomberg',
+    'lloydslist': 'lloydslist', 'lloydslistcom': 'lloydslist',
+    'tradewinds': 'tradewinds', 'tradewindsnewscom': 'tradewinds',
+    'reuters': 'reuters', 'reuterscom': 'reuters', 'thomsonreuters': 'reuters',
+    'ap': 'associatedpress', 'associatedpress': 'associatedpress',
+    'apnewscom': 'associatedpress', 'aporg': 'associatedpress',
+    'afp': 'afp', 'afpcom': 'afp', 'agencefrancepresse': 'afp',
+    'ukmto': 'ukmto', 'ukmtoorg': 'ukmto', 'ukmaritimetradeoperations': 'ukmto',
+    'unitedkingdommaritimetradeoperations': 'ukmto',
+}
+
+
+def _origin_identity(value):
+    """Resolve common wire/authority aliases before counting independently reported sources."""
+    name = str(value).strip().casefold()
+    name = re.sub(r'^(?:according to|via)\b[\s:,-]*', '', name)
+    if name.startswith(('http://', 'https://')):
+        name = registrable_domain(name)
+    name = name.removeprefix('www.')
+    name = re.sub(r'^the\s+', '', name)
+    identity = re.sub(r'[\W_]', '', name)
+    return _ORIGIN_ALIASES.get(identity, identity)
 
 
 def agreement(event, sources, published_claims=None, generate=None):
@@ -219,12 +254,7 @@ conflicting claims require attribution. Return JSON {{"agrees":true,"new_facts":
         if canonical in found:
             continue
         found.add(canonical)
-        origin = str(row.get('origin') or registrable_domain(canonical)).strip().lower()
-        origin = re.sub(r'^(according to|via)\s+', '', origin).removeprefix('www.')
-        if re.match(r'^(?:https?://)?(?:www\.)?reuters(?:\.com)?/?$', origin):
-            origin = 'reuters'
-        if origin.startswith(('http://', 'https://')):
-            origin = registrable_domain(origin)
+        origin = _origin_identity(row.get('origin') or registrable_domain(canonical))
         checked.append({**row, 'url': canonical, 'origin': origin})
     if len(found) != len({s.final_url or s.url for s in sources}):
         raise ValueError('agreement omitted a source')
@@ -340,6 +370,7 @@ def resume_pending(desk, index, publish, patch, now, alert=None):
             if event:
                 event = copy.deepcopy(event)
                 event.update(published_slug=slug, needs_publish=False, pending_leads=[],
+                             event_date=job['draft'].get('eventDate', event.get('event_date')),
                              status=job['draft'].get('status', event.get('status', 'developing')),
                              disputed=job['draft'].get('disputed', False), updated_at=_iso(now))
                 claims = ' '.join(str(job['draft'].get(k) or '') for k in ('summary', 'contentHtml')).strip()

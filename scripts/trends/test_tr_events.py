@@ -383,3 +383,85 @@ def test_recent_followup_reopens_source_recheck_after_old_event_creation():
     now=datetime(2026,12,5,12,tzinfo=timezone.utc)
     updated,leads=recheck_sources(event,lambda u:src(u,text='corrected claim'),now)
     assert leads and updated['sources'][0]['text']=='corrected claim'
+
+
+@pytest.mark.parametrize('left,right', [
+    ('Reuters', 'REUTERS.'), ('According to Reuters', 'https://www.reuters.com/world/'),
+    ('AP', 'The Associated Press'), ('A.P.', 'apnews.com'),
+    ('AFP', 'Agence France-Presse'), ('AFP.', 'www.afp.com'),
+    ('U.K.M.T.O.', 'United Kingdom Maritime Trade Operations'),
+])
+def test_agency_aliases_count_as_one_reporting_origin(left, right):
+    from tr_events import agreement, publication_rule
+    sources = [src(), src('https://b.com/news')]
+    verdict = agreement({}, sources, generate=generation({'agrees': True, 'sources': [
+        {'url': sources[0].url, 'outlet': 'A', 'origin': left},
+        {'url': sources[1].url, 'outlet': 'B', 'origin': right}]}))
+    assert verdict['independent'] == 1
+    assert publication_rule({'importance': 3}, sources, verdict) == 'developing'
+
+
+def test_different_agencies_remain_independent():
+    from tr_events import agreement
+    result = agreement({}, [src(), src('https://b.com/news')], generate=generation({'agrees': True, 'sources': [
+        {'url': 'https://a.com/news', 'origin': 'Reuters', 'outlet': 'A'},
+        {'url': 'https://b.com/news', 'origin': 'Associated Press', 'outlet': 'B'}]}))
+    assert result['independent'] == 2
+
+
+def test_group_rejections_only_cover_submitted_omitted_or_low_importance_versions():
+    from tr_events import group_events
+    leads = [lead(f'https://source{i}.com/news') for i in range(151)]
+    rejected = []
+    result = group_events(leads, [], generate=generation({'events': [
+        {'lead_ids': [1], 'event_date': '2026-12-04', 'development_date': '2026-12-05', 'importance': 3},
+        {'lead_ids': [2], 'event_date': 'bad-date', 'development_date': '2026-12-05', 'importance': 3},
+        {'lead_ids': [3], 'event_date': '2026-12-04', 'development_date': '2026-12-05', 'importance': 2},
+    ]}), now=NOW, rejected=rejected)
+    rejected_urls = {row['lead'].url for row in rejected}
+    assert leads[0].url not in rejected_urls  # Accepted event.
+    assert leads[1].url not in rejected_urls  # Invalid response remains retryable.
+    assert leads[2].url in rejected_urls and leads[3].url in rejected_urls
+    assert leads[150].url not in rejected_urls  # Not submitted under the 150-lead bound.
+    assert all(row['reason'] for row in rejected)
+    assert len(result) == 2
+
+
+def test_malformed_group_response_does_not_classify_any_lead_rejected():
+    from tr_events import group_events
+    rejected = []
+    with pytest.raises(ValueError):
+        group_events([lead()], [], generate=generation({'events': ['invalid']}), now=NOW, rejected=rejected)
+    assert rejected == []
+
+
+@pytest.mark.parametrize('left,right', [
+    ('Bloomberg', 'https://www.bloomberg.com/news/articles/example'),
+    ("Lloyd's List", 'lloydslist.com'), ('TradeWinds', 'tradewindsnews.com'),
+    ('Foo_Bar', 'foo-bar'),
+])
+def test_publisher_name_and_domain_aliases_do_not_confirm_syndication(left, right):
+    from tr_events import agreement
+    verdict = agreement({}, [src(), src('https://b.com/news')], generate=generation({'agrees': True, 'sources': [
+        {'url': 'https://a.com/news', 'outlet': 'A', 'origin': left},
+        {'url': 'https://b.com/news', 'outlet': 'B', 'origin': right}]}))
+    assert verdict['independent'] == 1
+
+
+def test_pending_resume_retains_writer_corrected_incident_date():
+    from tr_events import queue_correction, resume_pending
+    desk = Memory()
+    desk.put('event', 'evt_a', {'event_id': 'evt_a', 'event_date': '2026-12-03'})
+    queue_correction(desk, {'event_id': 'evt_a'}, {'slug': 'new', 'eventDate': '2026-12-02'}, 'old', NOW)
+    resume_pending(desk, [], lambda payload: {'slug': 'new', 'publishedAt': '2026-12-05T12:00:00Z'},
+                   lambda *args: None, NOW)
+    assert desk.get('event', 'evt_a')['event_date'] == '2026-12-02'
+
+
+def test_group_with_only_invented_lead_id_cannot_mark_real_lead_rejected():
+    from tr_events import group_events
+    rejected = []
+    with pytest.raises(ValueError):
+        group_events([lead()], [], now=NOW, rejected=rejected, generate=generation({'events': [
+            {'lead_ids': [999], 'event_date': '2026-12-04', 'development_date': '2026-12-05', 'importance': 3}]}))
+    assert rejected == []

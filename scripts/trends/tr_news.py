@@ -270,22 +270,30 @@ def sweep_topics(topics, now, limit=None):
 
 
 def targeted_search(session, queries, now, keys, desk, active=False):
-    """Bounded cheapest-provider searches. Cached results don't consume a paid slot."""
+    """Search unseen queries first, then oldest attempts; caches consume no slot."""
     import hashlib
     from dataclasses import asdict
     from tr_budget import TARGETED_PER_RUN
     from tr_desk import iso
-    leads, failed, calls = [], [], 0
-    for query in dict.fromkeys(queries):
-        query = str(query)[:200]
+    leads, failed, pending, seen = [], [], [], set()
+    for query in queries:
+        query = str(query).strip()[:200]
+        if not query:
+            continue
         key = 'search:' + hashlib.sha256(query.casefold().strip().encode()).hexdigest()
+        if key in seen:
+            continue
+        seen.add(key)
         cached = desk.get('cache', key)
         if cached is not None:
             leads.extend(Lead(**lead) for lead in cached)
             continue
-        if calls >= TARGETED_PER_RUN:
-            break
-        calls += 1
+        pending.append((desk.get('lastrun', key) or '', query, key))
+    # Stable ordering retains input priority among never-searched queries. Attempt
+    # state is saved before HTTP so failed/interrupted searches also rotate.
+    pending.sort(key=lambda item: item[0])
+    for _, query, key in pending[:TARGETED_PER_RUN]:
+        desk.put('lastrun', key, iso(now), expires_at=iso(now + timedelta(days=30)))
         found, errors = find_news(session, [query], now, keys, providers=[('scrapecreators', _scrapecreators)])
         failed.extend(errors)
         if not errors:

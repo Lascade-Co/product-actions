@@ -231,7 +231,8 @@ def test_targeted_search_cache_and_cap(monkeypatch):
         def get(self, ns, key, default=None): return self.values.get((ns, key), default)
         def put(self, ns, key, value, expires_at=None):
             self.values[(ns, key)] = value
-            self.expires.append(expires_at)
+            if ns == "cache":
+                self.expires.append(expires_at)
     desk = Desk()
     raw = Fake(routes())
     leads, failed = targeted_search(raw, ['tanker fire', 'port closure'], NOW, KEYS, desk, active=True)
@@ -259,3 +260,46 @@ def test_search_leads_keep_first_seen_to_seconds(monkeypatch):
     no_sleep(monkeypatch)
     leads, _ = tr_news.find_news(Fake(routes()), ['ship seized'], NOW, KEYS)
     assert leads[0].first_seen == '2026-12-04T12:00:00Z'
+
+
+class SearchDesk:
+    def __init__(self):
+        self.values = {}
+    def get(self, ns, key, default=None):
+        return self.values.get((ns, key), default)
+    def put(self, ns, key, value, expires_at=None):
+        self.values[ns,key] = value
+    def expire_cache(self):
+        self.values = {key:value for key,value in self.values.items() if key[0] != 'cache'}
+
+
+def test_targeted_search_rotates_unseen_then_oldest_even_after_failures(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk = SearchDesk()
+    raw = Fake(routes(s=Resp(503)))
+    queries = ['first ship', 'second ship', 'third ship']
+    searched = []
+    for run in range(4):
+        start = len(raw.calls)
+        tr_news.targeted_search(raw, queries, NOW + timedelta(minutes=15*run), KEYS, desk, active=True)
+        attempted = {call[2]['params']['query'] for call in raw.calls[start:]}
+        assert len(attempted) == 1
+        searched.append(attempted.pop())
+    assert searched == ['first ship news', 'second ship news', 'third ship news', 'first ship news']
+
+
+def test_targeted_search_cache_does_not_hide_unsearched_queries_or_later_cached_results(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk = SearchDesk()
+    raw = Fake(routes())
+    first, _ = tr_news.targeted_search(raw, ['first ship'], NOW, KEYS, desk, active=True)
+    # Cached first ship is behind more uncached work than the call cap.
+    found, _ = tr_news.targeted_search(raw, ['second ship','third ship','first ship'], NOW+timedelta(minutes=15), KEYS, desk, active=True)
+    assert len(raw.calls) == 2
+    assert first[0] in found
+    assert [call[2]['params']['query'] for call in raw.calls] == ['first ship news','second ship news']
+    desk.expire_cache()
+    tr_news.targeted_search(raw, ['first ship','second ship','third ship'], NOW+timedelta(minutes=45), KEYS, desk, active=True)
+    assert raw.calls[-1][2]['params']['query'] == 'third ship news'

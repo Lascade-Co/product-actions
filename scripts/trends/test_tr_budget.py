@@ -97,9 +97,9 @@ def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_150():
     costs = monthly_worst_case(scrape_credit_micros=1880)
     assert costs['total_micros'] < 150_000_000
     assert costs['days'] == 31 and costs['search_attempts'] == 3
-    assert costs['writing_micros'] == 60_760_000  # 31 * 40 * (12000*$2 + 2500*$10)/million
+    assert costs['writing_micros'] == 63_736_000  # includes 10% input margin
     assert costs['targeted_micros'] == 16_784_640  # 31 * 96 * 1 * 3 * .001880
-    assert costs['total_micros'] == 140_706_768
+    assert costs['total_micros'] == 145_270_464
 
 
 def test_unpriced_endpoint_and_provider_override_fail_before_spending():
@@ -235,3 +235,30 @@ def test_main_uses_live_budget_clock_unless_now_injected(monkeypatch, tmp_path, 
     monkeypatch.setattr(trends_main, '_run', run)
     assert trends_main.main(['--out', str(tmp_path)], environ={}, now=NOW if fixed else None) == 0
     assert samples == ([NOW, NOW] if fixed else [datetime(2026, 12, 31, 23, 59, 50, tzinfo=timezone.utc), current[0]])
+
+
+def test_actual_above_reservation_is_recorded_once():
+    budget, _, ledger, _ = setup()
+    reservation = budget.reserve(1000, reservation_id='underestimate')
+    budget.settle(reservation, 1250)
+    budget.settle(reservation, 1250)
+    assert [json.loads(c[2]['data']) for c in ledger.calls if '/settle' in c[1]] == [
+        {'id': 'underestimate', 'actualMicros': 1250}]
+
+
+def test_claude_input_estimate_has_ten_percent_margin_and_actual_overrun_is_settled():
+    from tr_budget import ClaudeClient
+    _, metered, ledger, raw = setup()
+    raw.routes['count_tokens'] = Resp(payload={'input_tokens': 101})
+    raw.routes['anthropic'] = Resp(payload={'content': [{'type': 'text', 'text': '{"ok": true}'}],
+                                          'usage': {'input_tokens': 20000, 'output_tokens': 2500}})
+    assert ClaudeClient(metered, 'fixture').generate_json('write', task='writing') == {'ok': True}
+    assert json.loads(ledger.calls[0][2]['data'])['micros'] == 25224  # ceil(101 * 1.1) * 2 + 2500 * 10
+    assert json.loads(ledger.calls[1][2]['data'])['actualMicros'] == 65000
+
+
+def test_monthly_bound_includes_input_safety_margin():
+    from tr_budget import monthly_worst_case
+    costs = monthly_worst_case(1880)
+    assert costs['writing_micros'] == 63_736_000  # 31 * 40 * (13200 * 2 + 2500 * 10)
+    assert costs['grouping_micros'] == 9_300_000  # 31 * 48 * (55000 * .1 + 1500 * .5)

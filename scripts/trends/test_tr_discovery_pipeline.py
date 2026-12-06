@@ -192,3 +192,18 @@ def test_main_survives_missing_signals_and_blocked_feed_and_delivers_telegram(mo
     assert 'PRIVATE' not in sent[0] and 'fixture-telegram' not in sent[0]
     assert any(task == 'grouping' and 'Port closed' in prompt for task,prompt in model_calls)
     assert not any('ingest.lascade.com' in call[1] or '/ships/' in call[1] for call in session.calls)
+
+
+def test_targeted_query_rotation_is_persistent_and_isolated_in_dry_namespace(monkeypatch):
+    session, raw, live_desk, _, site_http, _ = environment(monkeypatch)
+    dry_desk = DeskClient(live_desk.site, dry=True)
+    queries = ['first ship', 'second ship']
+    tr_news.targeted_search(session, queries, NOW, KEYS, live_desk, active=True)
+    tr_news.targeted_search(session, queries, NOW, KEYS, dry_desk, active=True)
+    # A new DeskClient represents another workflow run: persisted state rotates it.
+    dry_desk = DeskClient(live_desk.site, dry=True)
+    tr_news.targeted_search(session, queries, NOW+timedelta(minutes=15), KEYS, dry_desk, active=True)
+    searches = [call[2]['params']['query'] for call in raw.calls if '/google/search' in call[1]]
+    assert searches == ['first ship news', 'first ship news', 'second ship news']
+    assert len([key for ns,key in site_http.desk if ns == 'lastrun' and key.startswith('search:')]) == 1
+    assert len([key for ns,key in site_http.desk if ns == 'dry:lastrun' and key.startswith('search:')]) == 2

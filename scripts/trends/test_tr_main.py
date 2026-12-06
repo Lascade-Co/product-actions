@@ -887,3 +887,92 @@ def test_runtime_scrape_rate_default_override_and_invalid(world, monkeypatch, co
         env['SCRAPECREATORS_CREDIT_MICROS'] = configured
     assert world['run'](FakeSite(), gen([]), env=env) == 0
     assert seen == [expected]
+
+
+def test_writer_corrected_incident_date_persists_in_desk_and_next_group(world):
+    from tr_events import group_events
+    site = FakeSite()
+    revised = dict(DRAFT_A, event_date='2026-12-02')
+    assert world['run'](site, gen([EVENT_A], drafts=(revised, DRAFT_B)), argv=['--live']) == 0
+    stories = [json.loads(kw['data']) for method, url, kw in site.calls
+               if method == 'POST' and url.endswith('/api/trends/stories')]
+    assert stories[0]['eventDate'] == '2026-12-02'
+    event = site.desk['event', stories[0]['eventId']]['value']
+    assert event['event_date'] == '2026-12-02'
+    grouped = group_events([LEADS[0]], [], [event], now=NOW,
+                          generate=lambda *args, **kwargs: {'events': [{
+                              'lead_ids': [1], 'event_date': '2026-12-03',
+                              'development_date': '2026-12-04', 'importance': 3}]})
+    assert grouped[0]['event_date'] == '2026-12-02'
+
+
+def test_rejected_grouping_feed_version_is_seen_but_updated_item_reenters(world, monkeypatch):
+    from tr_feeds import discover
+    from tr_testkit import Fake, Resp
+    from tr_desk import DeskClient
+    from tr_site import SiteClient
+    from types import SimpleNamespace
+    feed = {'name': 'Trade News', 'url': 'https://feed.test/rss', 'type': 'rss', 'official': False}
+    def rss(updated):
+        return f'<rss><channel><item><guid>routine-1</guid><title>Company earnings</title><link>https://a.com/routine</link><pubDate>{updated}</pubDate></item></channel></rss>'
+    site = FakeSite()
+    desk = DeskClient(SiteClient(site, ENV['MARINERADAR_SITE_ORIGIN'], ENV['TRENDS_PUBLISH_SECRET']))
+    http = Fake({'feed.test/rss': Resp(text=rss('2026-12-04T11:00:00Z'))})
+    initial = discover(http, [feed], desk, NOW)
+    world['leads'] = [SimpleNamespace(**{**initial[0], 'date': '2026-12-04', 'topic': ''})]
+    monkeypatch.setattr(trends_main, 'discover_leads', lambda *args: world['leads'])
+    assert world['run'](site, gen([]), argv=['--live']) == 0
+    seen = desk.get('seen', initial[0]['seen_key'])
+    assert seen and seen['reason'] and seen['updated'] == '2026-12-04T11:00:00Z'
+    assert discover(http, [feed], desk, NOW) == []
+    updated = Fake({'feed.test/rss': Resp(text=rss('2026-12-04T12:00:00Z'))})
+    assert len(discover(updated, [feed], desk, NOW)) == 1
+
+
+def test_low_importance_event_is_seen_without_replay_state(world):
+    site = FakeSite()
+    event = {**EVENT_A, 'importance': 2}
+    assert world['run'](site, gen([event]), argv=['--live']) == 0
+    assert not [row for (ns, key), row in site.desk.items() if ns == 'event']
+    assert site.desk['seen', LEADS[0].url]['value']['reason']
+
+
+def test_rejected_undated_source_is_skipped_until_its_text_changes(world, monkeypatch):
+    from types import SimpleNamespace
+    site = FakeSite()
+    item = SimpleNamespace(url='https://a.com/undated', title='Routine update', outlet='A', date=None,
+                           provider='feed', topic='')
+    world['leads'] = [item]
+    monkeypatch.setattr(trends_main, 'discover_leads', lambda *args: world['leads'])
+    content = {'text': 'Routine vessel update without any date.'}
+    monkeypatch.setattr(trends_main, 'check_url', lambda session, url, source=True:
+                        LinkResult(url, url, 200, True, '', content['text'], None))
+    assert world['run'](site, gen([]), argv=['--live']) == 0
+    def must_not_group(prompt):
+        raise AssertionError('same rejected source version grouped twice')
+    assert world['run'](site, must_not_group, argv=['--live']) == 0
+    content['text'] = 'Updated report: a tanker collided with the vessel.'
+    grouped = []
+    assert world['run'](site, gen([], seen=grouped), argv=['--live']) == 0
+    assert len(grouped) == 1
+
+
+@pytest.mark.parametrize('provider', ['recheck', 'feed'])
+def test_rejected_version_reenters_when_feed_or_observed_change_time_advances(world, monkeypatch, provider):
+    from types import SimpleNamespace
+    site = FakeSite()
+    item = SimpleNamespace(url='https://a.com/corrected', title='Correction', outlet='A', date='2026-12-04',
+                           provider=provider, topic='', updated='2026-12-04T11:00:00Z',
+                           published_at='2026-12-03T10:00:00Z', development_date='2026-12-04')
+    world['leads'] = [item]
+    monkeypatch.setattr(trends_main, 'discover_leads', lambda *args: world['leads'])
+    monkeypatch.setattr(trends_main, 'check_url', lambda session, url, source=True:
+                        LinkResult(url, url, 200, True, '', 'A corrected maritime report.',
+                                   '2026-12-03T10:00:00Z', modified='2026-12-04T11:00:00Z'))
+    assert world['run'](site, gen([]), argv=['--live']) == 0
+    item.updated = '2026-12-04T12:00:00Z'
+    prompts = []
+    assert world['run'](site, gen([], seen=prompts), argv=['--live']) == 0
+    assert len(prompts) == 1
+
+    assert item.updated == '2026-12-04T12:00:00Z'

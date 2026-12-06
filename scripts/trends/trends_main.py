@@ -6,6 +6,7 @@ index unreachable, Claude unavailable, every news provider failed) and 2 for a -
 positive integer; story-level failures (including stale events) are reported and the run continues.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -227,6 +228,7 @@ class Run:
                 continue
             finals.add(final)
             lead.summary = res.text[:300]
+            lead.source_hash = hashlib.sha256(res.text.encode()).hexdigest()
             lead.official = is_official_url(final, feed_config)
             lead.first_seen = getattr(lead, "first_seen", None) or iso_z(self.now)
             lead.published_at = getattr(lead, "published_at", None) or res.published
@@ -234,7 +236,8 @@ class Run:
                                       res.modified) if timestamp(v)]
             if candidates:
                 lead.development_date = max(candidates, key=timestamp)[:10]
-            if res.modified:
+            if timestamp(res.modified) and (not timestamp(getattr(lead, 'updated', None)) or
+                                             timestamp(res.modified) > timestamp(lead.updated)):
                 lead.updated = res.modified
             gated.append((lead, res))
         print(f"[trends] leads: {len(leads)} found, {len(gated)} passed the link check")
@@ -452,6 +455,38 @@ def daily_count(index, now):
     return sum(str(row.get("publishedAt") or row.get("previewAt") or "")[:10] == now.date().isoformat() for row in index)
 
 
+def _lead_seen_version(lead):
+    from tr_feeds import timestamp
+    key = (getattr(lead, 'seen_key', None) or getattr(lead, 'item_id', None) or
+           getattr(lead, 'id', None) or lead.url)
+    dates = [timestamp(getattr(lead, field, None)) for field in ('updated', 'published_at', 'date', 'development_date')]
+    newest = max((value for value in dates if value), default=None)
+    return key, iso_z(newest) if newest else None
+
+
+def _rejected_version(desk, lead):
+    from tr_feeds import timestamp
+    key, version = _lead_seen_version(lead)
+    seen = desk.get('seen', key, {})
+    if not seen.get('reason'):
+        return False
+    if timestamp(version) and (not timestamp(seen.get('updated')) or timestamp(version) > timestamp(seen['updated'])):
+        return False
+    source_hash = getattr(lead, 'source_hash', None)
+    if source_hash and seen.get('source_hash'):
+        return source_hash == seen['source_hash']
+    return bool(timestamp(version) and timestamp(seen.get('updated')) and
+                timestamp(version) <= timestamp(seen['updated']))
+
+
+def _remember_rejections(desk, rejected, now):
+    for row in rejected:
+        lead = row['lead']
+        key, version = _lead_seen_version(lead)
+        desk.put('seen', key, {'updated': version, 'first_seen': getattr(lead, 'first_seen', None) or iso_z(now),
+                              'reason': row['reason'], 'source_hash': getattr(lead, 'source_hash', None)}, expires_at=iso_z(now + timedelta(days=7)))
+
+
 def discover_leads(session, desk, topics, keys, now, env, index, generate, report):
     from tr_feeds import discover as feeds
     from tr_signals import discover as signals
@@ -544,10 +579,14 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 leads.extend(SimpleNamespace(**l) for l in ev.get("leads", []))
         unique = {l.url: l for l in leads}
         leads = list(unique.values())[:150]
-        gated = run.gated_leads(leads)
+        gated = [(lead, result) for lead, result in run.gated_leads(leads) if not _rejected_version(desk, lead)]
         by_url = {lead.url: (lead, res) for lead, res in gated}
-        events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now)
+        rejected = []
+        events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now, rejected=rejected)
+        _remember_rejections(desk, rejected, now)
         for ev in events:
+            if ev['importance'] < 3:
+                continue
             # Index identities survive desk expiry; re-fetch prior URLs as retained incident evidence.
             if not ev.get("sources"):
                 ev["sources"] = []
@@ -639,7 +678,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 continue
             if story:
                 ev["needs_publish"], ev["pending_leads"] = False, []
-                ev.update(published_slug=story["slug"], published_at=story.get("publishedAt") or iso_z(now), published_claims=" ".join([story["summary"], story["contentHtml"]]))
+                ev.update(event_date=story["eventDate"], published_slug=story["slug"], published_at=story.get("publishedAt") or iso_z(now), published_claims=" ".join([story["summary"], story["contentHtml"]]))
                 old_sources = {src["url"]:src for src in ev.get("sources", [])}
                 ev["sources"] = [{**source_snapshot(r, r.outlet, now),
                                   "versions":old_sources.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]

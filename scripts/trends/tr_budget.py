@@ -42,7 +42,13 @@ TASKS = {
 }
 # Dollars per million tokens numerically equal micro-dollars per token.
 MODEL_PRICES = {'claude-haiku-5-5': (0.10, 0.50), 'claude-sonnet-5-5': (2, 10)}
-GEMINI_RESERVE = math.ceil(35000 + SEARCH_INPUT_TOKENS * .30 + SEARCH_OUTPUT_TOKENS * 2.50)
+
+def reserved_input_tokens(tokens):
+    """Round up the token estimate plus a 10% reservation margin."""
+    return (tokens * 110 + 99) // 100
+
+
+GEMINI_RESERVE = math.ceil(35000 + reserved_input_tokens(SEARCH_INPUT_TOKENS) * .30 + SEARCH_OUTPUT_TOKENS * 2.50)
 PAID_HOSTS = {'api.anthropic.com', 'api.openai.com', 'api.scrapecreators.com', 'generativelanguage.googleapis.com'}
 
 
@@ -107,8 +113,9 @@ class Budget:
     def settle(self, reservation, actual_micros):
         if reservation.settled:
             return
-        if type(actual_micros) is not int or not 0 <= actual_micros <= reservation.micros:
-            raise BudgetError('actual cost exceeds reservation or is invalid')
+        if type(actual_micros) is not int or actual_micros < 0:
+            raise BudgetError('actual cost must be a nonnegative integer')
+        # Usage can exceed estimates; record it so subsequent reserves see the true spend.
         self._send('/settle', {'id': reservation.id, 'actualMicros': actual_micros})
         reservation.settled = True
 
@@ -192,7 +199,7 @@ class MeteredSession:
             if model not in MODEL_PRICES or type(input_tokens) is not int:
                 raise BudgetError('Claude token count and priced model required')
             ip, op = MODEL_PRICES[model]
-            reserve = math.ceil(input_tokens * ip + payload['max_tokens'] * op)
+            reserve = math.ceil(reserved_input_tokens(input_tokens) * ip + payload['max_tokens'] * op)
         reservation = self.budget.reserve(reserve)
         kwargs.setdefault('timeout', 30)
         kwargs['allow_redirects'] = False  # a redirected paid call needs its own reservation
@@ -275,9 +282,11 @@ def generate_json(prompt, task='writing'):
 
 
 def monthly_worst_case(scrape_credit_micros):
-    """31-day no-cache bound. Daily Claude counts include draft rewrites.
+    """31-day configured-cost arithmetic. Daily Claude counts include draft rewrites.
 
-    Runtime ledger remains the hard $150 ceiling, including manual/dry runs.
+    Gemini pricing is pending coordinator resolution (see BUDGET.md); its legacy
+    per-prompt fee does not establish a current worst-case billing bound.
+    The ledger limits reservations; actual overruns are still recorded.
     The workload test uses the conservative 1,880-micro public list-price default;
     account-specific overrides should be checked with their verified rate.
     """
@@ -286,7 +295,7 @@ def monthly_worst_case(scrape_credit_micros):
     result = {'days': 31, 'search_attempts': attempts}
     for task, (model, output, inputs, daily) in TASKS.items():
         ip, op = MODEL_PRICES[model]
-        result[task + '_micros'] = 31 * daily * math.ceil(inputs * ip + output * op)
+        result[task + '_micros'] = 31 * daily * math.ceil(reserved_input_tokens(inputs) * ip + output * op)
     result['sweep_micros'] = 31 * 4 * SWEEP_TOPICS * attempts * (GEMINI_RESERVE + scrape_credit_micros)
     result['targeted_micros'] = 31 * 96 * TARGETED_PER_RUN * attempts * scrape_credit_micros
     result['social_micros'] = 31 * (24 // SOCIAL_INTERVAL_HOURS) * SOCIAL_TOPICS * 4 * attempts * scrape_credit_micros
