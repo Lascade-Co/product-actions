@@ -595,6 +595,10 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
         events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now, rejected=rejected)
         _remember_rejections(desk, rejected, now)
         for ev in events:
+            # Recovery owns the stored payload until publication and correction linking finish.
+            # Re-check here because an earlier event in this run may have queued a job.
+            if any(row['value']['event_id'] == ev['event_id'] for row in desk.list('pending')):
+                continue
             if ev['importance'] < 3:
                 continue
             # Index identities survive desk expiry; re-fetch prior URLs as retained incident evidence.

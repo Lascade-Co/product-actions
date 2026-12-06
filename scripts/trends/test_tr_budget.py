@@ -297,3 +297,24 @@ def test_flash_lite_missing_usage_retains_full_reservation():
     tr_news._gemini(metered, 'ship fire', NOW, {'gemini': 'fixture'})
     assert json.loads(ledger.calls[0][2]['data'])['micros'] == 35318
     assert json.loads(ledger.calls[1][2]['data'])['actualMicros'] == 35318
+
+
+@pytest.mark.parametrize('content,stop,reason', [
+    ('', 'end_turn', 'empty-response'),
+    ('  ', 'end_turn', 'empty-response'),
+    ('not JSON', 'end_turn', 'invalid-json'),
+    ('[]', 'end_turn', 'invalid-json'),
+    ('```', 'end_turn', 'empty-response'),
+    ('{"partial":', 'max_tokens', 'incomplete-response:max_tokens'),
+    ('{"valid":true}', 'max_tokens', 'incomplete-response:max_tokens'),
+])
+def test_unusable_claude_output_has_skippable_reason_and_still_settles(content, stop, reason):
+    from tr_budget import ClaudeClient, ClaudeError
+    _, metered, ledger, raw = setup()
+    raw.routes['anthropic'] = Resp(payload={'content': [{'type': 'text', 'text': content}],
+        'stop_reason': stop, 'usage': {'input_tokens': 100, 'output_tokens': 10}})
+    with pytest.raises(ClaudeError) as error:
+        ClaudeClient(metered, 'fixture').generate_json('write', task='writing')
+    assert error.value.reason == reason
+    assert len([call for call in ledger.calls if '/reserve' in call[1]]) == 1
+    assert len([call for call in ledger.calls if '/settle' in call[1]]) == 1

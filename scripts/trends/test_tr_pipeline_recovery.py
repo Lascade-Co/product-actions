@@ -175,3 +175,38 @@ def test_resumed_pending_publish_clears_event_replay_for_current_and_next_run(wo
     site.index_rows.append(index_row(corrected))
     assert world['run'](site, no_replay, argv=['--live']) == 0
     assert len(live_posts(site)) == 2
+
+
+def test_failed_pending_correction_excludes_normal_regeneration_until_job_recovers(world):
+    from tr_testkit import Resp
+    site = FakeSite()
+    world['leads'] = [LEADS[0]]
+    assert world['run'](site, gen([{**EVENT_A, 'lead_ids': [1]}]), argv=['--live']) == 0
+    original = live_posts(site)[0]
+    site.index_rows = [index_row(original)]
+    site.pages[original['slug']] = original['contentHtml']
+    eid = original['eventId']
+    event = site.desk['event', eid]['value']
+    event['needs_publish'] = True
+    event['pending_leads'] = [dict(vars(LEADS[0]), event_id=eid)]
+    corrected = {**original, 'slug': 'queued-correction', 'title': 'Stored correction',
+                 'summary': 'gCaptain corrected the Talara report.', 'contentHtml': '<p>Stored correction.</p>'}
+    key = ('pending', eid + ':' + original['slug'])
+    site.desk[key] = {'expiresAt': None, 'value': {
+        'event_id': eid, 'draft': corrected, 'original_slug': original['slug'],
+        'created_at': '2026-12-04T12:00:00Z', 'failures': 0}}
+    # Recovery fails preflight once; a regenerated draft must not bypass this job.
+    site.dry = [Resp(422), Resp(200)]
+    prompts = []
+    group = {**EVENT_A, 'lead_ids': [1], 'event_id': eid, 'follow_up_of': original['slug']}
+    assert world['run'](site, gen([group], seen=prompts), argv=['--live']) == 0
+    assert len(live_posts(site)) == 1
+    assert all(prompt.startswith('You choose') for prompt in prompts)
+    assert site.desk[key]['value']['draft'] == corrected
+    assert site.desk[key]['value']['failures'] == 1
+    # Next run resumes the original payload exactly once and links that slug.
+    world['leads'] = []
+    assert world['run'](site, gen([]), argv=['--live']) == 0
+    assert [story['slug'] for story in live_posts(site)] == [original['slug'], 'queued-correction']
+    assert key not in site.desk
+    assert patches(site)[-1] == (original['slug'], {'correctedBy': 'queued-correction'})

@@ -260,12 +260,19 @@ class ClaudeClient:
             if response.status_code != 200:
                 raise ClaudeError(f'Claude HTTP {response.status_code}')
             result = response.json()
+            if result.get('stop_reason') == 'max_tokens':
+                raise ClaudeError('incomplete-response:max_tokens')
             text = ''.join(block.get('text', '') for block in result.get('content', []) if block.get('type') == 'text').strip()
             if text.startswith('```'):
-                text = text.split('\n', 1)[1].rsplit('```', 1)[0].strip()
-            parsed = json.loads(text)
+                text = text.partition('\n')[2].rsplit('```', 1)[0].strip()
+            if not text:
+                raise ClaudeError('empty-response')
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ClaudeError('invalid-json') from exc
             if not isinstance(parsed, dict):
-                raise ValueError('not an object')
+                raise ClaudeError('invalid-json')
             return parsed
         except (ClaudeError, BudgetError):
             raise

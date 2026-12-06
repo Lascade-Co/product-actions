@@ -38,8 +38,15 @@
     "official": false
   },
   {
-    "name": "UKMTO",
-    "url": "https://www.ukmto.org/indian-ocean/ukmto-products",
+    "name": "UKMTO Warnings",
+    "url": "https://www.ukmto.org/ukmto-products/warnings",
+    "kind": "page",
+    "item_selector": "a[href*='.pdf']",
+    "official": true
+  },
+  {
+    "name": "UKMTO Advisories",
+    "url": "https://www.ukmto.org/ukmto-products/advisories",
     "kind": "page",
     "item_selector": "a[href*='.pdf']",
     "official": true

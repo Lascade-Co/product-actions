@@ -271,13 +271,15 @@ def sweep_topics(topics, now, limit=None):
 
 
 def targeted_search(session, queries, now, keys, desk, active=False):
-    """Search unseen queries first, then oldest attempts; caches consume no slot."""
+    """Drain six-hour queued searches, unseen first; caches consume no paid slot."""
     import hashlib
     from dataclasses import asdict
     from tr_budget import TARGETED_PER_RUN
     from tr_desk import iso
     leads, failed, pending, seen = [], [], [], set()
-    for query in queries:
+    queued = {entry['key']: entry['value'] for entry in desk.list('search_queue')}
+    cache_values = {}
+    for order, query in enumerate(queries):
         query = str(query).strip()[:200]
         if not query:
             continue
@@ -285,20 +287,37 @@ def targeted_search(session, queries, now, keys, desk, active=False):
         if key in seen:
             continue
         seen.add(key)
-        cached = desk.get('cache', key)
+        cache_values[key] = desk.get('cache', key)
+        if cache_values[key] is not None:
+            leads.extend(Lead(**lead) for lead in cache_values[key])
+            if key in queued:
+                desk.delete('search_queue', key)
+                del queued[key]
+            continue
+        item = queued.get(key) or {'query': query, 'active': active, 'queued_at': iso(now), 'order': order}
+        item['active'] = item['active'] or active
+        queued[key] = item
+        desk.put('search_queue', key, item, expires_at=iso(now + timedelta(hours=6)))
+    # A social sweep is not repeated on fast runs. Its remaining work therefore
+    # comes from the desk even when this run supplies no fresh queries.
+    for key, item in queued.items():
+        cached = cache_values[key] if key in cache_values else desk.get('cache', key)
         if cached is not None:
             leads.extend(Lead(**lead) for lead in cached)
+            desk.delete('search_queue', key)
             continue
-        pending.append((desk.get('lastrun', key) or '', query, key))
+        pending.append((desk.get('lastrun', key) or '', item['queued_at'], item['order'], key, item))
     # Stable ordering retains input priority among never-searched queries. Attempt
     # state is saved before HTTP so failed/interrupted searches also rotate.
-    pending.sort(key=lambda item: item[0])
-    for _, query, key in pending[:TARGETED_PER_RUN]:
+    pending.sort(key=lambda item: item[:3])
+    for _, _, _, key, item in pending[:TARGETED_PER_RUN]:
+        query = item['query']
         desk.put('lastrun', key, iso(now), expires_at=iso(now + timedelta(days=30)))
         found, errors = find_news(session, [query], now, keys, providers=[('scrapecreators', _scrapecreators)])
         failed.extend(errors)
         if not errors:
-            expiry = now + (timedelta(minutes=30) if active else timedelta(hours=6))
+            expiry = now + (timedelta(minutes=30) if item['active'] else timedelta(hours=6))
             desk.put('cache', key, [asdict(lead) for lead in found], expires_at=iso(expiry))
+        desk.delete('search_queue', key)
         leads.extend(found)
     return leads, list(dict.fromkeys(failed))

@@ -228,6 +228,8 @@ def test_targeted_search_cache_and_cap(monkeypatch):
     from tr_news import targeted_search
     class Desk:
         def __init__(self): self.values = {}; self.expires = []
+        def list(self, ns): return [{"key":key,"value":value,"expiresAt":None} for (namespace,key),value in self.values.items() if namespace == ns]
+        def delete(self, ns, key): self.values.pop((ns,key),None)
         def get(self, ns, key, default=None): return self.values.get((ns, key), default)
         def put(self, ns, key, value, expires_at=None):
             self.values[(ns, key)] = value
@@ -240,7 +242,8 @@ def test_targeted_search_cache_and_cap(monkeypatch):
     assert len(raw.calls) == 1 and '/google/search' in raw.calls[0][1]
     assert desk.expires == ['2026-12-04T12:30:00Z']
     again, _ = targeted_search(raw, ['tanker fire'], NOW, KEYS, desk, active=True)
-    assert len(raw.calls) == 1 and again == leads
+    assert len(raw.calls) == 2 and leads[0] in again
+    assert raw.calls[-1][2]["params"]["query"] == "port closure news"
 
 
 def test_sweep_uses_rotation_and_never_openai(monkeypatch):
@@ -265,10 +268,19 @@ def test_search_leads_keep_first_seen_to_seconds(monkeypatch):
 class SearchDesk:
     def __init__(self):
         self.values = {}
+        self.expiries = {}
+        self.now = NOW
+    def list(self, ns):
+        return [{"key":key,"value":value,"expiresAt":self.expiries.get((namespace,key))}
+                for (namespace,key),value in self.values.items() if namespace == ns
+                and (not self.expiries.get((namespace,key)) or datetime.fromisoformat(self.expiries[namespace,key].replace("Z","+00:00")) > self.now)]
+    def delete(self, ns, key):
+        self.values.pop((ns,key),None)
     def get(self, ns, key, default=None):
         return self.values.get((ns, key), default)
     def put(self, ns, key, value, expires_at=None):
         self.values[ns,key] = value
+        self.expiries[ns,key] = expires_at
     def expire_cache(self):
         self.values = {key:value for key,value in self.values.items() if key[0] != 'cache'}
 
@@ -303,3 +315,55 @@ def test_targeted_search_cache_does_not_hide_unsearched_queries_or_later_cached_
     desk.expire_cache()
     tr_news.targeted_search(raw, ['first ship','second ship','third ship'], NOW+timedelta(minutes=45), KEYS, desk, active=True)
     assert raw.calls[-1][2]['params']['query'] == 'third ship news'
+
+
+def test_unattempted_social_queries_survive_runs_without_another_social_sweep(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk, raw = SearchDesk(), Fake(routes())
+    tr_news.targeted_search(raw, ['social first','social second','social third'], NOW, KEYS, desk, active=True)
+    queued = desk.list('search_queue')
+    assert {entry['value']['query'] for entry in queued} == {'social second','social third'}
+    assert {entry['expiresAt'] for entry in queued} == {'2026-12-04T18:00:00Z'}
+    for minutes in (15,30):
+        before = len(raw.calls)
+        desk.now = NOW + timedelta(minutes=minutes)
+        # There is no social sweep on the intervening fast runs.
+        tr_news.targeted_search(raw, [], desk.now, KEYS, desk, active=False)
+        assert len(raw.calls) == before + 1
+    assert [call[2]['params']['query'] for call in raw.calls] == ['social first news','social second news','social third news']
+    assert desk.list('search_queue') == []
+    # Drained queries preserve the original active-query 30-minute cache policy.
+    cache_expiries = {value for (ns,key),value in desk.expiries.items() if ns == 'cache'}
+    assert '2026-12-04T13:00:00Z' in cache_expiries
+
+
+def test_unattempted_social_queries_expire_after_six_hours(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk, raw = SearchDesk(), Fake(routes())
+    tr_news.targeted_search(raw, ['social first','stale social'], NOW, KEYS, desk, active=True)
+    assert len(desk.list('search_queue')) == 1
+    desk.now = NOW + timedelta(hours=6)
+    assert desk.list('search_queue') == []  # Same expiry filtering as the desk API.
+    before = len(raw.calls)
+    found, errors = tr_news.targeted_search(raw, [], desk.now, KEYS, desk, active=True)
+    assert found == [] and errors == [] and len(raw.calls) == before
+
+
+def test_queued_social_queries_remain_isolated_from_live_desk(monkeypatch):
+    from tr_desk import DeskClient
+    from tr_site import SiteClient
+    from test_tr_main import FakeSite
+    no_sleep(monkeypatch)
+    site_http = FakeSite()
+    site = SiteClient(site_http, 'https://site.test', 'fixture')
+    raw = Fake(routes())
+    tr_news.targeted_search(raw, ['social first','social second'], NOW, KEYS, DeskClient(site,dry=True), active=True)
+    assert any(ns == 'dry:search_queue' for ns,key in site_http.desk)
+    before = len(raw.calls)
+    tr_news.targeted_search(raw, [], NOW, KEYS, DeskClient(site), active=True)
+    assert len(raw.calls) == before
+    tr_news.targeted_search(raw, [], NOW, KEYS, DeskClient(site,dry=True), active=True)
+    assert len(raw.calls) == before + 1
+    assert not any(ns == 'search_queue' for ns,key in site_http.desk)

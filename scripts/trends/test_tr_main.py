@@ -1052,3 +1052,31 @@ def test_pending_leads_remain_retryable_without_needs_publish_flag(world):
     prompts = []
     assert world['run'](site, gen([], seen=prompts), argv=['--live']) == 0
     assert any(prompt.startswith('You choose') for prompt in prompts)
+
+
+@pytest.mark.parametrize('text,stop,reason', [
+    ('', 'end_turn', 'empty-response'),
+    ('not JSON', 'end_turn', 'invalid-json'),
+    ('{"partial":', 'max_tokens', 'incomplete-response:max_tokens'),
+])
+def test_real_claude_transport_bad_draft_skips_only_affected_story(world, text, stop, reason):
+    from tr_budget import ClaudeClient
+    from test_tr_budget import setup
+    _, metered, ledger, raw = setup()
+    raw.routes['anthropic'] = Resp(payload={
+        'content': [{'type': 'text', 'text': text}], 'stop_reason': stop,
+        'usage': {'input_tokens': 100, 'output_tokens': 10}})
+    client = ClaudeClient(metered, 'fixture')
+    def generate(prompt):
+        if prompt.startswith('You choose'):
+            return {'stories': [EVENT_A, EVENT_B]}
+        if 'gcaptain.com' in prompt:
+            return client.generate_json(prompt, task='writing')
+        return DRAFT_B
+    site = FakeSite()
+    assert world['run'](site, generate, argv=['--live']) == 0
+    live = [json.loads(kw['data']) for method, url, kw in site.calls
+            if method == 'POST' and url.endswith('/api/trends/stories')]
+    assert len(live) == 1 and live[0]['title'] == DRAFT_B['title']
+    assert reason in world['sent'][0][2]
+    assert len([call for call in ledger.calls if '/settle' in call[1]]) == 1

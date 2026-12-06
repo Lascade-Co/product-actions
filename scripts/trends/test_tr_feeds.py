@@ -136,3 +136,35 @@ def test_trade_press_feed_failure_also_reports_safe_notice():
     assert tr_feeds.discover(Fake({'ukmto.org':Resp(503)}), [feed], Desk(), NOW,
                              on_failure=notices.append) == []
     assert notices == ['Feed Trade press unavailable (HTTP 503).']
+
+
+def test_ukmto_configuration_fetches_warning_and_advisory_lists_not_category():
+    import json
+    from pathlib import Path
+    feeds = json.loads((Path(__file__).resolve().parents[2] / 'data/trends_feeds.json').read_text())
+    ukmto = [feed for feed in feeds if feed['name'].startswith('UKMTO')]
+    assert {feed['url'] for feed in ukmto} == {
+        'https://www.ukmto.org/ukmto-products/warnings',
+        'https://www.ukmto.org/ukmto-products/advisories',
+    }
+    assert all(feed['official'] and feed['kind'] == 'page' and
+               feed['item_selector'] == "a[href*='.pdf']" for feed in ukmto)
+    notices = []
+    assert tr_feeds.discover(Fake({'ukmto.org': Resp(403)}), ukmto, Desk(), NOW,
+                             on_failure=notices.append) == []
+    assert len(notices) == 2 and all('HTTP 403' in message for message in notices)
+
+
+def test_recorded_ukmto_empty_listings_are_reported_as_unavailable():
+    import hashlib
+    import json
+    from pathlib import Path
+    fixtures = Path(__file__).with_name('fixtures')
+    provenance = json.loads((fixtures / 'ukmto_listing_provenance.json').read_text())
+    for record in provenance['responses']:
+        content = (fixtures / record['fixture']).read_bytes()
+        assert hashlib.sha256(content).hexdigest() == record['fixture_sha256']
+        feed = {**FEED, 'url': record['url'], 'kind': 'page', 'item_selector': "a[href*='.pdf']"}
+        notices = []
+        assert tr_feeds.parse_feed(content.decode(), feed, NOW, on_failure=notices.append) == []
+        assert notices == ['no readable items']

@@ -1,0 +1,23 @@
+{
+  "checked": "2026-12-05",
+  "method": "GET with the pipeline tr_links.BROWSER_UA; no credentials",
+  "extraction": "Exact unchanged <section>...</section> byte substring containing ProductList_productListWrapper. Both returned product-list headings but empty list containers and no PDF links. Negative fixtures, not proof of working UKMTO incident coverage.",
+  "responses": [
+    {
+      "url": "https://www.ukmto.org/ukmto-products/warnings",
+      "status": 200,
+      "response_bytes": 12551,
+      "response_sha256": "c8110fb8fa7bc54c60d98b2e2f668b9964a822380068571326ef5d1d4ef13d04",
+      "fixture": "ukmto_warnings_listing_excerpt.html",
+      "fixture_sha256": "34c47098c3f0a60f014cb7d247ceda31981e67eaa489ee7c55cb32fd0f034241"
+    },
+    {
+      "url": "https://www.ukmto.org/ukmto-products/advisories",
+      "status": 200,
+      "response_bytes": 12883,
+      "response_sha256": "98fc2445a5f6f4cf431202ca1e49de921caf5780051065dba7b0050bef35ab18",
+      "fixture": "ukmto_advisories_listing_excerpt.html",
+      "fixture_sha256": "f84eacaa0d735370061518dab2c32c8dc8d4bdbb17d9eb17d9e75fc5c0044410"
+    }
+  ]
+}
