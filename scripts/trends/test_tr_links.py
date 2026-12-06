@@ -111,13 +111,13 @@ def test_published_date_from_json_ld(monkeypatch):
         {"@type": "NewsArticle", "datePublished": "2026-12-03T08:15:00+00:00"}]})
     r = check({"news.example.com": page(extra_head=f'<script type="application/ld+json">{ld}</script>')},
               monkeypatch=monkeypatch)
-    assert r.ok and r.published == "2026-12-03"
+    assert r.ok and r.published == "2026-12-03T08:15:00+00:00"
 
 
 def test_published_date_from_meta(monkeypatch):
     head = '<meta property="article:published_time" content="2026-12-02T01:00:00Z">'
     r = check({"news.example.com": page(extra_head=head)}, monkeypatch=monkeypatch)
-    assert r.published == "2026-12-02"
+    assert r.published == "2026-12-02T01:00:00Z"
 
 
 def test_deep_url_redirecting_to_root_dead(monkeypatch):
@@ -185,3 +185,27 @@ def test_site_name_rejects_urls_and_long_text():
     assert tr_links.site_name('<meta property="og:site_name" content="www.example.com">') == ""
     assert tr_links.site_name(f'<meta property="og:site_name" content="{"x" * 61}">') == ""
     assert tr_links.site_name("<html><head></head></html>") == ""
+
+
+def test_date_modified_is_retained_separately_from_old_publication():
+    head = '<script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-11-27T08:00:00Z","dateModified":"2026-12-05T11:00:00Z"}</script>'
+    r = check({"news.example.com": page(extra_head=head)})
+    assert r.published == "2026-11-27T08:00:00Z"
+    assert r.modified == "2026-12-05T11:00:00Z"
+
+
+def test_real_ukmto_pdf_is_readable_source():
+    from pathlib import Path
+    response = Resp(headers={"Content-Type": "application/pdf"})
+    response.content = (Path(__file__).parent / "fixtures/ukmto_advisory_023-25.pdf").read_bytes()
+    r = check({"ukmto.org": response}, url="https://www.ukmto.org/products/20250616-advisory.pdf")
+    assert r.ok
+    assert "UKMTO" in r.text and "023" in r.text
+    assert "interference" in r.text.lower()
+
+
+def test_malformed_pdf_is_blocked_without_crashing():
+    response = Resp(headers={"Content-Type": "application/pdf"})
+    response.content = b"%PDF-broken"
+    r = check({"ukmto.org": response}, url="https://www.ukmto.org/products/advisory.pdf")
+    assert not r.ok and r.blocked and "PDF" in r.reason

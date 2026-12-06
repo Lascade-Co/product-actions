@@ -1,5 +1,7 @@
 """Link checks for Trends sources: port of check-links.mjs verifyUrl."""
 import json
+from io import BytesIO
+from datetime import datetime
 import re
 import time
 from dataclasses import dataclass
@@ -70,6 +72,7 @@ class LinkResult:
     published: str | None = None
     blocked: bool = False  # not ok, but only because we were not allowed to look
     site_name: str = ""  # the outlet's own name (og:site_name / JSON-LD publisher), when the page gives one
+    modified: str | None = None
 
 
 def _strip_chrome(soup: BeautifulSoup) -> None:
@@ -138,10 +141,10 @@ def _is_wrapper(host: str) -> bool:
     return host in WRAPPER_HOSTS
 
 
-def _published(html: str) -> str | None:
+def _published(html: str, field="datePublished") -> str | None:
     soup = BeautifulSoup(html, "html.parser")
-    for attrs in ({"property": "article:published_time"}, {"name": "article:published_time"},
-                  {"itemprop": "datePublished"}):
+    prop = "article:modified_time" if field == "dateModified" else "article:published_time"
+    for attrs in ({"property": prop}, {"name": prop}, {"itemprop": field}):
         tag = soup.find("meta", attrs=attrs)
         d = _day(tag.get("content") if tag else None)
         if d:
@@ -151,7 +154,7 @@ def _published(html: str) -> str | None:
             data = json.loads(s.string or s.get_text() or "")
         except ValueError:
             continue
-        d = _find_date_published(data)
+        d = _find_date_published(data, field)
         if d:
             return d
     return None
@@ -189,27 +192,44 @@ def site_name(html: str) -> str:
     return ""
 
 
-def _find_date_published(node) -> str | None:
+def _find_date_published(node, field="datePublished") -> str | None:
     if isinstance(node, dict):
-        d = _day(node.get("datePublished"))
+        d = _day(node.get(field))
         if d:
             return d
         node = list(node.values())
     if isinstance(node, list):
         for v in node:
             if isinstance(v, (dict, list)):
-                d = _find_date_published(v)
+                d = _find_date_published(v, field)
                 if d:
                     return d
     return None
 
 
 def _day(v) -> str | None:
+    # Retain full timestamps, while allowing date-only metadata as date-only.
     if isinstance(v, str):
-        m = re.match(r"\s*(\d{4}-\d{2}-\d{2})", v)
-        if m:
-            return m.group(1)
+        value = v.strip()
+        try:
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return value
+        except ValueError:
+            pass
     return None
+
+
+def pdf_text(content: bytes) -> str:
+    from pypdf import PdfReader
+    if len(content) > 10_000_000:
+        raise ValueError("PDF exceeds 10 MB")
+    reader = PdfReader(BytesIO(content))
+    chunks = []
+    for page in reader.pages[:20]:
+        chunks.append(page.extract_text() or "")
+        if sum(map(len, chunks)) >= TEXT_LIMIT:
+            break
+    return re.sub(r"\s+", " ", " ".join(chunks)).strip()[:TEXT_LIMIT]
 
 
 def _hop(session, url: str):
@@ -253,8 +273,8 @@ def resolve_redirects(session, url: str) -> str:
 def check_url(session, url: str, *, source: bool) -> LinkResult:
     url = (url or "").strip()
 
-    def res(ok, reason, final=None, status=None, text="", published=None, blocked=False, site_name=""):
-        return LinkResult(url, final or url, status, ok, reason, text, published, blocked, site_name)
+    def res(ok, reason, final=None, status=None, text="", published=None, blocked=False, site_name="", modified=None):
+        return LinkResult(url, final or url, status, ok, reason, text, published, blocked, site_name, modified)
 
     def dead(reason, final=None, status=None):
         return res(False, reason, final, status)
@@ -320,6 +340,16 @@ def check_url(session, url: str, *, source: bool) -> LinkResult:
             if source and is_shallow_path(urlparse(current).path) and not urlparse(current).query:
                 return dead("not an article URL (bare domain or section index); cite the story, not the front page",
                             current, status)
+            content_type = resp.headers.get("Content-Type", resp.headers.get("content-type", "")).lower()
+            content = getattr(resp, "content", b"")
+            if "application/pdf" in content_type or content.startswith(b"%PDF-"):
+                try:
+                    text = pdf_text(content)
+                except Exception:
+                    return res(False, "PDF could not be extracted", current, status, blocked=True)
+                if len(text) < 100:
+                    return res(False, "PDF has no readable alert text", current, status, blocked=True)
+                return res(True, f"HTTP {status} PDF", current, status, text)
             html = (resp.text or "")[:BODY_LIMIT]
             text = readable_text(html)
             check_text = readable_text(html, light=True)
@@ -335,7 +365,7 @@ def check_url(session, url: str, *, source: bool) -> LinkResult:
             if len(text) < 200 and len(check_text) > len(text):
                 text = check_text  # e.g. the whole article sits inside a <form>
             return res(True, f"HTTP {status}", current, status, text[:TEXT_LIMIT], _published(html),
-                       site_name=site_name(html))
+                       site_name=site_name(html), modified=_published(html, "dateModified"))
         return res(False, f"HTTP {status} (blocked to automated fetch, not confirmed dead)", current, status,
                    blocked=True)
     return dead(f"more than {MAX_REDIRECTS} redirects", current)

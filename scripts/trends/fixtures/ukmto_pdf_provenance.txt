@@ -1,0 +1,5 @@
+Original UKMTO advisory 023-25, issued 16 June 2025.
+Downloaded unchanged from the Maritime Security Centre Indian Ocean (MSCIO):
+https://mscio.eu/media/documents/20250616-UKMTO_ADVISORY_023-25.pdf
+Fixture exercises PDF extraction against a real official alert (electronic interference).
+The direct ukmto.org host returned HTTP 403 in the build environment.

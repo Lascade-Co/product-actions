@@ -1,0 +1,83 @@
+[
+  {
+    "name": "gCaptain",
+    "url": "https://gcaptain.com/feed/",
+    "official": false
+  },
+  {
+    "name": "Splash247",
+    "url": "https://splash247.com/feed/",
+    "official": false
+  },
+  {
+    "name": "The Maritime Executive",
+    "url": "https://maritime-executive.com/articles.rss",
+    "official": false
+  },
+  {
+    "name": "Safety4Sea",
+    "url": "https://safety4sea.com/",
+    "official": false,
+    "kind": "page",
+    "item_selector": ".jeg_post_title a[href]",
+    "date_selector": ".jeg_meta_date"
+  },
+  {
+    "name": "Hellenic Shipping News",
+    "url": "https://www.hellenicshippingnews.com/feed/",
+    "official": false
+  },
+  {
+    "name": "Seatrade Maritime",
+    "url": "https://www.seatrade-maritime.com/rss.xml",
+    "official": false
+  },
+  {
+    "name": "Offshore Energy",
+    "url": "https://www.offshore-energy.biz/feed/",
+    "official": false
+  },
+  {
+    "name": "UKMTO Warnings",
+    "url": "https://www.ukmto.org/ukmto-products/warnings",
+    "kind": "page",
+    "item_selector": "a[href*='.pdf']",
+    "official": true
+  },
+  {
+    "name": "UKMTO Advisories",
+    "url": "https://www.ukmto.org/ukmto-products/advisories",
+    "kind": "page",
+    "item_selector": "a[href*='.pdf']",
+    "official": true
+  },
+  {
+    "name": "MARAD",
+    "url": "https://www.maritime.dot.gov/msci-advisories",
+    "kind": "page",
+    "item_selector": "a[href*='/msci/']",
+    "official": true
+  },
+  {
+    "name": "IMB PRC",
+    "url": "https://icc-ccs.org/feed/",
+    "official": true
+  },
+  {
+    "name": "US Coast Guard",
+    "url": "https://www.news.uscg.mil/DesktopModules/ArticleCS/RSS.ashx?ContentType=1&Site=1756&max=50",
+    "official": true
+  },
+  {
+    "name": "JMIC",
+    "url": "https://www.ukmto.org/indian-ocean/jmic",
+    "kind": "page",
+    "item_selector": "a[href*='.pdf']",
+    "official": true
+  },
+  {
+    "name": "Google News marine incidents",
+    "url": "https://news.google.com/rss/search?q=(ship%20OR%20vessel%20OR%20port)%20(sinking%20OR%20collision%20OR%20closure%20OR%20strike%20OR%20seized%20OR%20storm%20OR%20spill)%20when:6h&hl=en-US&gl=US&ceid=US:en",
+    "official": false
+  }
+]

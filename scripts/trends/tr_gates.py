@@ -3,6 +3,7 @@ import copy
 import posixpath
 import re
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 from tr_site import form_encode
@@ -155,29 +156,55 @@ def _today(now) -> date:
     return now.astimezone(timezone.utc).date() if isinstance(now, datetime) else now
 
 
-def _gate_sources(sources, event, now, lead_dates) -> str | None:
-    if len(sources) < 2:
-        return f"sources: need at least 2 sources, got {len(sources)}"
+def _source_date(source):
+    values = [getattr(source, k, None) for k in ('published', 'modified', 'development_date')]
+    return max((v for v in values if _day(v)), key=lambda v: _day(v), default=None)
+
+
+def _gate_sources(sources, event, now, lead_dates, status=None, official_urls=(), verdict=None, retained_urls=()) -> str | None:
+    verdict = verdict or {}
+    official = any(s.url in official_urls or s.final_url in official_urls for s in sources)
+    correction = verdict.get('same_source_correction', False)
+    need = 1 if status == 'developing' or official or correction else 2
+    if verdict.get('agrees') is False and not correction:
+        need = 2
+    if len(sources) < need:
+        return f"sources: need at least {need} sources, got {len(sources)}"
     bad = [s.url for s in sources if not s.ok]
     if bad:
         return f"sources: not ok: {bad[0]}"
-    if len({registrable_domain(s.final_url or s.url) for s in sources} - {""}) < 2:
-        return "sources: need at least 2 different domains"
+    if status not in (None, 'developing', 'confirmed'):
+        return "sources: invalid story status"
+    if status == 'developing':
+        named = {r.get('url') for r in verdict.get('sources', []) if r.get('outlet')}
+        if not any(s.url in named or s.final_url in named for s in sources):
+            return "sources: Developing needs a named source"
+    if status in (None, 'confirmed') and not official and not correction:
+        if len({registrable_domain(s.final_url or s.url) for s in sources} - {""}) < 2:
+            return "sources: need at least 2 different domains"
+        if verdict and verdict.get('independent', 0) < 2:
+            return "sources: confirmation needs 2 independent origins"
+    if status == 'confirmed' and verdict.get('agrees') is False:
+        return "sources: conflicting claims cannot be confirmed"
     ev = _day(event)
     if not ev:
         return "sources: invalid event_date"
     for s in sources:
-        pub = _day(s.published)
+        if s.url in retained_urls or s.final_url in retained_urls:
+            continue
+        pub = _day(_source_date(s))
         if pub and abs((pub - ev).days) > SOURCE_WINDOW_DAYS:
-            return f"sources: {s.url} published {s.published}, more than {SOURCE_WINDOW_DAYS} days from the event"
+            return f"sources: {s.url} published {_source_date(s)}, more than {SOURCE_WINDOW_DAYS} days from the event"
     today = _today(now)
     leads = list(lead_dates or [])
-    for i, s in enumerate(sources):
-        for raw in (leads[i] if i < len(leads) else None, s.published):
+    for i, source in enumerate(sources):
+        if source.url in retained_urls or source.final_url in retained_urls:
+            continue
+        for raw in (max((leads[i] if i < len(leads) else None, _source_date(source)), key=lambda value: _day(value) or date.min),):
             known = _day(raw)
             if known and (today - known).days > SOURCE_WINDOW_DAYS:
                 return (f"sources: stale source ({raw[:10]}), more than {SOURCE_WINDOW_DAYS} days before the run: "
-                        f"{s.url}")
+                        f"{source.url}")
     return None
 
 
@@ -194,7 +221,7 @@ def _date_phrases(day: date) -> list[re.Pattern]:
             re.compile(rf"(?<!\d){d}\s+(?:of\s+)?{mon}(?![A-Za-z])", re.I)]
 
 
-def _gate_event_date(event_date, sources) -> str | None:
+def _gate_event_date(event_date, sources, *, fresh=False) -> str | None:
     """The event date must be one a source supports: written out in its text, the source's own publish date,
     or a weekday the text names within the 6 days before that publish date ("on Saturday")."""
     ev = _day(event_date)
@@ -205,18 +232,32 @@ def _gate_event_date(event_date, sources) -> str | None:
         text = (s.text or "")[:SOURCE_CHARS]
         if any(p.search(text) for p in _date_phrases(ev)):
             return None
-        pub = _day(s.published)
+        pub = _day(_source_date(s) if fresh else s.published)
         if pub == ev or (pub and 0 < (pub - ev).days <= 6 and weekday.search(text)):
             return None
     return f"date: event date {ev.isoformat()} is not supported by any source"
 
 
-def _gate_facts(d, sources) -> tuple[list[str], list[dict]]:
+def _gate_facts(d, sources, earlier_sources=(), verdict=None) -> tuple[list[str], list[dict]]:
     fails = []
     src_texts = [(s.text or "")[:SOURCE_CHARS] for s in sources]  # only what the writer was shown
     known = set().union(*(_numbers(t) for t in src_texts)) if src_texts else set()
     prose = " ".join(_plain(t) for _, t in _texts(d))
-    missing = sorted(n for n in _numbers(prose) if n not in known)
+    missing = set()
+    verdict = verdict or {}
+    historical = earlier_sources if verdict.get('agrees') is False or verdict.get('same_source_correction') else []
+    for _, raw in _texts(d):
+        # Old numbers are evidence only in the sentence attributing the earlier report.
+        for sentence in re.split(r'(?<=[.!?])\s+', _plain(raw)):
+            allowed = set(known)
+            if re.search(r'\b(earlier|previously|originally|corrected|reports?|reported)\b', sentence, re.I):
+                for earlier in historical:
+                    outlet = earlier.get('outlet', '') if isinstance(earlier, dict) else getattr(earlier, 'outlet', '')
+                    text = earlier.get('text', '') if isinstance(earlier, dict) else earlier.text
+                    if outlet and re.search(r'(?<!\w)' + re.escape(outlet) + r'(?!\w)', sentence, re.I):
+                        allowed |= _numbers(text[:SOURCE_CHARS])
+            missing |= _numbers(sentence) - allowed
+    missing = sorted(missing)
     if missing:
         fails.append(f"facts: number not in any source: {', '.join(missing[:5])}")
     kept = []
@@ -232,6 +273,7 @@ def _gate_facts(d, sources) -> tuple[list[str], list[dict]]:
 
 def _gate_links(d, index, related_texts) -> str | None:
     slugs = {r.get("slug") for r in index}
+    linked_slugs = set()
     for p in d["paragraphs"]:
         for m in LINK.finditer(p):
             anchor, url = m.group(1), m.group(2)
@@ -242,6 +284,7 @@ def _gate_links(d, index, related_texts) -> str | None:
                 return f"links: only {SITE_TREND}<slug> links are allowed, got {url[:80]}"
             if slug not in slugs:
                 return f"links: slug not in the index: {slug}"
+            linked_slugs.add(slug)
             text = related_texts.get(slug, "")
             known = _numbers(text)
             for n in _numbers(anchor):
@@ -252,17 +295,24 @@ def _gate_links(d, index, related_texts) -> str | None:
                     return f"links: anchor month {mo} not in story {slug}"
         if BARE_URL_RE.search(LINK.sub(lambda m: m.group(1), p)):
             return "links: bare URL in text"
+    if d.get('follow_up_of') and d['follow_up_of'] not in linked_slugs:
+        return f"links: follow-up must link to predecessor: {d['follow_up_of']}"
     return None
 
 
-def _gate_repeat(d, sources, index, subjects, event) -> str | None:
+def _gate_repeat(d, sources, index, subjects, event, event_id=None, new_development=None) -> str | None:
     urls = {_norm_url(u) for s in sources for u in (s.url, s.final_url) if u}
     mine = {_subject_value(s).strip().lower() for s in subjects}
     ev = _day(event)
     for row in index:
         seen = {_norm_url(_url_value(u)) for u in row.get("sourceUrls") or []}
-        if urls & seen:
+        if urls & seen and not (event_id and row.get("eventId") == event_id):
             return f"repeat: source already used by {row.get('slug', '?')}"
+    if event_id:
+        previous = [row for row in index if row.get('eventId') == event_id]
+        if previous and not (new_development and d.get('follow_up_of') in {r.get('slug') for r in previous}):
+            return "repeat: event already published without a new development"
+        return None
     for row in index:
         if d.get("follow_up_of") and row.get("slug") == d["follow_up_of"]:
             continue
@@ -273,7 +323,9 @@ def _gate_repeat(d, sources, index, subjects, event) -> str | None:
     return None
 
 
-def check_story(draft, *, sources, index, related_texts, event_date, now, lead_dates=None):
+def check_story(draft, *, sources, index, related_texts, event_date, now, lead_dates=None,
+                event_id=None, development_date=None, status=None, official_urls=(), agreement_verdict=None,
+                earlier_sources=(), new_development=None):
     """`now` is the run's time (gate 3 fails a source dated more than 7 days before it); `lead_dates`
     are the news leads' dates in source order (None where unknown)."""
     d = copy.deepcopy(draft)
@@ -282,14 +334,30 @@ def check_story(draft, *, sources, index, related_texts, event_date, now, lead_d
         failures.append(f"title: {len(d['title'])} characters, limit {TITLE_MAX}")
     if len(d["summary"]) > SUMMARY_MAX:
         failures.append(f"summary: {len(d['summary'])} characters, limit {SUMMARY_MAX}")
-    for g in (_gate_style(d), _gate_sources(sources, event_date, now, lead_dates),
-              _gate_event_date(event_date, sources)):
+    earlier = [SimpleNamespace(text=s.get('text', ''), published=s.get('published')) if isinstance(s, dict) else s
+               for s in earlier_sources]
+    dev = development_date or event_date
+    incident_day, dev_day = _day(event_date), _day(dev)
+    if not incident_day or not dev_day or not incident_day <= dev_day <= _today(now):
+        failures.append('date: incident and development dates must be real, ordered, and not future')
+    incident_sources = earlier + list(sources) if d.get('follow_up_of') else sources
+    retained_urls = {s.get('url') if isinstance(s, dict) else getattr(s, 'url', None) for s in earlier_sources} \
+        if d.get('follow_up_of') and development_date else set()
+    for g in (_gate_style(d), _gate_sources(sources, dev, now, lead_dates, status, official_urls, agreement_verdict, retained_urls),
+              _gate_event_date(event_date, incident_sources),
+              _gate_event_date(dev, sources, fresh=True) if development_date else None):
         if g:
             failures.append(g)
-    fact_fails, kept = _gate_facts(d, sources)
+    verdict = agreement_verdict or {}
+    if verdict.get('agrees') is False:
+        prose = ' '.join(d['paragraphs'])
+        for outlet in verdict.get('required_attributions', []):
+            if not re.search(r'(?<!\w)' + re.escape(outlet) + r'(?!\w)', prose, re.I):
+                failures.append('attribution: missing conflicting source ' + outlet)
+    fact_fails, kept = _gate_facts(d, sources, earlier_sources, verdict)
     failures += fact_fails
     d["subjects"] = kept
-    for g in (_gate_links(d, index, related_texts), _gate_repeat(d, sources, index, kept, event_date)):
+    for g in (_gate_links(d, index, related_texts), _gate_repeat(d, sources, index, kept, event_date, event_id, new_development)):
         if g:
             failures.append(g)
     return failures, d

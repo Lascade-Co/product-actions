@@ -1,0 +1,61 @@
+"""Bounded last30days ScrapeCreators search calls; social only triggers news search.
+
+Source protocol reference: marineradar-trends/vendor/last30days/scripts/lib/
+reddit.py:_global_search, tiktok.py:search_tiktok, instagram.py:search_instagram,
+youtube_yt.py:_sc_youtube_search. No credential discovery, query expansion,
+transcripts, comments, pagination or profile enrichment from that engine runs.
+"""
+from datetime import datetime, timedelta, timezone
+from tr_budget import SOCIAL_INTERVAL_HOURS, SOCIAL_TOPICS
+from tr_news import _post_json, ProviderError
+
+SOURCES = (
+    ('reddit', '/v1/reddit/search', {'sort': 'new', 'timeframe': 'month'}, ('posts', 'data')),
+    ('tiktok', '/v1/tiktok/search/keyword', {'sort_by': 'relevance'}, ('search_item_list', 'data')),
+    ('instagram', '/v2/instagram/reels/search', {}, ('reels', 'items', 'data')),
+    ('youtube', '/v1/youtube/search', {}, ('videos', 'data', 'items')),
+)
+
+
+def _time(value):
+    try:
+        if isinstance(value, (int, float)):
+            return datetime.fromtimestamp(value, timezone.utc)
+        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def discover(session, topics, now, key):
+    if not key:
+        return [], ['social: no key']
+    topics = list(dict.fromkeys(topics))
+    if not topics:
+        return [], []
+    offset = int(now.timestamp()) // (SOCIAL_INTERVAL_HOURS * 3600) % len(topics)
+    selected = [topics[(offset + i) % len(topics)][:200] for i in range(min(SOCIAL_TOPICS, len(topics)))]
+    queries, failed = [], []
+    for topic in selected:
+        for source, path, params, fields in SOURCES:
+            try:
+                payload = _post_json(session, 'https://api.scrapecreators.com' + path, method='get',
+                                     headers={'x-api-key': key}, params={'query': topic, **params})
+                rows = next((payload.get(field) for field in fields if isinstance(payload.get(field), list)), [])
+                for row in rows[:20]:
+                    if not isinstance(row, dict):
+                        continue
+                    row = row.get('aweme_info') or row
+                    caption = row.get('caption') or ''
+                    if isinstance(caption, dict):
+                        caption = caption.get('text', '')
+                    title = row.get('title') or row.get('desc') or caption
+                    published = _time(row.get('created_at') or row.get('created_utc') or row.get('create_time') or
+                                      row.get('taken_at') or row.get('publishedTime') or row.get('published_at'))
+                    if published and not now - timedelta(days=30) <= published <= now:
+                        continue
+                    if isinstance(title, str) and title.strip():
+                        queries.append(title.strip()[:200])
+            except (ProviderError, ValueError, TypeError, AttributeError):
+                failed.append(source)
+    # These are query strings, never Lead/source records, so cannot pass publish gates.
+    return list(dict.fromkeys(queries)), list(dict.fromkeys(failed))

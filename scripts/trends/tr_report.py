@@ -1,5 +1,8 @@
 """The one Telegram message a Trends pipeline run sends (HTML parse mode)."""
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from statistics import median
+from zoneinfo import ZoneInfo
 
 from notify import escape
 
@@ -15,6 +18,9 @@ class Report:
     failed: list[tuple[str, str]] = field(default_factory=list)
     providers_failed: list[str] = field(default_factory=list)
     fatal: str = ""
+    spent_micros: int | None = None
+    daily: dict = field(default_factory=dict)
+    notices: list[str] = field(default_factory=list)
 
     def publish(self, title: str, url: str, sources: list[tuple[str, str]]) -> None:
         self.published.append((title, url, sources))
@@ -28,6 +34,13 @@ class Report:
     def render(self) -> str:
         head = ("<b>DRY RUN</b> " if self.dry else "") + "<b>Trends pipeline</b>"
         lines = [head]
+        if self.spent_micros is not None:
+            lines.append(f"Month spend: ${self.spent_micros / 1_000_000:.2f} / $150")
+        lines.extend(escape(n) for n in self.notices)
+        if self.daily:
+            lines.append("<b>Daily measures</b>")
+            lines.extend(escape(f"{'editorial_takedowns_corrections' if k == 'wrong_stories' else k}: {v}")
+                         for k, v in self.daily.items())
         if self.fatal:
             lines.append(f"<b>Run failed:</b> {escape(self.fatal)}")
         verb = "Would publish" if self.dry else "Published"
@@ -45,6 +58,57 @@ class Report:
         if not self.published and not self.fatal:
             lines.append(NO_STORY)
         return _cap(lines)
+
+
+def summary_due(now, last_day):
+    local = now.astimezone(ZoneInfo("America/Los_Angeles"))
+    return (local.hour, local.minute) >= (5, 45) and last_day != local.date().isoformat()
+
+
+def _timestamp(raw):
+    # A date without a time cannot support the time-to-live measure.
+    if not isinstance(raw, str) or "T" not in raw:
+        return None
+    try:
+        value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return value if value.tzinfo else None
+    except ValueError:
+        return None
+
+
+def measures(index, leads, corrections, now, traffic=None):
+    benchmark = {l.get("url") or l.get("event_id"): l for l in leads
+                 if l.get("benchmark") and (l.get("importance") or 0) >= 3 and (l.get("url") or l.get("event_id"))}
+    published_events = {r.get("eventId") for r in index if r.get("eventId")}
+    published_urls = {url for r in index for url in r.get("sourceUrls", [])}
+    published_urls.update(source["url"] for r in index for source in r.get("newsSources", []) if source.get("url"))
+    covered = {key for key, lead in benchmark.items()
+               if lead.get("event_id") in published_events or lead.get("url") in published_urls}
+    earliest = {}
+    for lead in leads:
+        stamp = _timestamp(lead.get("published_at"))
+        event_id = lead.get("event_id")
+        if stamp and event_id:
+            earliest[event_id] = min(stamp, earliest.get(event_id, stamp))
+    first_publication = {}
+    for row in index:
+        published = _timestamp(row.get("publishedAt"))
+        event_id = row.get("eventId")
+        if published and event_id:
+            first_publication[event_id] = min(published, first_publication.get(event_id, published))
+    delays = [(published - earliest[event_id]).total_seconds() / 60
+              for event_id, published in first_publication.items()
+              if event_id in earliest and published >= earliest[event_id]]
+    return {
+        "coverage": f"{len(covered)}/{len(benchmark)}",
+        "benchmark_unscored": sum(l.get("url") is not None and l.get("importance") is None for l in leads),
+        "median_minutes": round(median(delays), 1) if delays else "not measured (no timed leads)",
+        "wrong_stories": len(corrections) if corrections is not None else "not measured (corrections unavailable)",
+        "desk_corrections": len({r['slug'] for r in index if r.get('slug') and r.get('correctedBy')}),
+        "unconfirmed_72h": sum(r.get("status") == "developing" and bool(_timestamp(r.get("publishedAt")))
+                               and now - _timestamp(r["publishedAt"]) >= timedelta(hours=72) for r in index),
+        "traffic": traffic or "not measured (Search Console access not configured)",
+    }
 
 
 def _cap(lines: list[str]) -> str:
