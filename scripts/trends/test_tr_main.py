@@ -637,7 +637,14 @@ def test_run_date_is_utc(world, monkeypatch):
     assert trends_main.stale_event("2026-11-30", local)
 
 
-def test_stale_lead_date_fails_the_sources_gate(world):
+def test_stale_lead_date_without_newer_page_date_fails_the_sources_gate(world, monkeypatch):
+    original_check = trends_main.check_url
+    def undated(session, url, **kwargs):
+        result = original_check(session, url, **kwargs)
+        if url == LEADS[0].url:
+            result.published = None
+        return result
+    monkeypatch.setattr(trends_main, 'check_url', undated)
     world["leads"] = [Lead(**dict(vars(LEADS[0]), date="2026-11-26")), *LEADS[1:]]
     site = FakeSite()
     assert world["run"](site, gen([EVENT_A])) == 0

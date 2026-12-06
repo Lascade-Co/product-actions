@@ -26,6 +26,8 @@ from urllib.parse import urlparse
 from tr_site import SiteError
 
 CAP_MICROS = 150_000_000
+SETTLEMENT_HEADROOM_MICROS = 1_000_000
+RESERVATION_CAP_MICROS = CAP_MICROS - SETTLEMENT_HEADROOM_MICROS
 SCRAPECREATORS_DEFAULT_CREDIT_MICROS = 1880
 SOCIAL_INTERVAL_HOURS = 6
 SOCIAL_TOPICS = 1
@@ -80,7 +82,7 @@ class Budget:
         self.site = site
         self._clock = clock if clock is not None else (
             (lambda: now) if now is not None else (lambda: datetime.now(timezone.utc)))
-        self.cap_micros = min(cap_micros, CAP_MICROS)
+        self.cap_micros = min(cap_micros, RESERVATION_CAP_MICROS)
 
     @property
     def now(self):

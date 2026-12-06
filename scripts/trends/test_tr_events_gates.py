@@ -11,9 +11,13 @@ def source(url='https://a.com/news', text='Aurora refloated today.', published='
 
 
 def draft(**kw):
-    return {'title': 'Aurora refloated', 'summary': 'A reports Aurora refloated.',
+    result = {'title': 'Aurora refloated', 'summary': 'A reports Aurora refloated.',
             'paragraphs': ['A reports Aurora refloated.'], 'subjects': [{'kind': 'keyword', 'value': 'Aurora'}],
             'social': {}, 'follow_up_of': None, **kw}
+    if result.get('follow_up_of'):
+        result['paragraphs'] = result['paragraphs'] + [
+            f"See [the earlier report](https://www.marineradar.com/trends/{result['follow_up_of']})."]
+    return result
 
 
 def gate(d=None, sources=None, **kw):
@@ -62,7 +66,7 @@ def test_source_reuse_allowed_across_entire_event_chain_only():
 def test_followup_uses_retained_incident_evidence_and_fresh_development():
     earlier = [{'url': 'https://a.com/old', 'text': 'Aurora grounded on November 25.', 'published': '2026-11-25'}]
     assert gate(draft(follow_up_of='old'), event_date='2026-11-25', development_date='2026-12-05',
-                earlier_sources=earlier, new_development='refloated') == []
+                earlier_sources=earlier, new_development='refloated', index=[{'slug': 'old'}]) == []
     assert gate(event_date='2026-11-25', development_date='2026-12-05')
     assert gate(event_date='2026-12-05', development_date='2026-12-06')
 
@@ -77,7 +81,8 @@ def test_correction_unchanged_page_date_uses_observed_change_date():
                       paragraphs=['A earlier reported 10 dead on Aurora, then corrected its report to 2 dead.'],
                       follow_up_of='old')
     assert gate(corrected, sources=[fresh], event_date='2026-11-27', development_date='2026-12-05',
-                earlier_sources=earlier, new_development='correction', agreement_verdict=verdict) == []
+                earlier_sources=earlier, new_development='correction', agreement_verdict=verdict,
+                index=[{'slug': 'old'}]) == []
     unsupported = draft(paragraphs=['Aurora had 10 dead. A corrects its report to 2 dead.'])
     assert any(x.startswith('facts:') for x in gate(unsupported, sources=[fresh], event_date='2026-11-27',
                development_date='2026-12-05', earlier_sources=earlier, agreement_verdict=verdict))
@@ -91,6 +96,7 @@ def test_followup_can_reuse_old_source_alongside_a_fresh_development():
                                                          {'url': fresh.url, 'outlet': 'B'}]}
     assert gate(draft(follow_up_of='old'), sources=[old, fresh], event_date='2026-11-25',
                 development_date='2026-12-05', earlier_sources=earlier, status='confirmed',
-                agreement_verdict=verdict, lead_dates=['2026-11-25', '2026-12-05'], new_development='refloated') == []
+                agreement_verdict=verdict, lead_dates=['2026-11-25', '2026-12-05'],
+                new_development='refloated', index=[{'slug': 'old'}]) == []
     assert gate(draft(follow_up_of='old'), sources=[old], event_date='2026-11-25',
                 development_date='2026-12-05', earlier_sources=earlier, new_development='refloated')

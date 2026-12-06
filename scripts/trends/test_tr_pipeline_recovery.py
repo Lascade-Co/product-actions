@@ -94,7 +94,7 @@ def test_source_change_survives_crash_before_grouping_and_publishes_correction(w
     world['verdict'] = {'agrees': False, 'new_facts': True, 'same_source_correction': True,
                          'sources': [{'url': url, 'outlet': 'gCaptain', 'origin': 'gCaptain'}]}
     draft = {**DRAFT_A, 'title': 'Talara casualty correction', 'summary': 'gCaptain corrects its Talara report.',
-             'paragraphs': ['gCaptain earlier reported 10 dead on Talara, then corrected its report to 2 dead.'],
+             'paragraphs': [f'gCaptain earlier reported 10 dead on Talara in the [earlier report](https://www.marineradar.com/trends/{slug}), then corrected its report to 2 dead.'],
              'subjects': [{'kind': 'keyword', 'value': 'Talara'}], 'social': {'x': '', 'instagram': '', 'forum': ''},
              'event_date': '2026-12-02'}
     group = {**EVENT_A, 'lead_ids': [1], 'event_date': '2026-12-02', 'development_date': '2026-12-04',

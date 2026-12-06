@@ -504,6 +504,8 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     feed_config = json.loads((ROOT / "data/trends_feeds.json").read_text())
     chokepoints = json.loads((ROOT / "data/trends_chokepoints.json").read_text())
     leads = feeds(session, feed_config, desk, now, on_failure=report.notices.append)
+    from tr_benchmark import record_benchmarks
+    record_benchmarks(desk, leads, now, generate, on_failure=report.notices.append)
     open_rows = desk.list("event")
     # Success timestamps schedule normal work; attempt timestamps also bound failed paid work.
     topics = active_topics(topics, desk)
@@ -622,15 +624,16 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             for lead, result in gated:
                 if lead.url not in ev["new_lead_urls"]:
                     continue
-                benchmark = getattr(lead, "official", False) or any(
-                    n in lead.outlet.lower() for n in ("gcaptain", "splash"))
+                benchmark = _host(lead.url).removeprefix("www.") in (
+                    "ukmto.org", "icc-ccs.org", "gcaptain.com", "splash247.com")
                 from tr_report import _timestamp
                 previous_measure = desk.get("benchmark", lead.url, {})
                 dates = [v for v in (previous_measure.get("published_at"),
                          getattr(lead, "published_at", None)) if _timestamp(v)]
                 first_report = min(dates, key=_timestamp) if dates else None
-                desk.put("benchmark", lead.url, {"event_id":ev["event_id"], "benchmark":benchmark,
-                         "importance":ev["importance"], "published_at":first_report},
+                desk.put("benchmark", lead.url, {**previous_measure, "event_id":ev["event_id"],
+                         "benchmark":previous_measure.get("benchmark", benchmark),
+                         "importance":previous_measure.get("importance", ev["importance"]), "published_at":first_report},
                          expires_at=iso_z(now+timedelta(days=7)))
             # JSON desk snapshots contain only data, never LinkResult instances.
             saved = {k:v for k,v in ev.items() if k != "earlier_sources"}

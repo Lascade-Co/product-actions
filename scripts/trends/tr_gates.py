@@ -200,7 +200,7 @@ def _gate_sources(sources, event, now, lead_dates, status=None, official_urls=()
     for i, source in enumerate(sources):
         if source.url in retained_urls or source.final_url in retained_urls:
             continue
-        for raw in (leads[i] if i < len(leads) else None, _source_date(source)):
+        for raw in (max((leads[i] if i < len(leads) else None, _source_date(source)), key=lambda value: _day(value) or date.min),):
             known = _day(raw)
             if known and (today - known).days > SOURCE_WINDOW_DAYS:
                 return (f"sources: stale source ({raw[:10]}), more than {SOURCE_WINDOW_DAYS} days before the run: "
@@ -273,6 +273,7 @@ def _gate_facts(d, sources, earlier_sources=(), verdict=None) -> tuple[list[str]
 
 def _gate_links(d, index, related_texts) -> str | None:
     slugs = {r.get("slug") for r in index}
+    linked_slugs = set()
     for p in d["paragraphs"]:
         for m in LINK.finditer(p):
             anchor, url = m.group(1), m.group(2)
@@ -283,6 +284,7 @@ def _gate_links(d, index, related_texts) -> str | None:
                 return f"links: only {SITE_TREND}<slug> links are allowed, got {url[:80]}"
             if slug not in slugs:
                 return f"links: slug not in the index: {slug}"
+            linked_slugs.add(slug)
             text = related_texts.get(slug, "")
             known = _numbers(text)
             for n in _numbers(anchor):
@@ -293,6 +295,8 @@ def _gate_links(d, index, related_texts) -> str | None:
                     return f"links: anchor month {mo} not in story {slug}"
         if BARE_URL_RE.search(LINK.sub(lambda m: m.group(1), p)):
             return "links: bare URL in text"
+    if d.get('follow_up_of') and d['follow_up_of'] not in linked_slugs:
+        return f"links: follow-up must link to predecessor: {d['follow_up_of']}"
     return None
 
 

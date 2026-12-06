@@ -23,9 +23,58 @@ def test_reserve_settle_uses_shared_ledger_and_idempotent_id():
     budget.settle(reservation, 900)
     budget.settle(reservation, 900)
     bodies = [json.loads(call[2]['data']) for call in ledger.calls]
-    assert bodies[0] == {'id': 'same', 'month': '2026-12', 'micros': 3000, 'capMicros': 150000000}
+    assert bodies[0] == {'id': 'same', 'month': '2026-12', 'micros': 3000, 'capMicros': 149000000}
     assert bodies[1] == {'id': 'same', 'actualMicros': 900}
     assert len(bodies) == 2
+
+
+@pytest.mark.parametrize('requested, expected', [(None, 149_000_000), (150_000_000, 149_000_000),
+                                                (200_000_000, 149_000_000), (5000, 5000)])
+def test_reservation_cap_keeps_settlement_headroom_and_honors_lower_caps(requested, expected):
+    from tr_budget import Budget, CAP_MICROS
+    _, _, ledger, _ = setup()
+    options = {} if requested is None else {'cap_micros': requested}
+    budget = Budget(SiteClient(ledger, 'https://site.test', 'test'), NOW, **options)
+    budget.reserve(1000)
+    assert CAP_MICROS == 150_000_000
+    assert json.loads(ledger.calls[0][2]['data'])['capMicros'] == expected
+
+
+def test_near_admission_cap_stops_paid_calls_but_records_actual_overrun_once():
+    from tr_budget import BudgetError
+    budget, metered, ledger, raw = setup(cap=150_000_000)
+    spent = 148_999_000
+    reservations = {}
+    settlements = []
+
+    def ledger_request(method, url, **kwargs):
+        nonlocal spent
+        body = json.loads(kwargs['data']) if kwargs.get('data') else {}
+        if url.endswith('/reserve'):
+            if spent + body['micros'] > body['capMicros']:
+                return Resp(409, payload={'ok': False, 'spentMicros': spent})
+            reservations[body['id']] = body['micros']
+            spent += body['micros']
+            return Resp(payload={'ok': True, 'spentMicros': spent})
+        if url.endswith('/settle'):
+            settlements.append(body)
+            spent += body['actualMicros'] - reservations[body['id']]
+            return Resp()
+        return Resp(payload={'spentMicros': spent})
+
+    ledger.request = ledger_request
+    reservation = budget.reserve(1000, reservation_id='last-call')
+    assert budget.spent() == 149_000_000
+    with pytest.raises(BudgetError, match='cap'):
+        metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert raw.calls == []
+    budget.settle(reservation, 251_000)
+    budget.settle(reservation, 251_000)
+    assert settlements == [{'id': 'last-call', 'actualMicros': 251_000}]
+    assert budget.spent() == 149_250_000
+    with pytest.raises(BudgetError, match='cap'):
+        metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert raw.calls == []
 
 
 @pytest.mark.parametrize('response', [Resp(409, payload={'ok': False}), Resp(503), requests.Timeout('unknown')])
@@ -92,10 +141,10 @@ def test_invalid_explicit_account_rate_fails_closed(rate):
     assert not raw.calls and not ledger.calls
 
 
-def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_150():
+def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_149():
     from tr_budget import monthly_worst_case
     costs = monthly_worst_case(scrape_credit_micros=1880)
-    assert costs['total_micros'] < 150_000_000
+    assert costs['total_micros'] < 149_000_000
     assert costs['days'] == 31 and costs['search_attempts'] == 3
     assert costs['writing_micros'] == 63_736_000  # includes 10% input margin
     assert costs['targeted_micros'] == 16_784_640  # 31 * 96 * 1 * 3 * .001880

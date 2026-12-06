@@ -77,9 +77,13 @@ def _timestamp(raw):
 
 
 def measures(index, leads, corrections, now, traffic=None):
-    benchmark = {l.get("event_id") for l in leads if l.get("benchmark") and l.get("importance", 0) >= 3}
-    benchmark.discard(None)
-    covered = {r.get("eventId") for r in index}
+    benchmark = {l.get("url") or l.get("event_id"): l for l in leads
+                 if l.get("benchmark") and (l.get("importance") or 0) >= 3 and (l.get("url") or l.get("event_id"))}
+    published_events = {r.get("eventId") for r in index if r.get("eventId")}
+    published_urls = {url for r in index for url in r.get("sourceUrls", [])}
+    published_urls.update(source["url"] for r in index for source in r.get("newsSources", []) if source.get("url"))
+    covered = {key for key, lead in benchmark.items()
+               if lead.get("event_id") in published_events or lead.get("url") in published_urls}
     earliest = {}
     for lead in leads:
         stamp = _timestamp(lead.get("published_at"))
@@ -96,7 +100,8 @@ def measures(index, leads, corrections, now, traffic=None):
               for event_id, published in first_publication.items()
               if event_id in earliest and published >= earliest[event_id]]
     return {
-        "coverage": f"{len(benchmark & covered)}/{len(benchmark)}",
+        "coverage": f"{len(covered)}/{len(benchmark)}",
+        "benchmark_unscored": sum(l.get("url") is not None and l.get("importance") is None for l in leads),
         "median_minutes": round(median(delays), 1) if delays else "not measured (no timed leads)",
         "wrong_stories": len(corrections) if corrections is not None else "not measured (corrections unavailable)",
         "desk_corrections": len({r['slug'] for r in index if r.get('slug') and r.get('correctedBy')}),
