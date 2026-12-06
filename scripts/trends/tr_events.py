@@ -66,10 +66,29 @@ def group_events(leads, index, open_events=(), generate=None, now=None, rejected
     indexed = [r for r in index if not _time(r.get('publishedAt')) or
                _time(r['publishedAt']) >= now - timedelta(days=30)]
     events = [r.get('value', r) for r in open_events]
-    candidates = {e.get('event_id') or e.get('eventId'): e for e in events if e.get('event_id') or e.get('eventId')}
+    candidates = {e.get('event_id') or e.get('eventId'): copy.deepcopy(e)
+                  for e in events if e.get('event_id') or e.get('eventId')}
+    open_ids = set(candidates)
+    newest = {}
     for row in indexed:
-        if row.get('eventId'):
-            candidates.setdefault(row['eventId'], row)
+        eid = row.get('eventId')
+        if not eid:
+            continue
+        old = newest.get(eid)
+        if not old or (_time(row.get('publishedAt')) or datetime.min.replace(tzinfo=timezone.utc)) > (
+                _time(old.get('publishedAt')) or datetime.min.replace(tzinfo=timezone.utc)):
+            newest[eid] = row
+    for eid, row in newest.items():
+        previous = candidates.get(eid, {})
+        candidate = {**previous, **row}
+        candidate.update(event_id=eid, published_slug=row.get('slug'),
+                         published_at=row.get('publishedAt'),
+                         event_date=row.get('eventDate') or previous.get('event_date'),
+                         index_reconciled=previous.get('published_slug') != row.get('slug'))
+        explicit_claims = row.get('published_claims') or row.get('claims') or row.get('summary')
+        candidate['published_claims'] = explicit_claims or (
+            _claims(row) if candidate['index_reconciled'] else previous.get('published_claims') or _claims(row))
+        candidates[eid] = candidate
     url_events = {}
     for candidate in [*candidates.values(), *indexed]:
         eid = candidate.get('event_id') or candidate.get('eventId')
@@ -160,14 +179,15 @@ Both must be real dates; incident <= development <= today. Return JSON {{"events
         prior_urls = [u.get('url') if isinstance(u, dict) else u
                       for u in previous.get('prior_source_urls') or previous.get('sourceUrls', [])]
         prior_urls = [u for u in prior_urls if isinstance(u, str) and u]
-        event = copy.deepcopy(previous) if previous in events else {}
+        event = copy.deepcopy(previous) if eid in open_ids else {}
         event.update({'event_id': eid, 'event_date': incident.isoformat(),
                       'development_date': development.isoformat(), 'importance': importance,
                       'lead_urls': list(dict.fromkeys(urls + previous.get('lead_urls', []) + prior_urls)),
-                      'new_lead_urls': urls, 'follow_up_of': (prior or {}).get('slug') or previous.get('published_slug') or previous.get('slug'),
+                      'new_lead_urls': urls, 'follow_up_of': previous.get('published_slug') or (prior or {}).get('slug') or previous.get('slug'),
                       'new_development': group.get('new_development') or '',
                       'title': str(group.get('title') or _get(selected[0], 'title', ''))[:300],
                       'published_claims': _claims(previous),
+                      'index_reconciled': previous.get('index_reconciled', False),
                       'prior_source_urls': prior_urls,
                       'official_urls': list(dict.fromkeys(previous.get('official_urls', []) +
                                            [_get(l, 'url') for l in selected if _get(l, 'official', False)])),
@@ -288,10 +308,11 @@ def persist_event(desk, event, leads, now):
         if _get(lead, 'url') not in urls:
             continue
         key = _get(lead, 'seen_key') or _get(lead, 'item_id') or _get(lead, 'id') or _get(lead, 'url')
-        times = [_time(_get(lead, field)) for field in ('updated', 'published_at')]
+        times = [_time(_get(lead, field)) for field in ('updated', 'published_at', 'date', 'development_date')]
         newest = max((t for t in times if t), default=None)
         desk.put('seen', key, {'updated': _iso(newest) if newest else _get(lead, 'date'),
-                              'first_seen': _get(lead, 'first_seen') or _iso(now), 'event_id': event['event_id']},
+                              'first_seen': _get(lead, 'first_seen') or _iso(now), 'event_id': event['event_id'],
+                              'source_hash': _get(lead, 'source_hash')},
                  expires_at=expires)
 
 
@@ -344,6 +365,10 @@ def queue_correction(desk, event, draft, original_slug, now):
     return job
 
 
+class PublicationDeferred(Exception):
+    """Publication allowance is exhausted; retain the job without recording a failure."""
+
+
 def resume_pending(desk, index, publish, patch, now, alert=None):
     """Resume the stored draft; only link a correction after its insertion is known to have succeeded."""
     by_slug = {r.get('slug'): r for r in index}
@@ -385,6 +410,8 @@ def resume_pending(desk, index, publish, patch, now, alert=None):
                      expires_at=_iso(now + timedelta(days=30)))
             desk.delete('pending', key)
             results.append({'slug': slug, 'ok': True})
+        except PublicationDeferred:
+            continue
         except Exception as error:
             job['failures'] = job.get('failures', 0) + 1
             job['last_attempt_at'] = _iso(now)

@@ -465,3 +465,56 @@ def test_group_with_only_invented_lead_id_cannot_mark_real_lead_rejected():
         group_events([lead()], [], now=NOW, rejected=rejected, generate=generation({'events': [
             {'lead_ids': [999], 'event_date': '2026-12-04', 'development_date': '2026-12-05', 'importance': 3}]}))
     assert rejected == []
+
+
+def test_index_publication_reconciles_stale_unpublished_desk_before_grouping():
+    import copy
+    import html
+    import json
+    import re
+    from tr_events import group_events
+    old = {'event_id': 'evt_a', 'title': 'Old grouping label', 'event_date': '2026-12-03',
+           'published_claims': 'Outdated desk claim', 'needs_publish': True,
+           'sources': [{'url': 'https://a.com/news', 'versions': [{'text': 'earlier evidence'}]}]}
+    saved = copy.deepcopy(old)
+    index = [{'eventId': 'evt_a', 'slug': 'earlier', 'eventDate': '2026-12-03',
+              'publishedAt': '2026-12-04T10:00:00Z', 'summary': 'Earlier published claim'},
+             {'eventId': 'evt_a', 'slug': 'published', 'eventDate': '2026-12-02',
+              'publishedAt': '2026-12-05T10:00:00Z', 'summary': 'Actual published claim', 'status': 'confirmed'}]
+    def model(prompt, **kwargs):
+        context = json.loads(html.unescape(re.search(r'<events>(\[.*?)</events>', prompt, re.S).group(1)))
+        candidate = next(row for row in context if row['event_id'] == 'evt_a')
+        assert candidate['slug'] == 'published' and candidate['claims'] == 'Actual published claim'
+        assert candidate['event_date'] == '2026-12-02'
+        return {'events': [{'lead_ids': [1], 'event_id': 'evt_a', 'event_date': '2026-12-04',
+                            'development_date': '2026-12-05', 'importance': 3}]}
+    event = group_events([lead()], index, [old], generate=model, now=NOW)[0]
+    assert event['follow_up_of'] == 'published' and event['published_slug'] == 'published'
+    assert event['published_claims'] == 'Actual published claim' and event['event_date'] == '2026-12-02'
+    assert event['sources'][0]['versions'][0]['text'] == 'earlier evidence'
+    assert event['needs_publish'] is True
+    assert old == saved
+
+
+def test_accepted_seen_version_contains_checked_hash_and_latest_observed_date():
+    from tr_events import persist_event
+    desk = Memory()
+    item = lead(source_hash='checked-hash', updated='2026-12-05T11:30:00Z')
+    persist_event(desk, {'event_id': 'evt_one', 'lead_urls': [item.url]}, [item], NOW)
+    seen = desk.get('seen', item.url)
+    assert seen['source_hash'] == 'checked-hash' and seen['updated'] == '2026-12-05T11:30:00Z'
+
+
+@pytest.mark.parametrize('previous_slug,expected', [
+    ('older', 'Latest published title'), ('published', 'Rich retained evidence'),
+])
+def test_title_only_index_replaces_claims_only_when_publication_changed(previous_slug, expected):
+    from tr_events import group_events
+    old = {'event_id': 'evt_a', 'published_slug': previous_slug, 'event_date': '2026-12-04',
+           'published_claims': 'Rich retained evidence'}
+    index = [{'eventId': 'evt_a', 'slug': 'published', 'title': 'Latest published title',
+              'eventDate': '2026-12-04', 'publishedAt': '2026-12-05T10:00:00Z'}]
+    event = group_events([lead()], index, [old], now=NOW, generate=generation({'events': [
+        {'lead_ids': [1], 'event_id': 'evt_a', 'event_date': '2026-12-04',
+         'development_date': '2026-12-05', 'importance': 3}]}))[0]
+    assert event['published_claims'] == expected

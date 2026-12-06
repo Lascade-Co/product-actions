@@ -30,7 +30,11 @@ Fixture provenance remains unchanged: the PDF is an actual UKMTO document from M
 
 Infisical's existing `/trends-pipeline` export passes all configured values to the pipeline. New settings are optional: `INGEST_QUERY_SECRET`, `SHIP_API_KEY`, and `SHIP_API_ORIGIN` enable signals together; `INGEST_QUERY_ENDPOINT` can override the default ingest endpoint; `SCRAPECREATORS_CREDIT_MICROS` can override the 1,880-micro default documented in [BUDGET.md](BUDGET.md). None is required to start a run.
 
-Deploy the site's migrations and API first, then product-actions. Tests here use the binding API contract with fakes; local cross-repo D1 and post-merge fast/full production previews still need verification. Add signal credentials and the production ship origin through Infisical, then verify blocked official feeds and recorded ship tracks. The current AIS fixtures are synthetic.
+Deploy the site's migrations and API first, then product-actions.
+
+On 2026-12-05 the coordinator verified product-actions SiteClient, DeskClient, Budget and assemble_story against the real marine_radar_blog local Worker (`wrangler dev`, both migrations on fresh local D1). All checks passed: one-source Developing POST returned 201 and server publishedAt; the index returned status/eventId; dry PATCH returned the would-be story without mutation; live confirmation PATCH added sources; same-event source reuse returned 201 and other-event reuse returned 409 duplicate-source; disputed/correctedBy PATCH succeeded; live and dry desk put/get/delete were isolated; double settlement applied the delta of 400 only once; over-cap reservation was refused. Pending-correction recovery itself was exercised only against fakes.
+
+Post-merge fast/full production previews still need verification. Add signal credentials and the production ship origin through Infisical, then verify blocked official feeds and recorded ship tracks. The current AIS fixtures are synthetic.
 
 The [Mac clock](clock/README.md) remains files only. After both production previews pass, supply its limited GitHub token and OneUptime heartbeat URL through the macOS keychain and install the clock. No clock was installed or dispatched in this lane.
 

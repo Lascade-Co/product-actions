@@ -32,7 +32,7 @@ Claude calls first use the free token-count endpoint on the complete prompt, inc
 | Draft check | Haiku 5.5 | 50,000 | 500 | 40 | $7.130000 |
 | Topic expansion | Haiku 5.5 | 10,000 | 800 | 1 | $0.046500 |
 
-Claude transport has no implicit retries. The 40 writing calls cover 20 drafts and one rewrite each. Daily counters are durable and shared with preview runs. A crash after advancing a counter loses capacity rather than opening extra capacity.
+Claude transport has no implicit retries. The 40 writing calls cover 20 drafts and one rewrite each. Daily counters are durable and isolated by live versus dry desk namespace; previews do not consume live call quotas. Only the money ledger is shared. A crash after advancing a counter loses capacity rather than opening extra capacity.
 
 ## Cadence reductions and default-rate total
 

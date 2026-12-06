@@ -121,10 +121,14 @@ def discover(session, desk, chokepoints, now, *, ingest_secret="", ship_api_key=
                     watched[mmsi] = ship.get("name") or mmsi
         except (requests.RequestException, RuntimeError):
             LOG.warning("Nearby ship lookup unavailable at %s", choke["name"])
-    # Retain previously watched ships so a vessel disappearing from proximity results is still checked.
+    # Only a current spike/proximity result renews the seven-day watch. Updating
+    # a retained ship's positions must not make that watch permanent.
+    expiry = {mmsi: iso(now + timedelta(days=7)) for mmsi in watched}
+    # The desk omits expired rows, so an expired, unqualified ship is not polled.
     for entry in desk.list("ais"):
         value = entry["value"]
         watched.setdefault(entry["key"], value.get("name") or entry["key"])
+        expiry.setdefault(entry["key"], entry["expiresAt"])
     for mmsi, name in watched.items():
         try:
             track = _get(session, f"{origin}/ships/{mmsi}/track/", ship_api_key,
@@ -135,7 +139,7 @@ def discover(session, desk, chokepoints, now, *, ingest_secret="", ship_api_key=
             flags = anomalies(track, chokepoints, now)
             saved = [{k: v for k, v in p.items() if k != "at"} for p in _positions(track)[-2:]]
             desk.put("ais", mmsi, {"name": name, "positions": saved, "checked_at": iso(now)},
-                     expires_at=iso(now+timedelta(days=7)))
+                     expires_at=expiry[mmsi])
             for flag in flags:
                 signals.append({"kind": f"ais_{flag}", "entity_id": f"v_mmsi_{mmsi}", "mmsi": mmsi,
                                 "query": f'{name} vessel incident latest news', "first_seen": iso(now)})

@@ -28,7 +28,7 @@ from tr_news import find_news, strip_tracking
 from tr_report import Report, measures, summary_due
 from tr_desk import DeskClient
 from tr_events import (group_events, agreement, publication_rule, persist_event, source_snapshot,
-                       recheck_sources, queue_correction, resume_pending)
+                       recheck_sources, queue_correction, resume_pending, PublicationDeferred)
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 from tr_site import SiteClient, SiteError
@@ -200,9 +200,10 @@ def _reason(status: int, data: dict) -> str:
 # ---- the run -----------------------------------------------------------------
 
 class Run:
-    def __init__(self, client, session, generate, now, dry, out: Path, report: Report):
+    def __init__(self, client, session, generate, now, dry, out: Path, report: Report, max_stories=6):
         self.client, self.session, self.generate = client, session, generate
         self.now, self.dry, self.out, self.report = now, dry, out, report
+        self.max_stories = min(max_stories, 6)
         self.since = iso_z(now - timedelta(days=INDEX_DAYS))
         self.index: list[dict] = []
         self.desk = None
@@ -365,8 +366,8 @@ class Run:
         # Re-render from the stored complete payload: a crash before media upload is recoverable.
         if self.dry:
             return {"slug": story["slug"]}
-        if daily_count(self.index, self.now) >= 20:
-            raise ValueError("daily story ceiling")
+        if len(self.report.published) >= self.max_stories or daily_count(self.index, self.now) >= 20:
+            raise PublicationDeferred("story ceiling; leave correction queued")
         card = render_card(*card_inputs(story, story["eventDate"]))
         status, response = self.client.publish(story, dry=True)
         if status != 200:
@@ -464,12 +465,18 @@ def _lead_seen_version(lead):
     return key, iso_z(newest) if newest else None
 
 
-def _rejected_version(desk, lead):
+def _processed_version(desk, lead, unfinished_events=()):
     from tr_feeds import timestamp
     key, version = _lead_seen_version(lead)
     seen = desk.get('seen', key, {})
-    if not seen.get('reason'):
+    if not seen:
         return False
+    # Seen is written before publication. Unfinished event work must survive that write.
+    if not seen.get('reason'):
+        for event in unfinished_events:
+            event_urls = set(event.get('lead_urls', [])) | {row.get('url') for row in event.get('pending_leads', [])}
+            if seen.get('event_id') == event.get('event_id') or lead.url in event_urls:
+                return False
     if timestamp(version) and (not timestamp(seen.get('updated')) or timestamp(version) > timestamp(seen['updated'])):
         return False
     source_hash = getattr(lead, 'source_hash', None)
@@ -557,8 +564,8 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
     budget = Budget(site, now, clock=budget_clock)
     rate = env.get("SCRAPECREATORS_CREDIT_MICROS", "")
     metered = MeteredSession(session, budget, scrape_credit_micros=(positive_int(rate) or 0) if rate else None)
-    generate = generate or ClaudeClient(metered, env.get("CLAUDE_API_KEY", ""), desk=DeskClient(site)).generate_json
-    run = Run(site, metered, generate, now, report.dry, Path(args.out), report)
+    generate = generate or ClaudeClient(metered, env.get("CLAUDE_API_KEY", ""), desk=desk).generate_json
+    run = Run(site, metered, generate, now, report.dry, Path(args.out), report, max_stories=max_stories)
     run.desk = desk
     run.load_index()
     resume_pending(desk, run.index, run.publish_pending, site.patch, now, alert=report.notices.append)
@@ -579,7 +586,10 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 leads.extend(SimpleNamespace(**l) for l in ev.get("leads", []))
         unique = {l.url: l for l in leads}
         leads = list(unique.values())[:150]
-        gated = [(lead, result) for lead, result in run.gated_leads(leads) if not _rejected_version(desk, lead)]
+        unfinished = [event for event in open_events
+                      if not event.get('published_slug') or event.get('needs_publish') or event.get('pending_leads')]
+        gated = [(lead, result) for lead, result in run.gated_leads(leads)
+                 if not _processed_version(desk, lead, unfinished)]
         by_url = {lead.url: (lead, res) for lead, res in gated}
         rejected = []
         events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now, rejected=rejected)
@@ -635,7 +645,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             ev["sources"] = [{**source_snapshot(r, r.outlet, now),
                               "versions":retained.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]
             prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
-            if prior and not any(e.get("event_id") == ev["event_id"] and e.get("published_claims") for e in open_events):
+            if prior and (ev.get("index_reconciled") or not any(e.get("event_id") == ev["event_id"] and e.get("published_claims") for e in open_events)):
                 ev["published_claims"] = site.story_text(prior["slug"]) or ev.get("published_claims", "")
             from tr_feeds import is_official_url
             authorities = json.loads((ROOT / "data/trends_feeds.json").read_text())

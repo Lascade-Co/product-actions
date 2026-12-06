@@ -976,3 +976,79 @@ def test_rejected_version_reenters_when_feed_or_observed_change_time_advances(wo
     assert len(prompts) == 1
 
     assert item.updated == '2026-12-04T12:00:00Z'
+
+
+def test_published_source_versions_do_not_trigger_another_grouping_call(world):
+    site = FakeSite()
+    assert world['run'](site, gen([EVENT_A]), argv=['--live']) == 0
+    def no_more_paid_grouping(prompt):
+        raise AssertionError('published unchanged source version reached model')
+    assert world['run'](site, no_more_paid_grouping, argv=['--live']) == 0
+    assert len([1 for method, url, kw in site.calls if method == 'POST' and url.endswith('/api/trends/stories')]) == 1
+
+
+def test_accepted_seen_version_keeps_unfinished_event_retryable(world):
+    site = FakeSite(media=Resp(500))
+    assert world['run'](site, gen([EVENT_A]), argv=['--live']) == 0
+    event = next(row['value'] for (ns, key), row in site.desk.items() if ns == 'event')
+    assert event['needs_publish'] is True
+    site.media = None
+    seen_prompts = []
+    assert world['run'](site, gen([EVENT_A], seen=seen_prompts), argv=['--live']) == 0
+    assert any(prompt.startswith('You choose') for prompt in seen_prompts)
+    assert len([1 for method, url, kw in site.calls if method == 'POST' and url.endswith('/api/trends/stories')]) == 1
+
+
+def test_processed_version_keeps_changed_text_and_new_observed_dates(world, monkeypatch):
+    site = FakeSite()
+    world['leads'] = LEADS[:2]
+    assert world['run'](site, gen([EVENT_A]), argv=['--live']) == 0
+    original_check = trends_main.check_url
+    def changed_text(session, url, source=True):
+        result = original_check(session, url, source=source)
+        result.text += ' A new casualty report arrived.'
+        return result
+    monkeypatch.setattr(trends_main, 'check_url', changed_text)
+    prompts = []
+    assert world['run'](site, gen([], seen=prompts), argv=['--live']) == 0
+    assert any(prompt.startswith('You choose') for prompt in prompts)
+
+
+def test_index_prevents_duplicate_after_publish_succeeds_but_desk_write_fails(world):
+    import requests
+    class FailFinalState(FakeSite):
+        fail = True
+        def request(self, method, url, **kw):
+            if method == 'PUT' and '/api/trends/desk' in url:
+                payload = json.loads(kw['data'])
+                if self.fail and payload['ns'] == 'event' and payload['value'].get('published_slug'):
+                    raise requests.ConnectionError('lost final state write')
+            return super().request(method, url, **kw)
+    site = FailFinalState()
+    assert world['run'](site, gen([EVENT_A]), argv=['--live']) == 1
+    published = [json.loads(kw['data']) for method, url, kw in site.calls
+                 if method == 'POST' and url.endswith('/api/trends/stories')]
+    assert len(published) == 1
+    event_id = published[0]['eventId']
+    assert not site.desk['event', event_id]['value'].get('published_slug')
+    site.fail = False
+    world['verdict'] = {'agrees': True, 'new_facts': False, 'sources': [
+        {'url': LEADS[0].url, 'outlet': 'gCaptain', 'origin': 'gCaptain'},
+        {'url': LEADS[1].url, 'outlet': 'Reuters', 'origin': 'Reuters'}]}
+    prompts = []
+    assert world['run'](site, gen([EVENT_A], seen=prompts), argv=['--live']) == 0
+    assert not [p for p in prompts if p.startswith('You write')]
+    assert len([1 for method, url, kw in site.calls if method == 'POST' and url.endswith('/api/trends/stories')]) == 1
+    saved = site.desk['event', event_id]['value']
+    assert saved['published_slug'] == published[0]['slug'] and saved['needs_publish'] is False
+
+
+def test_pending_leads_remain_retryable_without_needs_publish_flag(world):
+    site = FakeSite()
+    assert world['run'](site, gen([EVENT_A]), argv=['--live']) == 0
+    event = next(row['value'] for (ns, key), row in site.desk.items() if ns == 'event')
+    event.pop('needs_publish', None)
+    event['pending_leads'] = event['leads'][:1]
+    prompts = []
+    assert world['run'](site, gen([], seen=prompts), argv=['--live']) == 0
+    assert any(prompt.startswith('You choose') for prompt in prompts)

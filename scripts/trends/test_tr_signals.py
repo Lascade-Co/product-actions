@@ -84,3 +84,51 @@ def test_watchlist_keeps_newest_positions_when_api_track_is_reverse_ordered():
     session = Fake({'/ships/?': Resp(payload={'ships':[{'mmsi':123456789,'name':'SHIP'}]}), '/track/':Resp(payload={'positions':[newest,middle,oldest]})})
     tr_signals.discover(session, desk, CHOKE, NOW, ship_api_key='key')
     assert desk.values['ais','123456789']['positions'] == [middle, newest]
+
+
+class ExpiringDesk:
+    """Desk API fixture: expired rows are omitted from reads and list responses."""
+    def __init__(self, now):
+        self.now = now
+        self.entries = {}
+    def list(self, ns):
+        return [entry for (namespace, _), entry in self.entries.items()
+                if namespace == ns and (entry['expiresAt'] is None or tr_signals.timestamp(entry['expiresAt']) > self.now)]
+    def get(self, ns, key):
+        return next((entry['value'] for entry in self.list(ns) if entry['key'] == key), None)
+    def put(self, ns, key, value, expires_at=None):
+        self.entries[ns,key] = {'key':key, 'value':value, 'expiresAt':expires_at}
+
+
+def test_track_updates_preserve_unqualified_watch_expiry_and_expired_vessel_is_not_polled():
+    from datetime import timedelta
+    desk = ExpiringDesk(NOW)
+    session = Fake({'/ships/?':Resp(payload={'ships':[{'mmsi':123456789,'name':'SHIP'}]}),
+                    '/track/':Resp(payload={'positions':[point(26.5,56.5,'2026-12-05T11:00:00Z')]})})
+    tr_signals.discover(session, desk, CHOKE, NOW, ship_api_key='key')
+    assert desk.entries['ais','123456789']['expiresAt'] == '2026-12-12T12:00:00Z'
+    session.routes['/ships/?'] = Resp(payload={'ships':[]})
+    session.routes['/track/'] = Resp(payload={'positions':[point(20,60,'2026-12-11T11:00:00Z')]})
+    desk.now = NOW + timedelta(days=6)
+    tr_signals.discover(session, desk, CHOKE, desk.now, ship_api_key='key')
+    entry = desk.entries['ais','123456789']
+    assert entry['expiresAt'] == '2026-12-12T12:00:00Z'
+    assert entry['value']['checked_at'] == '2026-12-11T12:00:00Z'
+    assert entry['value']['positions'][0]['lat'] == 20
+    tracks_before = len([call for call in session.calls if '/track/' in call[1]])
+    desk.now = NOW + timedelta(days=7,minutes=1)
+    tr_signals.discover(session, desk, CHOKE, desk.now, ship_api_key='key')
+    assert len([call for call in session.calls if '/track/' in call[1]]) == tracks_before
+
+
+@pytest.mark.parametrize('qualification', ['spike','nearby'])
+def test_watch_expiry_is_extended_only_when_ship_qualifies_again(qualification):
+    desk = ExpiringDesk(NOW)
+    desk.put('ais','123456789',{'name':'SHIP','positions':[]},expires_at='2026-12-06T12:00:00Z')
+    rows = [['v_mmsi_123456789','SHIP',6,1]] if qualification == 'spike' else []
+    ships = [{'mmsi':123456789,'name':'SHIP'}] if qualification == 'nearby' else []
+    session = Fake({'/query':Resp(payload={'columns':['entity_id','name','dev24','devprev'],'rows':rows}),
+                    '/ships/?':Resp(payload={'ships':ships}),
+                    '/track/':Resp(payload={'positions':[point(26.5,56.5,'2026-12-05T11:00:00Z')]})})
+    tr_signals.discover(session, desk, CHOKE, NOW, ingest_secret='secret', ship_api_key='key')
+    assert desk.entries['ais','123456789']['expiresAt'] == '2026-12-12T12:00:00Z'
