@@ -461,7 +461,7 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     from tr_budget import SOCIAL_INTERVAL_HOURS
     feed_config = json.loads((ROOT / "data/trends_feeds.json").read_text())
     chokepoints = json.loads((ROOT / "data/trends_chokepoints.json").read_text())
-    leads = feeds(session, feed_config, desk, now)
+    leads = feeds(session, feed_config, desk, now, on_failure=report.notices.append)
     open_rows = desk.list("event")
     # Success timestamps schedule normal work; attempt timestamps also bound failed paid work.
     topics = active_topics(topics, desk)
@@ -477,11 +477,18 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
         report.providers_failed.extend(failed)
         if not failed:
             desk.mark_success("sweep", now)
-    queries = signals(session, desk, chokepoints, now,
-                      ingest_secret=env.get("INGEST_QUERY_SECRET", ""),
-                      ship_api_key=env.get("SHIP_API_KEY", ""),
-                      ingest_endpoint=env.get("INGEST_QUERY_ENDPOINT", "https://ingest.lascade.com/query"),
-                      ship_api_origin=env.get("SHIP_API_ORIGIN", "https://staging.ship.lascade.com"))
+    signal_vars = ("INGEST_QUERY_SECRET", "SHIP_API_KEY", "SHIP_API_ORIGIN")
+    missing_signals = [key for key in signal_vars if not (env.get(key) or "").strip()]
+    queries = []
+    if missing_signals:
+        report.notices.append("Signals skipped: missing " + ", ".join(missing_signals) + ".")
+    else:
+        queries = signals(session, desk, chokepoints, now,
+                          ingest_secret=env["INGEST_QUERY_SECRET"],
+                          ship_api_key=env["SHIP_API_KEY"],
+                          ingest_endpoint=env.get("INGEST_QUERY_ENDPOINT", "https://ingest.lascade.com/query"),
+                          ship_api_origin=env["SHIP_API_ORIGIN"])
+
     if desk.due("social", SOCIAL_INTERVAL_HOURS, now) and desk.due("attempt:social", SOCIAL_INTERVAL_HOURS, now):
         desk.mark_success("attempt:social", now)
         social_queries, failed = social(session, topics, now, keys.get("scrapecreators", ""))
@@ -513,7 +520,8 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
     site = SiteClient(session, origin, secret)
     desk = DeskClient(site, dry=report.dry)
     budget = Budget(site, now, clock=budget_clock)
-    metered = MeteredSession(session, budget, scrape_credit_micros=positive_int(env.get("SCRAPECREATORS_CREDIT_MICROS", "")))
+    rate = env.get("SCRAPECREATORS_CREDIT_MICROS", "")
+    metered = MeteredSession(session, budget, scrape_credit_micros=(positive_int(rate) or 0) if rate else None)
     generate = generate or ClaudeClient(metered, env.get("CLAUDE_API_KEY", ""), desk=DeskClient(site)).generate_json
     run = Run(site, metered, generate, now, report.dry, Path(args.out), report)
     run.desk = desk
@@ -642,7 +650,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
     except BudgetError:
         day = now.date().isoformat()
         if not desk.get("alerts", "budget:"+day):
-            report.notices.append("Paid calls stopped: budget cap, unverified rate, or ledger unavailable.")
+            report.notices.append("Paid calls stopped: budget cap, invalid rate, or ledger unavailable.")
             desk.put("alerts", "budget:"+day, True, expires_at=iso_z(now+timedelta(days=2)))
         raise
     finally:

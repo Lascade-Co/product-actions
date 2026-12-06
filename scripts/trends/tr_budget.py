@@ -3,15 +3,16 @@
 Prices verified 2026-12-05:
 https://platform.claude.com/docs/en/about-claude/pricing?v=20261011
 https://ai.google.dev/gemini-api/docs/pricing
-ScrapeCreators MUST use the account's purchased credit rate, supplied explicitly
-as SCRAPECREATORS_CREDIT_MICROS. A credit balance is not a purchase price.
+ScrapeCreators defaults to the coordinator-approved conservative public list price:
+$47 / 25,000 credits = 1,880 micro-dollars per credit. An optional verified account
+rate can override it through SCRAPECREATORS_CREDIT_MICROS.
 Search endpoint credit costs (one credit per request) verified at:
 https://docs.scrapecreators.com/v1/google/search/
 https://docs.scrapecreators.com/v1/reddit/search/
 https://docs.scrapecreators.com/v1/tiktok/search/keyword/
 https://docs.scrapecreators.com/v2/instagram/reels/search/
 https://docs.scrapecreators.com/v1/youtube/search/
-No list-price fallback exists. Tests use an explicitly synthetic 1000-micro rate.
+The monthly workload test uses the 1,880-micro default; invalid overrides fail closed.
 """
 import json
 import math
@@ -23,6 +24,7 @@ from urllib.parse import urlparse
 from tr_site import SiteError
 
 CAP_MICROS = 150_000_000
+SCRAPECREATORS_DEFAULT_CREDIT_MICROS = 1880
 SOCIAL_INTERVAL_HOURS = 6
 SOCIAL_TOPICS = 1
 TARGETED_PER_RUN = 1
@@ -125,7 +127,8 @@ class MeteredSession:
     """
     def __init__(self, session, budget, scrape_credit_micros=None):
         self._session, self.budget = session, budget
-        self.scrape_credit_micros = scrape_credit_micros
+        self.scrape_credit_micros = (SCRAPECREATORS_DEFAULT_CREDIT_MICROS
+                                    if scrape_credit_micros is None else scrape_credit_micros)
 
     def _raw(self, method, url, **kwargs):
         if hasattr(self._session, 'request'):
@@ -169,7 +172,7 @@ class MeteredSession:
             }:
                 raise BudgetError('unpriced ScrapeCreators endpoint')
             if type(self.scrape_credit_micros) is not int or self.scrape_credit_micros <= 0:
-                raise BudgetError('verified account credit rate is required')
+                raise BudgetError('ScrapeCreators credit rate must be a positive integer')
             # Every supported search endpoint costs one credit; no extras/pagination.
             reserve = self.scrape_credit_micros
         elif provider == 'gemini':
@@ -275,7 +278,8 @@ def monthly_worst_case(scrape_credit_micros):
     """31-day no-cache bound. Daily Claude counts include draft rewrites.
 
     Runtime ledger remains the hard $150 ceiling, including manual/dry runs.
-    The synthetic test rate must not be mistaken for a verified account price.
+    The workload test uses the conservative 1,880-micro public list-price default;
+    account-specific overrides should be checked with their verified rate.
     """
     from tr_news import RETRIES
     attempts = RETRIES + 1

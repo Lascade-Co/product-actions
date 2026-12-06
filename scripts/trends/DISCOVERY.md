@@ -1,6 +1,6 @@
 # Discovery sources and verification
 
-Checked 2026-12-05. Feed reads are free HTTP requests. Failed sources are logged and do not suppress working sources. Discovery never marks an item seen; the caller must persist its event first and then call `mark_seen`. Updated timestamps cause an item to re-enter while retaining its original `first_seen`.
+Checked 2026-12-05. Feed reads are free HTTP requests. Failed sources are logged and reported in Telegram; they do not suppress working sources. Discovery never marks an item seen; the caller must persist its event first and then call `mark_seen`. Updated timestamps cause an item to re-enter while retaining its original `first_seen`.
 
 ## Feed checks
 
@@ -16,7 +16,7 @@ The real UKMTO PDF fixture was downloaded unchanged from MSCIO's public mirror. 
 
 The spike SQL and HMAC transport were ported from the local read-only reference files `marineradar-trends/scripts/spike-alert.mjs` and `marineradar-trends/lib/clickhouse.ts`. The query uses unique devices over the same two 24-hour windows, excludes the same default ship names, groups by `entity_id`, retains the latest name as a label, and has no five-result limit. Every retry is freshly signed with `X-Timestamp` and `X-Signature: sha256=<HMAC(timestamp.body)>`.
 
-The ship API contract came from `marine_web/lib/shipApi.ts` and `lib/types.ts`: Bearer authorization, `/ships/?longitude&latitude&radius`, `/ships/{mmsi}/track/`, and track `positions` containing `lat`, `lon`, `speed`, `lastPositionUtc`. Set `SHIP_API_ORIGIN` to the production origin; the reference client defaults to staging. No key was read or committed. Live ship responses were not requested without an authorized runtime key.
+The ship API contract came from `marine_web/lib/shipApi.ts` and `lib/types.ts`: Bearer authorization, `/ships/?longitude&latitude&radius`, `/ships/{mmsi}/track/`, and track `positions` containing `lat`, `lon`, `speed`, `lastPositionUtc`. Set `SHIP_API_ORIGIN` to the production origin. When any of `INGEST_QUERY_SECRET`, `SHIP_API_KEY`, or `SHIP_API_ORIGIN` is absent, the entire signals stage is skipped with one Telegram notice; the rest of the run proceeds. The pipeline does not implicitly select staging. No key was read or committed. Live ship responses were not requested without an authorized runtime key.
 
 AIS tests use explicit synthetic track fixtures matching that reference schema; they are not represented as recorded vessel observations. Tests cover the six-hour and three-knot gap boundaries, the 100-nautical-mile chokepoint rule, jump speed, chronological sorting, equal timestamps, and antimeridian crossing. Recorded production track validation remains an owner check once the ship key is installed. Signals contain search queries only and cannot themselves serve as story sources.
 
@@ -25,3 +25,13 @@ AIS tests use explicit synthetic track fixtures matching that reference schema; 
 An official feed's outbound link is authoritative only when its HTTPS destination belongs to that configured authority. Third-party articles retain ordinary-source status. Verified official mirrors can be listed explicitly in a feed's `allowed_hosts`; no mirror is trusted by filename or label alone. The pipeline must repeat `is_official_url` against the checked final URL after redirects before granting official-source confirmation.
 
 Fixture provenance remains unchanged: the PDF is an actual UKMTO document from MSCIO, while the AIS point sequences are synthetic schema-matching cases, not recorded ship tracks.
+
+## Runtime configuration and deployment
+
+Infisical's existing `/trends-pipeline` export passes all configured values to the pipeline. New settings are optional: `INGEST_QUERY_SECRET`, `SHIP_API_KEY`, and `SHIP_API_ORIGIN` enable signals together; `INGEST_QUERY_ENDPOINT` can override the default ingest endpoint; `SCRAPECREATORS_CREDIT_MICROS` can override the 1,880-micro default documented in [BUDGET.md](BUDGET.md). None is required to start a run.
+
+Deploy the site's migrations and API first, then product-actions. Tests here use the binding API contract with fakes; local cross-repo D1 and post-merge fast/full production previews still need verification. Add signal credentials and the production ship origin through Infisical, then verify blocked official feeds and recorded ship tracks. The current AIS fixtures are synthetic.
+
+The [Mac clock](clock/README.md) remains files only. After both production previews pass, supply its limited GitHub token and OneUptime heartbeat URL through the macOS keychain and install the clock. No clock was installed or dispatched in this lane.
+
+Automatic desk corrections need to be connected to the site's editorial corrections source for that daily metric to cover them. Traffic remains explicitly unmeasured without Search Console access. A correction by one source is a Developing follow-up with `disputed=false`, naming both versions; the original receives `disputed=true` and `correctedBy`, consistent with the API's two-source requirement for new disputed stories.

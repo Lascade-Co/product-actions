@@ -71,10 +71,22 @@ def test_claude_models_limits_usage_and_no_hidden_retry():
     assert len([c for c in ledger.calls if '/settle' in c[1]]) == 2
 
 
-def test_unknown_account_rate_fails_closed():
-    from tr_budget import MeteredSession, BudgetError
+def test_default_list_rate_reserves_and_settles_1880_micros():
+    from tr_budget import MeteredSession, SCRAPECREATORS_DEFAULT_CREDIT_MICROS
+    assert SCRAPECREATORS_DEFAULT_CREDIT_MICROS == 1880
     budget, _, ledger, raw = setup()
     metered = MeteredSession(raw, budget)
+    metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert json.loads(ledger.calls[0][2]['data'])['micros'] == 1880
+    assert json.loads(ledger.calls[1][2]['data'])['actualMicros'] == 1880
+    assert len(raw.calls) == 1
+
+
+@pytest.mark.parametrize('rate', [0, -1, 'invalid', True])
+def test_invalid_explicit_account_rate_fails_closed(rate):
+    from tr_budget import MeteredSession, BudgetError
+    budget, _, ledger, raw = setup()
+    metered = MeteredSession(raw, budget, scrape_credit_micros=rate)
     with pytest.raises(BudgetError):
         metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
     assert not raw.calls and not ledger.calls
@@ -82,11 +94,12 @@ def test_unknown_account_rate_fails_closed():
 
 def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_150():
     from tr_budget import monthly_worst_case
-    costs = monthly_worst_case(scrape_credit_micros=1000)
+    costs = monthly_worst_case(scrape_credit_micros=1880)
     assert costs['total_micros'] < 150_000_000
     assert costs['days'] == 31 and costs['search_attempts'] == 3
     assert costs['writing_micros'] == 60_760_000  # 31 * 40 * (12000*$2 + 2500*$10)/million
-    assert costs['targeted_micros'] == 8_928_000  # 31 * 96 * 1 * 3 * .001
+    assert costs['targeted_micros'] == 16_784_640  # 31 * 96 * 1 * 3 * .001880
+    assert costs['total_micros'] == 140_706_768
 
 
 def test_unpriced_endpoint_and_provider_override_fail_before_spending():

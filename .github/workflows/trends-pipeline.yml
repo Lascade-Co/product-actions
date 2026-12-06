@@ -67,6 +67,10 @@ jobs:
       - name: Install dependencies
         run: pip install --quiet -r requirements.txt
 
+      # export-type: env passes every configured value to the pipeline without an allowlist.
+      # Optional desk settings: INGEST_QUERY_SECRET, INGEST_QUERY_ENDPOINT, SHIP_API_KEY,
+      # SHIP_API_ORIGIN, SCRAPECREATORS_CREDIT_MICROS. Do not shadow these with empty
+      # step env entries: missing signal settings skip signals; missing rate uses 1,880 micros.
       - name: Import secrets from Infisical
         uses: Infisical/secrets-action@v1.0.16
         with:

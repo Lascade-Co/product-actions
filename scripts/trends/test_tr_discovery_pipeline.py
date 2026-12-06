@@ -16,11 +16,12 @@ from test_tr_main import FakeSite
 
 NOW = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
 KEYS = {'gemini': 'fixture', 'scrapecreators': 'fixture'}
+SIGNAL_ENV = {'INGEST_QUERY_SECRET':'fixture-ingest', 'SHIP_API_KEY':'fixture-ship', 'SHIP_API_ORIGIN':'https://ships.test'}
 
 
 def environment(monkeypatch, gemini=None, claude=None):
     free_runs = []
-    def feeds(session, config, desk, now):
+    def feeds(session, config, desk, now, **kwargs):
         free_runs.append(('feeds', now))
         return [{'url': 'https://publisher.test/tanker', 'title': 'Tanker on fire', 'outlet': 'Publisher',
                  'date': now.date().isoformat(), 'provider': 'feed', 'official': False}]
@@ -47,7 +48,7 @@ def environment(monkeypatch, gemini=None, claude=None):
 
 
 def discover(session, desk, generate, now=NOW):
-    return trends_main.discover_leads(session, desk, [f'seed {i}' for i in range(15)], KEYS, now, {}, [], generate, Report(False))
+    return trends_main.discover_leads(session, desk, [f'seed {i}' for i in range(15)], KEYS, now, SIGNAL_ENV, [], generate, Report(False))
 
 
 def test_real_discovery_paid_cadences_and_free_fast_runs(monkeypatch):
@@ -107,3 +108,87 @@ def test_failed_social_sweep_waits_full_cadence_before_retry(monkeypatch):
     assert len([c for c in raw.calls if '/reddit/search' in c[1]]) == first
     discover(session, desk, generate, NOW + timedelta(hours=6))
     assert len([c for c in raw.calls if '/reddit/search' in c[1]]) == 2 * first
+
+
+@pytest.mark.parametrize('missing', [(), ('INGEST_QUERY_SECRET',), ('SHIP_API_KEY',), ('SHIP_API_ORIGIN',), tuple(SIGNAL_ENV)])
+def test_missing_signal_configuration_skips_whole_stage_with_one_telegram_notice(monkeypatch, missing):
+    session, raw, desk, generate, _, free_runs = environment(monkeypatch)
+    env = {key:value for key,value in SIGNAL_ENV.items() if key not in missing}
+    report = Report(False)
+    leads = trends_main.discover_leads(session, desk, ['seed'], KEYS, NOW, env, [], generate, report)
+    assert len(leads) == 1
+    assert len([entry for entry in free_runs if entry[0] == 'signals']) == (0 if missing else 1)
+    assert len(report.notices) == (1 if missing else 0)
+    if missing:
+        notice = report.notices[0]
+        assert notice.startswith('Signals skipped:')
+        assert report.render().count(notice) == 1
+        assert 'fixture-ingest' not in notice and 'fixture-ship' not in notice and 'https://' not in notice
+    assert any('/google/search' in call[1] for call in raw.calls)  # healthy paid discovery proceeds
+
+
+def test_blocked_official_feed_notice_reaches_telegram_and_healthy_discovery_continues(monkeypatch, tmp_path):
+    real_feeds = tr_feeds.discover
+    session, raw, desk, generate, _, _ = environment(monkeypatch)
+    monkeypatch.setattr(tr_feeds, 'discover', real_feeds)
+    config = tmp_path / 'data'
+    config.mkdir()
+    (config / 'trends_feeds.json').write_text(json.dumps([
+        {'name':'UKMTO','url':'https://ukmto.test/feed','official':True},
+        {'name':'Healthy','url':'https://healthy.test/feed','official':False}]))
+    (config / 'trends_chokepoints.json').write_text('[]')
+    monkeypatch.setattr(trends_main, 'ROOT', tmp_path)
+    raw.routes['ukmto.test'] = Resp(403, text='private blocked response')
+    raw.routes['healthy.test'] = Resp(text='<rss><channel><item><title>Port closed</title><link>https://healthy.test/port-closed</link><pubDate>Sat, 05 Dec 2026 11:00:00 GMT</pubDate></item></channel></rss>')
+    report = Report(False)
+    leads = trends_main.discover_leads(session, desk, ['seed'], KEYS, NOW, SIGNAL_ENV, [], generate, report)
+    assert len(leads) == 1 and leads[0].title == 'Port closed'
+    assert len(report.notices) == 1 and 'UKMTO' in report.notices[0] and '403' in report.notices[0]
+    assert report.notices[0] in report.render()
+    assert 'private blocked response' not in report.render()
+
+
+def test_main_survives_missing_signals_and_blocked_feed_and_delivers_telegram(monkeypatch, tmp_path):
+    config = tmp_path / 'data'
+    config.mkdir()
+    (config / 'trends_feeds.json').write_text(json.dumps([
+        {'name':'UKMTO','url':'https://ukmto.test/feed','official':True},
+        {'name':'Healthy','url':'https://healthy.test/feed','official':False}]))
+    (config / 'trends_chokepoints.json').write_text('[]')
+    topics = config / 'topics.json'
+    topics.write_text('["vessel incident"]')
+    monkeypatch.setattr(trends_main, 'ROOT', tmp_path)
+    class Session(FakeSite):
+        def request(self, method, url, **kwargs):
+            if 'ukmto.test' in url:
+                self.calls.append((method, url, kwargs))
+                return Resp(403, text='PRIVATE blocked body')
+            if 'healthy.test/feed' in url:
+                self.calls.append((method, url, kwargs))
+                return Resp(text='<rss><channel><item><title>Port closed</title><link>https://healthy.test/news/port-closed</link><pubDate>Sat, 05 Dec 2026 11:00:00 GMT</pubDate></item></channel></rss>')
+            if 'healthy.test/news/port-closed' in url:
+                self.calls.append((method, url, kwargs))
+                return Resp(text='<html><head><meta property="article:published_time" content="2026-12-05T11:00:00Z"></head><body>' + 'The port closed today because of severe storm damage. ' * 10 + '</body></html>')
+            return super().request(method, url, **kwargs)
+        def get(self, url, **kwargs):
+            return self.request('GET', url, **kwargs)
+    session = Session()
+    model_calls, sent = [], []
+    def generate(prompt, task='writing'):
+        model_calls.append((task,prompt))
+        if task == 'expansion':
+            return {'topics':[]}
+        assert task == 'grouping'
+        return {'events':[]}
+    def send(token, chat, text, **kwargs):
+        sent.append(text)
+    env = {'TRENDS_PUBLISH_SECRET':'fixture', 'MARINERADAR_SITE_ORIGIN':'https://site.test',
+           'TELEGRAM_BOT_TOKEN':'fixture-telegram', 'TELEGRAM_CHAT_ID':'fixture-chat'}
+    result = trends_main.main(['--out',str(tmp_path/'out'),'--topics',str(topics)], session=session,
+                              generate=generate, send=send, now=NOW, environ=env)
+    assert result == 0
+    assert len(sent) == 1 and sent[0].count('Signals skipped:') == 1
+    assert 'Official feed UKMTO unavailable (HTTP 403).' in sent[0]
+    assert 'PRIVATE' not in sent[0] and 'fixture-telegram' not in sent[0]
+    assert any(task == 'grouping' and 'Port closed' in prompt for task,prompt in model_calls)
+    assert not any('ingest.lascade.com' in call[1] or '/ships/' in call[1] for call in session.calls)

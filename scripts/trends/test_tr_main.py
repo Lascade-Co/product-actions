@@ -873,3 +873,17 @@ def test_generic_official_pdf_groups_using_verified_text(world,monkeypatch):
     prompt=next(p for p in seen if p.startswith('You choose'))
     import html
     assert extracted[:100] in html.unescape(prompt).replace('\\n','\n')
+
+
+@pytest.mark.parametrize(('configured', 'expected'), [(None, 1880), ('', 1880), ('2000', 2000), ('bad', 0), ('0', 0)])
+def test_runtime_scrape_rate_default_override_and_invalid(world, monkeypatch, configured, expected):
+    seen = []
+    def discover(session, *args):
+        seen.append(session.scrape_credit_micros)
+        return []
+    monkeypatch.setattr(trends_main, 'discover_leads', discover)
+    env = dict(ENV)
+    if configured is not None:
+        env['SCRAPECREATORS_CREDIT_MICROS'] = configured
+    assert world['run'](FakeSite(), gen([]), env=env) == 0
+    assert seen == [expected]

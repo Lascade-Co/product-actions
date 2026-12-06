@@ -101,3 +101,38 @@ def test_only_explicitly_allowed_official_mirror_is_authoritative():
     assert tr_feeds.parse_feed(mirrored, trusted, NOW)[0]['official']
     assert tr_feeds.is_official_url('https://mscio.eu/media/documents/alert.pdf', [trusted])
     assert not tr_feeds.is_official_url('https://mscio.eu.evil.example/alert.pdf', [trusted])
+
+
+def test_official_feed_failures_report_safe_notices_and_keep_healthy_leads():
+    import requests
+    feeds = [
+        {**FEED, 'url':'https://ukmto.org/blocked?token=private'},
+        {**FEED, 'name':'MARAD', 'url':'https://marad.test/timeout'},
+        {**FEED, 'name':'USCG', 'url':'https://uscg.test/empty'},
+        {**FEED, 'name':'JMIC', 'url':'https://jmic.test/bad-xml'},
+        {**FEED, 'name':'Healthy', 'url':'https://healthy.test/feed'},
+    ]
+    session = Fake({'/blocked':Resp(403,text='PRIVATE_RESPONSE'), '/timeout':requests.Timeout('private-token'),
+                    '/empty':Resp(text=''), '/bad-xml':Resp(text='<html>Access denied</html>'),
+                    'healthy.test':Resp(text=RSS)})
+    notices = []
+    leads = tr_feeds.discover(session, feeds, Desk(), NOW, on_failure=notices.append)
+    assert len(leads) == 1 and leads[0]['outlet'] == 'Healthy'
+    assert len(notices) == 4
+    assert any('UKMTO' in notice and '403' in notice for notice in notices)
+    assert all('\n' not in notice and 'private' not in notice.lower() and 'https://' not in notice for notice in notices)
+
+
+def test_valid_quiet_feed_does_not_claim_failure():
+    notices = []
+    leads = tr_feeds.discover(Fake({'ukmto.org':Resp(text='<rss><channel/></rss>')}), [FEED], Desk(), NOW,
+                             on_failure=notices.append)
+    assert leads == [] and notices == []
+
+
+def test_trade_press_feed_failure_also_reports_safe_notice():
+    notices = []
+    feed = {**FEED, 'name':'Trade press', 'official':False}
+    assert tr_feeds.discover(Fake({'ukmto.org':Resp(503)}), [feed], Desk(), NOW,
+                             on_failure=notices.append) == []
+    assert notices == ['Feed Trade press unavailable (HTTP 503).']

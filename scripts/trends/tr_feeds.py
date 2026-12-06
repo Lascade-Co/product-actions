@@ -47,6 +47,8 @@ def _date(value):
 
 def _xml_items(content):
     root = ET.fromstring(content)
+    if root.tag.split("}")[-1].lower() not in ("rss", "feed", "rdf"):
+        raise ET.ParseError("unsupported feed document")
     for entry in root.iter():
         if entry.tag.split("}")[-1] not in ("item", "entry"):
             continue
@@ -110,12 +112,16 @@ def is_official_url(url, feeds):
     return False
 
 
-def parse_feed(content, feed, now):
+def parse_feed(content, feed, now, *, on_failure=None):
     """Parse leads fresh within six hours of the newer publish/update time."""
     try:
         items = list(_page_items(content, feed) if feed.get("kind") == "page" else _xml_items(content))
     except ET.ParseError:
+        if on_failure:
+            on_failure("invalid feed response")
         return []
+    if feed.get("kind") == "page" and not items and on_failure:
+        on_failure("no readable items")
     leads = []
     urls = set()
     for item in items:
@@ -146,16 +152,26 @@ def parse_feed(content, feed, now):
     return leads
 
 
-def discover(session, feeds, desk, now):
+def discover(session, feeds, desk, now, *, on_failure=None):
     """Fetch every configured feed. Failed sources do not suppress healthy feeds."""
     leads = []
     for feed in feeds:
+        def failed(reason):
+            name = " ".join(str(feed["name"]).split())[:80]
+            LOG.warning("Feed %s unavailable (%s)", name, reason)
+            if on_failure:
+                label = "Official feed" if feed.get("official") else "Feed"
+                on_failure(f"{label} {name} unavailable ({reason}).")
+
         try:
             response = session.get(feed["url"], headers={"User-Agent": BROWSER_UA}, timeout=20)
             if response.status_code != 200:
-                LOG.warning("Feed %s HTTP %s", feed["name"], response.status_code)
+                failed(f"HTTP {response.status_code}")
                 continue
-            for lead in parse_feed(response.text, feed, now):
+            if not response.text.strip():
+                failed("empty response")
+                continue
+            for lead in parse_feed(response.text, feed, now, on_failure=failed):
                 seen = desk.get("seen", lead["seen_key"])
                 newest = iso(max(timestamp(v) for v in (lead.get("updated"), lead.get("published_at")) if timestamp(v)))
                 if seen:
@@ -164,7 +180,7 @@ def discover(session, feeds, desk, now):
                     lead["first_seen"] = seen.get("first_seen", lead["first_seen"])
                 leads.append(lead)
         except requests.RequestException:
-            LOG.warning("Feed %s unavailable", feed["name"])
+            failed("request failed")
     return leads
 
 

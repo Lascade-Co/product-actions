@@ -63,3 +63,38 @@ def test_followups_do_not_inflate_event_time_to_live():
           {'eventId':'e','publishedAt':'2026-12-05T10:00:00Z'}]
     result=measures(rows,[{'event_id':'e','published_at':'2026-12-02T10:00:00Z'}],[],NOW)
     assert result['median_minutes']==5
+
+
+def test_workflow_inherits_all_optional_desk_configuration_without_overrides():
+    import ast
+    from pathlib import Path
+    import yaml
+    root = Path(__file__).resolve().parents[2]
+    workflow_text = (root / '.github/workflows/trends-pipeline.yml').read_text()
+    workflow = yaml.load(workflow_text, Loader=yaml.BaseLoader)
+    job = workflow['jobs']['publish']
+    steps = job['steps']
+    importer = next(s for s in steps if s.get('uses', '').startswith('Infisical/secrets-action'))
+    run = next(s for s in steps if s.get('name') == 'Run the Trends pipeline')
+    assert importer['with']['export-type'] == 'env'
+    assert importer['with']['secret-path'] == '/trends-pipeline'
+    assert steps.index(importer) < steps.index(run)
+    existing = {'TRENDS_PUBLISH_SECRET', 'MARINERADAR_SITE_ORIGIN', 'CLAUDE_API_KEY',
+                'GEMINI_API_KEY', 'SCRAPECREATORS_API_KEY', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'}
+    tree = ast.parse((root / 'scripts/trends/trends_main.py').read_text())
+    reads = {node.args[0].value for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and isinstance(node.func.value, ast.Name) and node.func.value.id == 'env'
+             and node.func.attr == 'get' and node.args and isinstance(node.args[0], ast.Constant)}
+    reads.update(node.slice.value for node in ast.walk(tree)
+                 if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                 and node.value.id == 'env' and isinstance(node.slice, ast.Constant))
+    optional = {'INGEST_QUERY_SECRET', 'INGEST_QUERY_ENDPOINT', 'SHIP_API_KEY',
+                'SHIP_API_ORIGIN', 'SCRAPECREATORS_CREDIT_MICROS'}
+    assert reads - existing == optional
+    # GitHub carries all Infisical-exported environment values into subsequent steps.
+    # Do not shadow optional values with empty secret expressions or clear the environment.
+    for scope in (workflow, job, run):
+        assert optional.isdisjoint(scope.get('env', {}))
+    assert 'env -i' not in run['run'] and 'unset ' not in run['run']
+    assert all(name in workflow_text for name in optional)
