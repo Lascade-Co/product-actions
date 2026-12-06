@@ -8,21 +8,21 @@ The coordinator-approved conservative default is the public list price: **$47 pe
 
 An optional account-specific override should use verified purchase cost per credit, rounded upward. Recompute `monthly_worst_case(actual_credit_micros)` when changing it. The ledger still stops calls at $150 even if an override makes a full month of workload unaffordable. No paid live-provider calls were made during development.
 
-## Gemini billing decision pending
+## Gemini model and billing
 
-The current [deprecations page](https://aistudio.google.com/docs/deprecations#gemini-2.5-flash-models) says `gemini-2.5-flash` now routes to `gemini-3.5-flash-lite`. That replacement costs $14 per 1,000 individual search queries. Google's [grounding documentation](https://aistudio.google.com/docs/google-search?generate-content=true#counting-billed-search-queries) explicitly says `groundingMetadata.webSearchQueries` omits some billed queries and `generateContent` does not return the billed total. No enforceable per-prompt query bound was found. A prompt asking for fewer queries is not a spending limit.
+The coordinator approved **`gemini-2.5-flash-lite`**, which uses per-grounded-prompt billing. [Google's pricing](https://aistudio.google.com/docs/pricing#gemini-2.5-flash-lite), verified on **2026-12-05**, lists standard text input at $0.10/million tokens, output at $0.40/million tokens and Google Search grounding at $35/1,000 grounded prompts. Every attempt reserves the full grounding fee, with no assumed free quota or refund based on `webSearchQueries`.
 
-The table below remains **conditional arithmetic using the old per-prompt Gemini fee, not a verified worst-case spend guarantee**. The coordinator must resolve whether to use still-supported `gemini-2.5-flash-lite` with per-prompt billing (requires prior Gemini 2.5 usage), or stop Gemini grounding until a bounded billing contract is available. No Gemini migration or metadata-based refund has been applied while this decision is pending.
+Google's [deprecations documentation](https://aistudio.google.com/docs/deprecations#gemini-2.5-flash-models) says this model remains available to projects with prior Gemini 2.5 usage. **This account's eligibility remains unverified**; no paid provider call was made to test access. The configured model must not silently fall back to a model billed per individual search query: the [grounding documentation](https://aistudio.google.com/docs/google-search?generate-content=true#counting-billed-search-queries) says `webSearchQueries` omits some billed queries and the response does not return the billed total.
 
 ## Prices and input bounds
 
 Public prices checked on 2026-12-05:
 
 - [Anthropic pricing](https://platform.claude.com/docs/en/about-claude/pricing?v=20261011): Haiku 5.5 input $0.10/million tokens, output $0.50/million; Sonnet 5.5 input $2/million, output $10/million. All admitted prompts stay below 100,000 tokens. Prompt caching discounts are excluded.
-- Legacy Gemini assumption (obsolete for the configured endpoint; see blocker above): Gemini 2.5 Flash input $0.30/million, output $2.50/million; $35/1,000 grounded prompts. The bound charges the grounding fee for every call, without assuming unused account free quotas. Thinking is explicitly disabled. A call reserves **36,619 micros**: 35,000 grounding + ceil(1,127 reserved input × 0.30 + 512 output × 2.50).
+- [Gemini 2.5 Flash-Lite pricing](https://aistudio.google.com/docs/pricing#gemini-2.5-flash-lite): standard text input $0.10/million tokens, output $0.40/million; $35/1,000 grounded prompts. The bound charges the grounding fee for every call, without assuming unused account free quotas. Thinking is explicitly disabled. A call reserves **35,318 micros**: 35,000 grounding + ceil(1,127 reserved input × 0.10 + 512 output × 0.40). The reserved input is ceil(1,024 admitted input tokens × 1.10).
 - ScrapeCreators' [Google](https://docs.scrapecreators.com/v1/google/search/), [Reddit](https://docs.scrapecreators.com/v1/reddit/search/), [TikTok](https://docs.scrapecreators.com/v1/tiktok/search/keyword/), [Instagram](https://docs.scrapecreators.com/v2/instagram/reels/search/) and [YouTube](https://docs.scrapecreators.com/v1/youtube/search/) search endpoints each specify one credit per request. Zero-credit cache hits refund the reservation when the response reports `credits_charged: 0`.
 
-Claude calls first use the free token-count endpoint on the complete prompt, including framing, source metadata, previous claims and related stories. A prompt over its task limit is refused before inference. This avoids treating an average characters-per-token ratio as a monetary upper bound. Sources remain limited to six × 6,000 characters for writing; grouping uses at most 150 leads and bounded context; agreement evidence is bounded by the event module. Table input limits apply to the complete serialized prompt after those content limits. Reservations and the workload calculation add a 10% input-token margin beyond those admission limits.
+Claude calls first use the free token-count endpoint on the complete prompt, including framing, source metadata, previous claims and related stories. A prompt over its task limit is refused before inference. This avoids treating an average characters-per-token ratio as a monetary upper bound. Sources remain limited to six × 6,000 characters for writing; grouping uses at most 150 leads and bounded context; agreement evidence is bounded by the event module. Table input limits apply to the complete serialized prompt after those content limits. Reservations and the workload calculation add a 10% input-token margin beyond those admission limits. Anthropic describes its [token counts as estimates](https://platform.claude.com/docs/en/build-with-claude/token-counting), without guaranteeing a maximum estimation error. The margin reduces overrun risk but does not mathematically guarantee the $150 ceiling: if actual usage exceeds a reservation, settlement records it even if that crosses the cap, and subsequent paid calls stop.
 
 | Task | Model | Max input tokens | Max output tokens | Calls/day, including rewrites | 31-day maximum |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -42,9 +42,9 @@ Search retries come from `tr_news.RETRIES = 2`, so every worst-case search inclu
 
 | Search work | Formula for a 31-day month | Default-rate maximum |
 | --- | --- | ---: |
-| Seed/active-topic sweep | 31 × 4 × 3 topics × 3 attempts × (36,619 Gemini + 1,880 SC) micros | $42.964884 |
+| Seed/active-topic sweep | 31 × 4 × 3 topics × 3 attempts × (35,318 Gemini + 1,880 SC) micros | $41.512968 |
 | Targeted searches | 31 × 96 × 1 query × 3 attempts × 1,880 micros | $16.784640 |
 | Social | 31 × 4 sweeps × 1 topic × 4 sources × 3 attempts × 1,880 micros | $2.797440 |
-| All Claude and search work | Sum of both tables | **$145.270464** |
+| All Claude and search work | Sum of both tables | **$143.818548** |
 
-The conditional total is $4.729536 below the cap, but the unresolved Gemini billing contract prevents claiming this as the current worst case. The cost test computes these values from the production limits and retry constant. Manual dispatches and dry runs also use the atomic monthly ledger; their extra workload may reach the hard cap earlier. Daily Claude limits apply to both. Search inputs have an explicit serialized byte limit, and Gemini's output has `maxOutputTokens=512`.
+The modeled maximum is **$143.818548**, or **$6.181452 below the cap**, using the approved model, default ScrapeCreators rate and 10% input margin. The input-estimation caveat above still applies. The cost test computes these values from the production limits and retry constant. Manual dispatches and dry runs also use the atomic monthly ledger; their extra workload may reach the hard cap earlier. Daily Claude limits apply to both. Search inputs have an explicit serialized byte limit, and Gemini's output has `maxOutputTokens=512`.

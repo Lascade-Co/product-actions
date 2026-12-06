@@ -99,7 +99,7 @@ def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_150():
     assert costs['days'] == 31 and costs['search_attempts'] == 3
     assert costs['writing_micros'] == 63_736_000  # includes 10% input margin
     assert costs['targeted_micros'] == 16_784_640  # 31 * 96 * 1 * 3 * .001880
-    assert costs['total_micros'] == 145_270_464
+    assert costs['total_micros'] == 143_818_548
 
 
 def test_unpriced_endpoint_and_provider_override_fail_before_spending():
@@ -262,3 +262,38 @@ def test_monthly_bound_includes_input_safety_margin():
     costs = monthly_worst_case(1880)
     assert costs['writing_micros'] == 63_736_000  # 31 * 40 * (13200 * 2 + 2500 * 10)
     assert costs['grouping_micros'] == 9_300_000  # 31 * 48 * (55000 * .1 + 1500 * .5)
+
+
+@pytest.mark.parametrize('queries', [[], ['one'], ['one', 'two', 'three', 'four']])
+def test_flash_lite_search_reserves_bounded_prompt_and_settles_one_fee(queries):
+    import tr_news
+    _, metered, ledger, raw = setup()
+    raw.routes['generativelanguage'] = Resp(payload={
+        'candidates': [{'content': {'parts': [{'text': 'NONE'}]},
+                        'groundingMetadata': {'webSearchQueries': queries}}],
+        'usageMetadata': {'promptTokenCount': 100, 'candidatesTokenCount': 50, 'thoughtsTokenCount': 10}})
+    assert tr_news._gemini(metered, 'ship fire', NOW, {'gemini': 'fixture'}) == []
+    assert raw.calls[0][1].endswith('/models/gemini-2.5-flash-lite:generateContent')
+    config = raw.calls[0][2]['json']['generationConfig']
+    assert config == {'maxOutputTokens': 512, 'thinkingConfig': {'thinkingBudget': 0}}
+    assert json.loads(ledger.calls[0][2]['data'])['micros'] == 35318  # $0.035 + ceil(1127*.10 + 512*.40)
+    assert json.loads(ledger.calls[1][2]['data'])['actualMicros'] == 35034  # One prompt + 100*.1 + 60*.4
+
+
+def test_deprecated_gemini_alias_is_refused_before_reservation():
+    from tr_budget import BudgetError
+    _, metered, ledger, raw = setup()
+    with pytest.raises(BudgetError, match='unpriced Gemini model'):
+        metered.paid_request('gemini', 'POST',
+                             'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+                             json={'generationConfig': {'maxOutputTokens': 512}})
+    assert not ledger.calls and not raw.calls
+
+
+def test_flash_lite_missing_usage_retains_full_reservation():
+    import tr_news
+    _, metered, ledger, raw = setup()
+    raw.routes['generativelanguage'] = Resp(payload={'candidates': [{'content': {'parts': [{'text': 'NONE'}]}}]})
+    tr_news._gemini(metered, 'ship fire', NOW, {'gemini': 'fixture'})
+    assert json.loads(ledger.calls[0][2]['data'])['micros'] == 35318
+    assert json.loads(ledger.calls[1][2]['data'])['actualMicros'] == 35318

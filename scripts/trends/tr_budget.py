@@ -2,7 +2,9 @@
 
 Prices verified 2026-12-05:
 https://platform.claude.com/docs/en/about-claude/pricing?v=20261011
-https://ai.google.dev/gemini-api/docs/pricing
+https://aistudio.google.com/docs/pricing#gemini-2.5-flash-lite
+Gemini 2.5 Flash-Lite: $35/1,000 grounded prompts; text tokens $0.10 input
+and $0.40 output per million. Reserve and settle one grounding fee per prompt.
 ScrapeCreators defaults to the coordinator-approved conservative public list price:
 $47 / 25,000 credits = 1,880 micro-dollars per credit. An optional verified account
 rate can override it through SCRAPECREATORS_CREDIT_MICROS.
@@ -48,7 +50,11 @@ def reserved_input_tokens(tokens):
     return (tokens * 110 + 99) // 100
 
 
-GEMINI_RESERVE = math.ceil(35000 + reserved_input_tokens(SEARCH_INPUT_TOKENS) * .30 + SEARCH_OUTPUT_TOKENS * 2.50)
+GEMINI_MODEL = 'gemini-2.5-flash-lite'
+GEMINI_GROUNDING_MICROS = 35000
+GEMINI_INPUT_PRICE, GEMINI_OUTPUT_PRICE = .10, .40
+GEMINI_RESERVE = math.ceil(GEMINI_GROUNDING_MICROS + reserved_input_tokens(SEARCH_INPUT_TOKENS) * GEMINI_INPUT_PRICE
+                           + SEARCH_OUTPUT_TOKENS * GEMINI_OUTPUT_PRICE)
 PAID_HOSTS = {'api.anthropic.com', 'api.openai.com', 'api.scrapecreators.com', 'generativelanguage.googleapis.com'}
 
 
@@ -183,7 +189,7 @@ class MeteredSession:
             # Every supported search endpoint costs one credit; no extras/pagination.
             reserve = self.scrape_credit_micros
         elif provider == 'gemini':
-            if method.upper() != 'POST' or path != '/v1beta/models/gemini-2.5-flash:generateContent':
+            if method.upper() != 'POST' or path != f'/v1beta/models/{GEMINI_MODEL}:generateContent':
                 raise BudgetError('unpriced Gemini model')
             payload = kwargs.get('json', {})
             if payload.get('generationConfig', {}).get('maxOutputTokens') != SEARCH_OUTPUT_TOKENS:
@@ -217,8 +223,8 @@ class MeteredSession:
             elif provider == 'gemini':
                 usage = response.json().get('usageMetadata', {})
                 if type(usage.get('promptTokenCount')) is int and type(usage.get('candidatesTokenCount')) is int:
-                    actual = math.ceil(35000 + usage['promptTokenCount'] * .30 +
-                                       (usage['candidatesTokenCount'] + usage.get('thoughtsTokenCount', 0)) * 2.50)
+                    actual = math.ceil(GEMINI_GROUNDING_MICROS + usage['promptTokenCount'] * GEMINI_INPUT_PRICE +
+                                       (usage['candidatesTokenCount'] + usage.get('thoughtsTokenCount', 0)) * GEMINI_OUTPUT_PRICE)
             self.budget.settle(reservation, actual)
         # Non-200 and unknown outcomes keep the full reservation.
         return response
@@ -282,10 +288,9 @@ def generate_json(prompt, task='writing'):
 
 
 def monthly_worst_case(scrape_credit_micros):
-    """31-day configured-cost arithmetic. Daily Claude counts include draft rewrites.
+    """31-day no-cache workload bound. Daily Claude counts include draft rewrites.
 
-    Gemini pricing is pending coordinator resolution (see BUDGET.md); its legacy
-    per-prompt fee does not establish a current worst-case billing bound.
+    Gemini 2.5 Flash-Lite uses a bounded per-prompt grounding fee plus tokens.
     The ledger limits reservations; actual overruns are still recorded.
     The workload test uses the conservative 1,880-micro public list-price default;
     account-specific overrides should be checked with their verified rate.

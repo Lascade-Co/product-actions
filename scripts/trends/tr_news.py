@@ -122,14 +122,15 @@ def _norm_date(v) -> str | None:
 
 
 def _gemini(session, topic, now, keys):
-    model = keys.get("gemini_model") or "gemini-2.5-flash"
+    from tr_budget import GEMINI_MODEL, SEARCH_OUTPUT_TOKENS
+    model = keys.get("gemini_model") or GEMINI_MODEL
     j = _post_json(
         session,
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"Content-Type": "application/json", "x-goog-api-key": keys["gemini"]},
         json={"contents": [{"parts": [{"text": _prompt(topic, now, False)}]}],
               "tools": [{"google_search": {}}],
-              "generationConfig": {"maxOutputTokens": 512, "thinkingConfig": {"thinkingBudget": 0}}},
+              "generationConfig": {"maxOutputTokens": SEARCH_OUTPUT_TOKENS, "thinkingConfig": {"thinkingBudget": 0}}},
     )
     cand = (j.get("candidates") or [{}])[0]
     text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or []).strip()
