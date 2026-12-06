@@ -8,7 +8,7 @@ import yaml
 
 import trends_main
 import tr_report
-from claude_api import ClaudeError
+from tr_budget import ClaudeError
 from tr_links import LinkResult
 from tr_news import Lead
 from tr_testkit import Resp
@@ -76,6 +76,7 @@ class FakeSite:
         self.related = related or []
         self.pages = pages or {}
         self.calls = []
+        self.desk = {}
 
     @staticmethod
     def _next(queue, default):
@@ -86,6 +87,24 @@ class FakeSite:
     def request(self, method, url, **kw):
         self.calls.append((method, url, kw))
         path = url.split("://", 1)[1].split("/", 1)[1]
+        from urllib.parse import parse_qs, urlsplit
+        if path.startswith("api/trends/spend"):
+            return Resp(200, {"spentMicros":0,"ok":True})
+        if path.startswith("api/trends/desk"):
+            query = parse_qs(urlsplit(url).query)
+            if method == "PUT":
+                body = json.loads(kw["data"])
+                self.desk[(body["ns"],body["key"])] = {"value":body["value"],"expiresAt":body["expiresAt"]}
+                return Resp(200)
+            ns, key = query["ns"][0], query.get("key", [None])[0]
+            if method == "DELETE":
+                self.desk.pop((ns,key),None)
+                return Resp(200)
+            if key is not None:
+                return Resp(200,self.desk[(ns,key)]) if (ns,key) in self.desk else Resp(404)
+            return Resp(200,{"items":[{"key":k,**value} for (n,k),value in self.desk.items() if n==ns]})
+        if method == "PATCH":
+            return Resp(200, json.loads(kw["data"]))
         if method == "GET" and path.startswith("api/trends/stories?"):
             if self.index_status != 200:
                 return Resp(self.index_status)
@@ -95,7 +114,7 @@ class FakeSite:
         if method == "POST" and path.startswith("api/trends/stories?dry=1"):
             return self._next(self.dry, Resp(200, {"ok": True, "would": "created"}))
         if method == "POST" and path == "api/trends/stories":
-            return self._next(self.live, Resp(201, {"slug": "x", "url": "/trends/x"}))
+            return self._next(self.live, Resp(201, {"slug": json.loads(kw["data"])["slug"], "publishedAt":"2026-12-04T12:21:00Z"}))
         if method == "POST" and path.startswith("api/trends/media?"):
             if self.media is not None:
                 return self.media
@@ -137,9 +156,9 @@ def world(monkeypatch, tmp_path):
     state = {"leads": LEADS, "failed": [], "sent": [], "cards": []}
 
     def fake_find_news(session, topics, now, keys):
-        assert topics and keys == {"gemini": ENV["GEMINI_API_KEY"], "openai": ENV["OPEN_AI_KEY"],
-                                   "scrapecreators": ENV["SCRAPECREATORS_API_KEY"]}
-        return [Lead(**vars(l)) for l in state["leads"]], list(state["failed"])
+        assert topics and keys == {"gemini": ENV["GEMINI_API_KEY"], "scrapecreators": ENV["SCRAPECREATORS_API_KEY"]}
+        from copy import deepcopy
+        return deepcopy(state["leads"]), list(state["failed"])
 
     def fake_check_url(session, url, *, source):
         assert source is True
@@ -151,6 +170,13 @@ def world(monkeypatch, tmp_path):
         state["cards"].append((title, kicker, date_label))
         return WEBP
 
+    def fake_discovery(session, desk, topics, keys, now, env, index, generate, report):
+        leads, failed = trends_main.find_news(session, topics, now, keys)
+        report.providers_failed.extend(failed)
+        if not leads and len(failed) >= 2:
+            raise trends_main.Infra("every news provider failed")
+        return leads
+    monkeypatch.setattr(trends_main, "discover_leads", fake_discovery)
     monkeypatch.setattr(trends_main, "find_news", fake_find_news)
     monkeypatch.setattr(trends_main, "check_url", fake_check_url)
     monkeypatch.setattr(trends_main, "render_card", fake_card)
@@ -158,7 +184,31 @@ def world(monkeypatch, tmp_path):
     def run(site, generate, argv=(), env=None, send=None):
         def default_send(token, chat_id, text, parse_mode=None):
             state["sent"].append((token, chat_id, text, parse_mode))
-        return trends_main.main(["--out", str(tmp_path / "out"), *argv], session=site, generate=generate,
+        def model(prompt, task='writing'):
+            import html
+            import re
+            if task == 'grouping':
+                result = json.loads(json.dumps(generate("You choose " + prompt)))
+                for event in result.get('stories', []):
+                    event.setdefault('development_date', event['event_date'])
+                    event.setdefault('importance', 3)
+                    event.setdefault('new_development', 'new facts')
+                    event.setdefault('title', event.get('why','event'))
+                return result
+            if task == 'agreement':
+                if state.get('verdict'):
+                    return state['verdict']
+                block = re.search(r'<sources>(.*?)</sources>', prompt, re.S).group(1)
+                rows = json.loads(html.unescape(block))
+                return {'agrees':True,'new_facts':True, 'sources':[
+                    {'url':r['url'],'outlet':r.get('outlet') or r['url'].split('/')[2],
+                     'origin':r['url'].split('/')[2]} for r in rows]}
+            if task == 'draft':
+                if state.get('draft_checks'):
+                    return state['draft_checks'].pop(0)
+                return {'supported':True}
+            return generate(prompt)
+        return trends_main.main(["--out", str(tmp_path / "out"), *argv], session=site, generate=model,
                                 send=send or default_send, now=NOW, environ=env or ENV)
 
     state["run"] = run
@@ -179,17 +229,18 @@ def _shape(v):
 def test_assemble_story_matches_the_valid_fixture_shape():
     sources = [{"url": LEADS[0].url, "title": "Tanker seized", "outlet": "gcaptain.com"},
                {"url": LEADS[1].url, "title": "Talara seized", "outlet": "reuters.com"}]
-    event = {"event_date": "2026-12-03", "related": [{"slug": "older-story", "title": "Older"}]}
+    event = {"event_id":"evt_a", "event_date": "2026-12-03", "related": [{"slug": "older-story", "title": "Older"}]}
     draft = dict(DRAFT_A, paragraphs=["See [the earlier story](https://www.marineradar.com/trends/older-story).",
                                       "Reuters says the crew of 21 is safe."])
     cover = "https://cdn.marineradar.com/marineradar/trends/tanker-talara-seized-in-the-strait-of-hormuz/cover.webp"
     event["related"].append({"slug": "not-linked", "title": "Not linked"})
     story = trends_main.assemble_story(draft, event, sources, cover, NOW)
-    assert list(story) == list(FIXTURE)
-    assert _shape(story) == _shape(FIXTURE)
+    expected = {k:v for k,v in FIXTURE.items() if k != "publishedAt"}
+    expected.update(eventId="evt_a",status="confirmed",disputed=False)
+    assert _shape(story) == _shape(expected)
     assert story["slug"] == "tanker-talara-seized-in-the-strait-of-hormuz"
     assert story["category"] == "marine-news"
-    assert story["publishedAt"] == "2026-12-04T12:20:00Z"
+    assert "publishedAt" not in story
     assert story["eventDate"] == "2026-12-03"
     assert story["source"] == {"name": "gcaptain.com", "url": LEADS[0].url}
     assert story["newsSources"] == sources
@@ -297,16 +348,14 @@ def test_second_duplicate_slug_is_skipped(world):
     assert "duplicate-slug" in world["sent"][0][2]
 
 
-def test_event_already_covered_is_skipped_and_the_run_continues(world):
+def test_separate_events_sharing_a_subject_both_publish(world):
     covered = {"slug": "talara-boarded-off-oman", "title": "Talara boarded off Oman",
                "publishedAt": "2026-12-02T09:00:00Z", "eventDate": "2026-12-02",
                "subjects": [{"kind": "keyword", "value": "talara"}], "sourceUrls": ["https://example.com/old"]}
     site = FakeSite(index=[covered])
     assert world["run"](site, gen([EVENT_A, EVENT_B]), argv=["--live"]) == 0
     live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
-    assert [b["title"] for b in live] == [DRAFT_B["title"]]
-    text = world["sent"][0][2]
-    assert "repeat: talara-boarded-off-oman" in text and DRAFT_A["title"] in text
+    assert [b["title"] for b in live] == [DRAFT_A["title"], DRAFT_B["title"]]
 
 
 def test_unexpected_story_error_is_reported_and_the_run_continues(world, monkeypatch):
@@ -567,7 +616,7 @@ def test_secrets_never_reach_stdout(world, capsys):
 @pytest.mark.parametrize("bad_date", ["2026-11-30", "2026-12-05"])  # 4 days before the run's UTC date; after it
 def test_stale_and_future_events_are_skipped_before_writing(world, bad_date):
     bad = dict(EVENT_A, event_date=bad_date)
-    edge = dict(EVENT_B, event_date="2026-12-01")  # exactly 3 days before: kept
+    edge = dict(EVENT_B, event_date="2026-12-01", development_date="2026-12-03")  # exactly 3 days before: kept
     site = FakeSite()
     seen = []
     assert world["run"](site, gen([bad, edge], seen=seen)) == 0
@@ -576,7 +625,7 @@ def test_stale_and_future_events_are_skipped_before_writing(world, bad_date):
     [story] = site.bodies("/api/trends/stories?dry=1")
     assert story["title"] == DRAFT_B["title"]
     assert story["eventDate"] == DRAFT_B["event_date"]  # the writer's date, read from the full sources
-    assert f"Skipped: seizure (stale event ({bad_date}))" in world["sent"][0][2]
+    assert not any(DRAFT_A["title"] == body["title"] for body in site.bodies("/api/trends/stories"))
 
 
 def test_run_date_is_utc(world, monkeypatch):
@@ -629,7 +678,7 @@ def test_workflow_contract():
     assert wf["on"]["schedule"] == [{"cron": "25 */6 * * *"}]
     inputs = wf["on"]["workflow_dispatch"]["inputs"]
     assert inputs["dry_run"]["type"] == "boolean" and inputs["dry_run"]["default"] == "true"
-    assert inputs["max_stories"]["default"] == "4"
+    assert inputs["max_stories"]["default"] == "6"
     assert wf["concurrency"] == {"group": "trends-pipeline", "cancel-in-progress": "false"}
     assert wf["permissions"] == {"contents": "read"}
     job = wf["jobs"]["publish"]
@@ -645,10 +694,10 @@ def test_workflow_contract():
     assert {k: infisical["with"][k] for k in ("project-slug", "env-slug", "secret-path", "export-type")} == {
         "project-slug": "marine-web", "env-slug": "prod", "secret-path": "/trends-pipeline", "export-type": "env"}
     names = [s.get("uses") or s.get("name") for s in steps]
-    assert names.index("./.github/actions/fetch-ai") > names.index("Infisical/secrets-action@v1.0.16")
+    assert "./.github/actions/fetch-ai" not in names
     run = next(s for s in steps if "trends_main.py" in s.get("run", ""))
     assert run["env"]["CLAUDE_API_KEY"] == "${{ secrets.CLAUDE_API_KEY }}"
-    assert run["env"]["PYTHONPATH"] == "scripts/common:scripts/ai:scripts/trends"
+    assert run["env"]["PYTHONPATH"] == "scripts/common:scripts/trends"
     assert '"$LIVE" = "true"' in run["run"] and "--live" in run["run"]
     # the = form, so a dash-led input value reaches main()'s own check instead of an argparse exit
     assert '"--max-stories=$MAX_STORIES"' in run["run"]
@@ -662,7 +711,7 @@ def test_workflow_contract():
     checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout"))
     assert checkout["with"]["persist-credentials"] == "false"
     sparse = checkout["with"]["sparse-checkout"].split()
-    assert {"data", "scripts/common", "scripts/trends", "requirements.txt", ".github/actions/fetch-ai"} <= set(sparse)
+    assert {"data", "scripts/common", "scripts/trends", "requirements.txt"} <= set(sparse)
 
 
 # ---- event date and outlets ------------------------------------------------
@@ -683,14 +732,14 @@ def test_an_event_date_no_source_supports_skips_the_story(world):
     assert "date: event date 2026-12-01 is not supported by any source" in world["sent"][0][2]
 
 
-def test_a_stale_writer_date_skips_the_story_without_a_retry(world):
+def test_unsupported_older_incident_date_skips_without_retry(world):
     site = _related_site()
     seen = []
     assert world["run"](site, gen([EVENT_A], drafts=(dict(DRAFT_A, event_date="2026-11-28"), DRAFT_B),
                                   seen=seen)) == 0
     assert len(_writes(seen)) == 1
     assert site.posts("/api/trends/stories") == []
-    assert "stale event (2026-11-28)" in world["sent"][0][2]
+    assert "date: event date 2026-11-28 is not supported" in world["sent"][0][2]
 
 
 def test_outlets_use_the_page_site_name_and_source_urls_lose_tracking(world):
@@ -703,3 +752,124 @@ def test_outlets_use_the_page_site_name_and_source_urls_lose_tracking(world):
     assert [n["outlet"] for n in story["newsSources"]] == ["gCaptain", "Reuters"]
     assert [n["url"] for n in story["newsSources"]] == [LEADS[0].url, LEADS[1].url]
     assert 'outlet="Reuters"' in _writes(seen)[0]
+
+
+def test_new_story_payload_uses_event_identity_and_server_clock():
+    event = {'event_date':'2026-12-03', 'event_id':'evt_a', 'status':'developing', 'disputed':False}
+    story = trends_main.assemble_story(DRAFT_A, event, [{'url':LEADS[0].url,'title':'Tanker','outlet':'gCaptain'}], 'cover', NOW)
+    assert 'publishedAt' not in story
+    assert story['eventId'] == 'evt_a' and story['status'] == 'developing'
+
+
+def test_followup_age_uses_new_development_after_old_incident(tmp_path):
+    run = trends_main.Run(None,None,None,NOW,True,tmp_path,tr_report.Report(dry=True))
+    event = {'event_date':'2026-11-20','development_date':'2026-12-04','follow_up_of':'old'}
+    updated, gate = run.dated(event, {}, dict(DRAFT_A,event_date='2026-11-20'))
+    assert updated['event_date'] == '2026-11-20'
+    assert gate['development_date'] == '2026-12-04'
+
+
+def test_single_named_blog_is_developing(world):
+    world['leads'] = LEADS[:1]
+    site = FakeSite()
+    assert world['run'](site, gen([dict(EVENT_A,lead_ids=[1])]), argv=['--live']) == 0
+    [story] = [b for b in site.bodies('/api/trends/stories') if b['slug'] == trends_main.make_slug(DRAFT_A['title'])][-1:]
+    assert story['status'] == 'developing' and not story['disputed']
+    assert 'publishedAt' not in story
+    assert any(v['value'].get('published_slug') == story['slug'] for (ns,_),v in site.desk.items() if ns=='event')
+
+
+def test_official_alone_confirms(world):
+    from copy import deepcopy
+    official = deepcopy(LEADS[0])
+    official.url = "https://www.ukmto.org/advisory"
+    official.outlet = "UKMTO"
+    official.official = True
+    world['leads'] = [official]
+    site = FakeSite()
+    assert world['run'](site, gen([dict(EVENT_A,lead_ids=[1])],drafts=(DRAFT_A,DRAFT_A)), argv=['--live']) == 0
+    assert site.bodies('/api/trends/stories')[-1]['status'] == 'confirmed'
+
+
+def test_dry_state_never_consumes_live_seen_or_changes_live_story(world):
+    site = FakeSite()
+    site.desk[('seen', LEADS[0].url)] = {'value':{'first_seen':'original'},'expiresAt':None}
+    assert world['run'](site, gen([EVENT_A])) == 0
+    assert site.desk[('seen',LEADS[0].url)]['value'] == {'first_seen':'original'}
+    assert any(ns=='dry:event' for ns,_ in site.desk)
+    assert not [call for call in site.calls if call[0]=='PATCH']
+    assert not [call for call in site.posts('/api/trends/stories') if '?dry=1' not in call[1]]
+    assert any('/api/trends/spend?' in call[1] for call in site.calls)
+
+
+def test_daily_ceiling_also_applies_to_dry_preview(world):
+    site = FakeSite(index=[{'slug':f'old{i}', 'eventId':f'old{i}', 'publishedAt':'2026-12-04T01:00:00Z'} for i in range(19)])
+    assert world['run'](site, gen([EVENT_A,EVENT_B])) == 0
+    assert len(site.bodies('/api/trends/stories?dry=1')) == 1
+
+
+def test_unsupported_draft_gets_only_one_rewrite(world):
+    world['draft_checks'] = [{'supported':False}, {'supported':False}]
+    seen=[]
+    site=FakeSite()
+    assert world['run'](site,gen([EVENT_A],seen=seen)) == 0
+    assert len(_writes(seen))==2
+    assert not site.bodies('/api/trends/stories')
+
+
+def test_measurement_records_unpublished_benchmark_for_coverage(world):
+    bad = dict(DRAFT_A, paragraphs=['gCaptain reports 99 crew were detained.'])
+    site=FakeSite()
+    assert world['run'](site,gen([EVENT_A],drafts=(bad,DRAFT_B))) == 0
+    rows=[v['value'] for (ns,_),v in site.desk.items() if ns=='dry:benchmark']
+    assert any(row.get('benchmark') for row in rows)
+
+
+def test_page_modified_time_promotes_old_search_lead_to_current_development(tmp_path, monkeypatch):
+    old=lead('https://example.com/corrected','Example')
+    old.date='2026-11-26'
+    result=LinkResult(old.url,old.url,200,True,'ok',TEXT_A,'2026-11-26T01:00:00Z',modified='2026-12-04T10:00:00Z')
+    monkeypatch.setattr(trends_main,'check_url',lambda *a,**k:result)
+    run=trends_main.Run(None,None,None,NOW,True,tmp_path,tr_report.Report(dry=True))
+    [(new,_)]=run.gated_leads([old])
+    assert new.development_date=='2026-12-04'
+    assert new.published_at=='2026-11-26T01:00:00Z'
+
+
+def test_official_redirect_to_blog_loses_authority(tmp_path, monkeypatch):
+    official=lead('https://www.ukmto.org/advisory','UKMTO')
+    official.official=True
+    result=LinkResult(official.url,'https://example.com/news',200,True,'ok',TEXT_A,'2026-12-04')
+    monkeypatch.setattr(trends_main,'check_url',lambda *a,**k:result)
+    run=trends_main.Run(None,None,None,NOW,True,tmp_path,tr_report.Report(dry=True))
+    [(new,_)]=run.gated_leads([official])
+    assert not new.official
+
+
+def test_benchmark_preserves_original_report_time_on_update(world):
+    from copy import deepcopy
+    world['leads'] = [deepcopy(LEADS[0])]
+    world['leads'][0].published_at='2026-12-04T11:00:00Z'
+    site=FakeSite()
+    site.desk['dry:benchmark',LEADS[0].url]={'value':{
+        'event_id':'old','published_at':'2026-12-03T08:00:00Z','benchmark':True,'importance':3},'expiresAt':None}
+    assert world['run'](site,gen([dict(EVENT_A,lead_ids=[1])]))==0
+    assert site.desk['dry:benchmark',LEADS[0].url]['value']['published_at']=='2026-12-03T08:00:00Z'
+
+
+def test_generic_official_pdf_groups_using_verified_text(world,monkeypatch):
+    from tr_links import pdf_text
+    from copy import deepcopy
+    official=deepcopy(LEADS[0])
+    official.url='https://www.ukmto.org/advisory.pdf'
+    official.title='UKMTO advisory'
+    official.outlet='UKMTO'
+    extracted=pdf_text((HERE/'fixtures/ukmto_advisory_023-25.pdf').read_bytes())
+    world['leads']=[official]
+    monkeypatch.setattr(trends_main,'check_url',lambda session,url,source=True:
+        LinkResult(url,url,200,True,'PDF',extracted,'2026-12-03'))
+    seen=[]
+    assert world['run'](FakeSite(),gen([],seen=seen))==0
+    prompt=next(p for p in seen if p.startswith('You choose'))
+    import html
+    assert extracted[:100] in html.unescape(prompt).replace('\\n','\n')

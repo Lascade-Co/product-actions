@@ -1,0 +1,103 @@
+from datetime import datetime, timezone
+
+import tr_feeds
+from tr_testkit import Fake, Resp
+
+NOW = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
+FEED = {"name": "UKMTO", "url": "https://ukmto.org/products", "official": True}
+RSS = '''<rss><channel><item><guid>a</guid><title>Ship attacked</title><link>https://ukmto.org/a/1</link><pubDate>Sat, 05 Dec 2026 09:12:00 GMT</pubDate></item><item><guid>old</guid><title>Old</title><link>https://ukmto.org/a/2</link><pubDate>Fri, 04 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>'''
+ATOM = '''<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>a</id><title>Corrected report</title><link href="https://ukmto.org/a/1"/><published>2026-11-27T08:00:00Z</published><updated>2026-12-05T11:00:00Z</updated></entry></feed>'''
+
+
+class Desk:
+    def __init__(self):
+        self.values = {}
+    def get(self, ns, key):
+        return self.values.get((ns, key))
+    def put(self, ns, key, value, expires_at=None):
+        self.values[ns, key] = value
+
+
+def test_rss_drops_old_items_and_retains_full_timestamp_and_official_identity():
+    leads = tr_feeds.parse_feed(RSS, FEED, NOW)
+    assert len(leads) == 1
+    assert leads[0]["published_at"] == "2026-12-05T09:12:00Z"
+    assert leads[0]["first_seen"] == "2026-12-05T12:00:00Z"
+    assert leads[0]["official"] is True
+
+
+def test_atom_update_reenters_old_url_without_resetting_first_seen():
+    desk = Desk()
+    session = Fake({"ukmto.org": Resp(text=ATOM)})
+    first = tr_feeds.discover(session, [FEED], desk, NOW)
+    assert len(first) == 1
+    assert desk.values == {}  # discovery must not consume an item before event persistence
+    tr_feeds.mark_seen(desk, first[0], NOW)
+    assert tr_feeds.discover(session, [FEED], desk, NOW) == []
+    session = Fake({"ukmto.org": Resp(text=ATOM.replace("11:00:00", "11:30:00"))})
+    updated = tr_feeds.discover(session, [FEED], desk, NOW)[0]
+    assert updated["first_seen"] == first[0]["first_seen"]
+    assert updated["updated"] == "2026-12-05T11:30:00Z"
+
+
+def test_official_page_pdf_links_use_timestamp_not_poll_time():
+    html = '<article><time datetime="2026-12-05T10:00:00Z"></time><a href="/products/alert.pdf">UKMTO warning</a></article><article><time datetime="2026-12-01T10:00:00Z"></time><a href="/products/old.pdf">Old warning</a></article>'
+    leads = tr_feeds.parse_feed(html, {**FEED, "kind": "page"}, NOW)
+    assert [l["url"] for l in leads] == ["https://ukmto.org/products/alert.pdf"]
+
+
+def test_future_and_undated_feed_items_are_not_fresh():
+    assert tr_feeds.parse_feed(ATOM.replace("2026-12-05T11:00:00Z", "2026-12-06T11:00:00Z"), FEED, NOW) == []
+    assert tr_feeds.parse_feed('<rss><channel><item><title>Unknown</title><link>https://ukmto.org/a/1</link></item></channel></rss>', FEED, NOW) == []
+
+
+def test_date_only_official_pdf_today_is_eligible_without_invented_time():
+    html = '<a href="/products/20261205-ukmto_warning.pdf">UKMTO warning</a>'
+    lead = tr_feeds.parse_feed(html, {**FEED, "kind": "page"}, NOW)[0]
+    assert lead["published_at"] == "2026-12-05"
+    assert lead["development_date"] == "2026-12-05"
+
+
+def test_feed_newest_time_dedup_uses_publish_if_later_than_update():
+    content = ATOM.replace('2026-11-27T08:00:00Z', '2026-12-05T11:30:00Z')
+    desk = Desk()
+    session = Fake({"ukmto.org": Resp(text=content)})
+    lead = tr_feeds.discover(session, [FEED], desk, NOW)[0]
+    tr_feeds.mark_seen(desk, lead, NOW)
+    session = Fake({"ukmto.org": Resp(text=content.replace('11:30:00Z', '11:45:00Z'))})
+    assert len(tr_feeds.discover(session, [FEED], desk, NOW)) == 1
+
+
+def test_trade_press_page_dates_and_heading_are_scoped_to_the_article():
+    html = '<article class="jeg_post"><div class="jeg_postblock_content"><h3><a href="/ship-grounded/">Ship grounded</a></h3><div class="jeg_meta_date"><a href="/ship-grounded/">December 5, 2026</a></div></div></article>'
+    feed = {"name": "Safety4Sea", "url": "https://safety4sea.com/", "kind": "page", "item_selector": "h3 a[href]", "date_selector": ".jeg_meta_date"}
+    leads = tr_feeds.parse_feed(html, feed, NOW)
+    assert len(leads) == 1
+    assert leads[0]["title"] == "Ship grounded"
+    assert leads[0]["published_at"] == "2026-12-05"
+
+
+def test_official_feed_does_not_confer_authority_on_external_story_links():
+    external = RSS.replace('https://ukmto.org/a/1', 'https://shipping-blog.example/reports/attack')
+    lead = tr_feeds.parse_feed(external, FEED, NOW)[0]
+    assert lead['official'] is False
+    assert tr_feeds.parse_feed(RSS, FEED, NOW)[0]['official'] is True
+
+
+def test_official_url_requires_configured_authority_and_rejects_lookalikes():
+    feeds = [FEED, {'name':'Trade press','url':'https://news.example/feed','official':False}]
+    assert tr_feeds.is_official_url('https://www.ukmto.org/products/alert.pdf', feeds)
+    assert not tr_feeds.is_official_url('https://ukmto.org.attacker.example/products/alert.pdf', feeds)
+    assert not tr_feeds.is_official_url('https://fakeukmto.org/products/alert.pdf', feeds)
+    assert not tr_feeds.is_official_url('https://news.example/official-statement', feeds)
+    assert not tr_feeds.is_official_url('https://ukmto.org@attacker.example/report', feeds)
+    assert not tr_feeds.is_official_url('http://ukmto.org/products/alert.pdf', feeds)
+
+
+def test_only_explicitly_allowed_official_mirror_is_authoritative():
+    mirrored = RSS.replace('https://ukmto.org/a/1', 'https://mscio.eu/media/documents/alert.pdf')
+    assert not tr_feeds.parse_feed(mirrored, FEED, NOW)[0]['official']
+    trusted = {**FEED, 'allowed_hosts':['mscio.eu']}
+    assert tr_feeds.parse_feed(mirrored, trusted, NOW)[0]['official']
+    assert tr_feeds.is_official_url('https://mscio.eu/media/documents/alert.pdf', [trusted])
+    assert not tr_feeds.is_official_url('https://mscio.eu.evil.example/alert.pdf', [trusted])

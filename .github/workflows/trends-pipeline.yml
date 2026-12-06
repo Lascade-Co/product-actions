@@ -1,7 +1,8 @@
 name: Trends Pipeline
 
-# Finds fresh maritime news, has Claude write Trends stories, gates them, renders a headline card
-# and publishes to www.marineradar.com through the signed Trends API. One Telegram report per run.
+# Breaking-news desk: feeds and own-data searches every 15 minutes via the Secondary Mac.
+# Durable desk state controls due paid sweeps; the 6-hour schedule is the fallback.
+# All paid calls reserve spend first; statuses and corrections use the signed Trends API.
 # Every run is dry while the repository variable TRENDS_LIVE is not 'true', scheduled or dispatched.
 # With TRENDS_LIVE 'true', a scheduled run is live and a dispatched run is live only with
 # dry_run=false. A dry run posts with ?dry=1, uploads no media and keeps the stories and cards as the
@@ -14,9 +15,14 @@ on:
         description: Validate and preview only (no upload, no publish); live also needs TRENDS_LIVE=true
         type: boolean
         default: true
+      mode:
+        description: Cadence hint; durable last-success times decide due sweeps
+        type: choice
+        options: [fast, full]
+        default: fast
       max_stories:
         description: At most this many stories this run
-        default: '4'
+        default: '6'
   schedule:
     - cron: '25 */6 * * *'
 
@@ -57,7 +63,6 @@ jobs:
             scripts/common
             scripts/trends
             requirements.txt
-            .github/actions/fetch-ai
 
       - name: Install dependencies
         run: pip install --quiet -r requirements.txt
@@ -82,7 +87,7 @@ jobs:
           python3 - <<'PY'
           import os
           for name in ("TRENDS_PUBLISH_SECRET", "GEMINI_API_KEY", "OPEN_AI_KEY", "SCRAPECREATORS_API_KEY",
-                       "TELEGRAM_BOT_TOKEN"):
+                       "TELEGRAM_BOT_TOKEN", "INGEST_QUERY_SECRET", "SHIP_API_KEY"):
               value = os.environ.get(name) or ""
               # Workflow commands cannot carry a raw CR or LF, so mask each line on its own.
               for part in {value.strip(), *(p.strip() for p in value.splitlines())}:
@@ -90,16 +95,15 @@ jobs:
                       print("::add-mask::" + part.replace("%", "%25"))
           PY
 
-      - uses: ./.github/actions/fetch-ai
-
       - name: Run the Trends pipeline
         id: run
         env:
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
-          PYTHONPATH: scripts/common:scripts/ai:scripts/trends
-          MAX_STORIES: ${{ inputs.max_stories || '4' }}
+          PYTHONPATH: scripts/common:scripts/trends
+          MODE: ${{ inputs.mode || 'full' }}
+          MAX_STORIES: ${{ inputs.max_stories || '6' }}
         run: |
-          ARGS=("--max-stories=$MAX_STORIES" --out out)
+          ARGS=("--mode=$MODE" "--max-stories=$MAX_STORIES" --out out)
           if [ "$LIVE" = "true" ]; then ARGS+=(--live); fi
           python3 scripts/trends/trends_main.py "${ARGS[@]}"
 

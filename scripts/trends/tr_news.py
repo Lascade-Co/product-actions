@@ -1,4 +1,4 @@
-"""Maritime news search: Gemini, OpenAI and ScrapeCreators leads, as find-news.mjs does."""
+"""Maritime news search: Gemini and ScrapeCreators leads, as find-news.mjs does."""
 import re
 import time
 from dataclasses import dataclass
@@ -32,6 +32,8 @@ class Lead:
     date: str | None
     provider: str
     topic: str
+    first_seen: str | None = None
+    published_at: str | None = None
 
 
 class ProviderError(Exception):
@@ -58,7 +60,11 @@ def _post_json(session, url, **kw):
     last = "unknown"
     for i in range(RETRIES + 1):
         try:
-            resp = getattr(session, method)(url, timeout=TIMEOUT, **kw)
+            if hasattr(session, 'paid_request'):
+                provider = 'gemini' if 'generativelanguage.googleapis.com' in url else 'scrapecreators'
+                resp = session.paid_request(provider, method.upper(), url, timeout=TIMEOUT, **kw)
+            else:
+                resp = getattr(session, method)(url, timeout=TIMEOUT, **kw)
             if resp.status_code < 500:
                 if resp.status_code >= 400:
                     raise ProviderError(f"HTTP {resp.status_code}")
@@ -122,7 +128,8 @@ def _gemini(session, topic, now, keys):
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"Content-Type": "application/json", "x-goog-api-key": keys["gemini"]},
         json={"contents": [{"parts": [{"text": _prompt(topic, now, False)}]}],
-              "tools": [{"google_search": {}}]},
+              "tools": [{"google_search": {}}],
+              "generationConfig": {"maxOutputTokens": 512, "thinkingConfig": {"thinkingBudget": 0}}},
     )
     cand = (j.get("candidates") or [{}])[0]
     text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or []).strip()
@@ -147,35 +154,6 @@ def _gemini(session, topic, now, keys):
     return out
 
 
-def _openai(session, topic, now, keys):
-    model = keys.get("openai_model") or "gpt-4o-mini"
-    j = _post_json(
-        session, "https://api.openai.com/v1/responses",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {keys['openai']}"},
-        json={"model": model, "tools": [{"type": "web_search_preview"}], "input": _prompt(topic, now, True)},
-    )
-    msg = next((o for o in j.get("output") or [] if o.get("type") == "message"), None)
-    item = next((c for c in (msg or {}).get("content") or [] if c.get("type") == "output_text"), None)
-    text = ((item or {}).get("text") or "").strip()
-    if _is_none(text):
-        return []
-    out, seen = [], set()
-    for a in (item or {}).get("annotations") or []:
-        url = a.get("url")
-        if a.get("type") != "url_citation" or not url or url in seen:
-            continue
-        seen.add(url)
-        start = a.get("start_index")
-        line = ""
-        if isinstance(start, int) and 0 <= start <= len(text):
-            ls = text.rfind("\n", 0, start) + 1
-            le = text.find("\n", start)
-            line = text[ls:le if le >= 0 else len(text)]
-        title = (a.get("title") or "").strip() or url
-        out.append((url, title, _outlet(url), _line_date(line), line))
-    return out
-
-
 def _scrapecreators(session, topic, now, keys):
     j = _post_json(
         session, "https://api.scrapecreators.com/v1/google/search", method="get",
@@ -193,7 +171,7 @@ def _scrapecreators(session, topic, now, keys):
     return out
 
 
-PROVIDERS = [("gemini", _gemini), ("openai", _openai), ("scrapecreators", _scrapecreators)]
+PROVIDERS = [("gemini", _gemini), ("scrapecreators", _scrapecreators)]
 
 
 def strip_tracking(url: str) -> str:
@@ -219,15 +197,16 @@ def _routine_only(text: str) -> bool:
     return bool(ROUTINE.search(text)) and not NEWSWORTHY.search(text)
 
 
-def find_news(session, topics: list[str], now: datetime, keys: dict) -> tuple[list[Lead], list[str]]:
+def find_news(session, topics: list[str], now: datetime, keys: dict, *, providers=None) -> tuple[list[Lead], list[str]]:
     """Leads from every provider for every topic, plus the names of providers that failed."""
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
     cutoff = (now - timedelta(hours=WINDOW_HOURS)).astimezone(timezone.utc).strftime("%Y-%m-%d")
     failed: list[str] = []
-    streak = {name: 0 for name, _ in PROVIDERS}
+    providers = PROVIDERS if providers is None else providers
+    streak = {name: 0 for name, _ in providers}
     active = {}
-    for name, fn in PROVIDERS:
+    for name, fn in providers:
         if keys.get(name):
             active[name] = fn
         else:
@@ -248,7 +227,8 @@ def find_news(session, topics: list[str], now: datetime, keys: dict) -> tuple[li
                     del active[name]
                 continue
             for url, title, outlet, date, ctx in rows:
-                raw.append((Lead(url, title, outlet, date, name, topic), f"{title} {ctx}"))
+                raw.append((Lead(url, title, outlet, date, name, topic,
+                                 first_seen=now.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")), f"{title} {ctx}"))
 
     def merge(items):
         """Collapse copies of one URL: first non-None date, contexts joined."""
@@ -276,3 +256,40 @@ def find_news(session, topics: list[str], now: datetime, keys: dict) -> tuple[li
                 lead.outlet = _outlet(lead.url)
         lead.url = strip_tracking(lead.url)
     return [l for l, _ in keep(merge(survivors))], failed
+
+
+def sweep_topics(topics, now, limit=None):
+    """Rotate the bounded sweep across seeds and active topics; no seed is removed."""
+    from tr_budget import SWEEP_TOPICS
+    limit = SWEEP_TOPICS if limit is None else min(limit, SWEEP_TOPICS)
+    topics = list(dict.fromkeys(topics))
+    if not topics:
+        return []
+    start = (int(now.timestamp()) // (6 * 3600) * limit) % len(topics)
+    return [topics[(start + i) % len(topics)] for i in range(min(limit, len(topics)))]
+
+
+def targeted_search(session, queries, now, keys, desk, active=False):
+    """Bounded cheapest-provider searches. Cached results don't consume a paid slot."""
+    import hashlib
+    from dataclasses import asdict
+    from tr_budget import TARGETED_PER_RUN
+    from tr_desk import iso
+    leads, failed, calls = [], [], 0
+    for query in dict.fromkeys(queries):
+        query = str(query)[:200]
+        key = 'search:' + hashlib.sha256(query.casefold().strip().encode()).hexdigest()
+        cached = desk.get('cache', key)
+        if cached is not None:
+            leads.extend(Lead(**lead) for lead in cached)
+            continue
+        if calls >= TARGETED_PER_RUN:
+            break
+        calls += 1
+        found, errors = find_news(session, [query], now, keys, providers=[('scrapecreators', _scrapecreators)])
+        failed.extend(errors)
+        if not errors:
+            expiry = now + (timedelta(minutes=30) if active else timedelta(hours=6))
+            desk.put('cache', key, [asdict(lead) for lead in found], expires_at=iso(expiry))
+        leads.extend(found)
+    return leads, list(dict.fromkeys(failed))

@@ -1,0 +1,224 @@
+import json
+from datetime import datetime, timezone
+import pytest
+import requests
+from tr_site import SiteClient
+from tr_testkit import Fake, Resp
+
+NOW = datetime(2026, 12, 5, tzinfo=timezone.utc)
+
+
+def setup(routes=None, cap=150_000_000):
+    from tr_budget import Budget, MeteredSession
+    ledger = Fake(routes or {'/reserve': Resp(payload={'ok': True, 'spentMicros': 1000}), '/settle': Resp(), '/spend?': Resp(payload={'spentMicros': 1000})})
+    ledger.request = ledger._go
+    budget = Budget(SiteClient(ledger, 'https://site.test', 'test'), NOW, cap_micros=cap)
+    raw = Fake({'scrapecreators': Resp(payload={'results': []}), 'count_tokens': Resp(payload={'input_tokens': 100}), 'anthropic': Resp(payload={'content': [{'type': 'text', 'text': '{"ok": true}'}], 'usage': {'input_tokens': 100, 'output_tokens': 10}})})
+    return budget, MeteredSession(raw, budget, scrape_credit_micros=1000), ledger, raw
+
+
+def test_reserve_settle_uses_shared_ledger_and_idempotent_id():
+    budget, _, ledger, _ = setup()
+    reservation = budget.reserve(3000, reservation_id='same')
+    budget.settle(reservation, 900)
+    budget.settle(reservation, 900)
+    bodies = [json.loads(call[2]['data']) for call in ledger.calls]
+    assert bodies[0] == {'id': 'same', 'month': '2026-12', 'micros': 3000, 'capMicros': 150000000}
+    assert bodies[1] == {'id': 'same', 'actualMicros': 900}
+    assert len(bodies) == 2
+
+
+@pytest.mark.parametrize('response', [Resp(409, payload={'ok': False}), Resp(503), requests.Timeout('unknown')])
+def test_cap_or_unreachable_ledger_stops_paid_request(response):
+    from tr_budget import BudgetError
+    _, metered, _, raw = setup({'/reserve': response})
+    with pytest.raises(BudgetError):
+        metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert raw.calls == []
+
+
+def test_unreserved_paid_calls_refused_and_timeout_keeps_full_reservation():
+    from tr_budget import BudgetError
+    _, metered, ledger, raw = setup()
+    with pytest.raises(BudgetError):
+        metered.get('https://api.scrapecreators.com/v1/google/search')
+    raw.routes['scrapecreators'] = requests.Timeout('unknown')
+    with pytest.raises(requests.Timeout):
+        metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert len(ledger.calls) == 1 and '/reserve' in ledger.calls[0][1]
+
+
+def test_retry_reserves_again_and_unique_id_each_attempt(monkeypatch):
+    import tr_news
+    monkeypatch.setattr(tr_news, '_sleep', lambda _: None)
+    _, metered, ledger, raw = setup()
+    raw.routes['scrapecreators'] = [Resp(503), Resp(payload={'results': []})]
+    tr_news._scrapecreators(metered, 'ship fire', NOW, {'scrapecreators': 'test'})
+    reserves = [json.loads(c[2]['data']) for c in ledger.calls if '/reserve' in c[1]]
+    assert len(reserves) == 2 and reserves[0]['id'] != reserves[1]['id']
+
+
+def test_claude_models_limits_usage_and_no_hidden_retry():
+    from tr_budget import ClaudeClient
+    _, metered, ledger, raw = setup()
+    claude = ClaudeClient(metered, 'test')
+    assert claude.generate_json('group these', task='grouping') == {'ok': True}
+    payload = [c[2]['json'] for c in raw.calls if c[1].endswith('/messages')][0]
+    assert payload['model'] == 'claude-haiku-5-5' and payload['max_tokens'] == 1500
+    claude.generate_json('write', task='writing')
+    assert raw.calls[-1][2]['json']['model'] == 'claude-sonnet-5-5'
+    assert raw.calls[-1][2]['json']['max_tokens'] == 2500
+    assert len([c for c in ledger.calls if '/settle' in c[1]]) == 2
+
+
+def test_unknown_account_rate_fails_closed():
+    from tr_budget import MeteredSession, BudgetError
+    budget, _, ledger, raw = setup()
+    metered = MeteredSession(raw, budget)
+    with pytest.raises(BudgetError):
+        metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert not raw.calls and not ledger.calls
+
+
+def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_150():
+    from tr_budget import monthly_worst_case
+    costs = monthly_worst_case(scrape_credit_micros=1000)
+    assert costs['total_micros'] < 150_000_000
+    assert costs['days'] == 31 and costs['search_attempts'] == 3
+    assert costs['writing_micros'] == 60_760_000  # 31 * 40 * (12000*$2 + 2500*$10)/million
+    assert costs['targeted_micros'] == 8_928_000  # 31 * 96 * 1 * 3 * .001
+
+
+def test_unpriced_endpoint_and_provider_override_fail_before_spending():
+    from tr_budget import BudgetError
+    _, metered, ledger, raw = setup()
+    with pytest.raises(BudgetError):
+        metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/expensive/unknown')
+    with pytest.raises(BudgetError):
+        metered.paid_request('gemini', 'POST', 'https://generativelanguage.googleapis.com/v1beta/models/expensive:generateContent',
+                             json={'generationConfig': {'maxOutputTokens': 512}})
+    assert not ledger.calls and not raw.calls
+
+
+def test_prompt_token_bound_and_daily_limit_prevent_paid_call():
+    from tr_budget import ClaudeClient, ClaudeError
+    _, metered, ledger, raw = setup()
+    claude = ClaudeClient(metered, 'test')
+    raw.routes['count_tokens'] = Resp(payload={'input_tokens': 12001})
+    with pytest.raises(ClaudeError, match='token bound'):
+        claude.generate_json('write', task='writing')
+    assert not ledger.calls
+    raw.routes['count_tokens'] = Resp(payload={'input_tokens': 100})
+    claude.generate_json('topics', task='expansion')
+    calls = len(raw.calls)
+    with pytest.raises(ClaudeError, match='daily'):
+        claude.generate_json('topics', task='expansion')
+    assert len(raw.calls) == calls
+
+
+def test_paid_redirect_is_not_followed_and_reservation_stays_spent():
+    _, metered, ledger, raw = setup()
+    raw.routes['scrapecreators'] = Resp(302, headers={'location': 'https://other.test'})
+    response = metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert response.status_code == 302
+    assert raw.calls[0][2]['allow_redirects'] is False
+    assert len(ledger.calls) == 1
+
+
+def test_claude_budget_failure_propagates_for_daily_cap_alert():
+    from tr_budget import ClaudeClient, BudgetError
+    _, metered, _, raw = setup({'/reserve': Resp(409, payload={'ok': False})})
+    with pytest.raises(BudgetError):
+        ClaudeClient(metered, 'test').generate_json('group', task='grouping')
+    assert all('/count_tokens' in c[1] for c in raw.calls)
+
+
+def test_count_failure_makes_no_paid_call():
+    from tr_budget import ClaudeClient, BudgetError
+    _, metered, ledger, raw = setup()
+    raw.routes['count_tokens'] = Resp(503)
+    with pytest.raises(BudgetError):
+        ClaudeClient(metered, 'test').generate_json('group', task='grouping')
+    assert not ledger.calls
+
+
+def test_scrapecreators_cached_zero_credit_response_refunds_reservation():
+    _, metered, ledger, raw = setup()
+    raw.routes['scrapecreators'] = Resp(payload={'credits_charged': 0, 'results': []})
+    metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert json.loads(ledger.calls[-1][2]['data'])['actualMicros'] == 0
+
+
+def test_real_grouping_and_writer_paths_use_task_models_and_token_limits():
+    from tr_budget import ClaudeClient
+    from tr_events import group_events
+    from tr_writer import write
+    from tr_news import Lead
+    from tr_links import LinkResult
+    _, metered, ledger, raw = setup()
+    client = ClaudeClient(metered, 'test')
+    draft = {'title': 'Tanker fire', 'summary': 'A tanker caught fire.', 'paragraphs': ['Publisher reports a fire.'],
+             'event_date': '2026-12-05', 'subjects': [], 'social': {'x': '', 'instagram': '', 'forum': ''}, 'follow_up_of': None}
+    raw.routes['anthropic'] = [
+        Resp(payload={'content': [{'type': 'text', 'text': '{"events": []}'}], 'usage': {'input_tokens': 100, 'output_tokens': 10}}),
+        Resp(payload={'content': [{'type': 'text', 'text': json.dumps(draft)}], 'usage': {'input_tokens': 100, 'output_tokens': 100}}),
+    ]
+    assert group_events([Lead('https://a.test/news', 'Tanker fire', 'A', '2026-12-05', 'feed', '')], [],
+                        generate=client.generate_json, now=NOW) == []
+    sources = [LinkResult(f'https://source{i}.test/news', f'https://source{i}.test/news', 200, True, '', 'x' * 7000, '2026-12-05')
+               for i in range(7)]
+    assert write({'event_date': '2026-12-05'}, sources, [], generate=client.generate_json)['title'] == 'Tanker fire'
+    paid = [c for c in raw.calls if c[1].endswith('/messages')]
+    assert [(c[2]['json']['model'], c[2]['json']['max_tokens']) for c in paid] == [
+        ('claude-haiku-5-5', 1500), ('claude-sonnet-5-5', 2500)]
+    prompt = paid[1][2]['json']['messages'][0]['content']
+    assert 'source5.test' in prompt and 'source6.test' not in prompt
+    assert 'x' * 6001 not in prompt
+    assert len([c for c in ledger.calls if '/reserve' in c[1]]) == 2
+
+
+def test_reservations_follow_utc_month_rollover_and_settle_original_id():
+    from tr_budget import Budget
+    _, _, ledger, _ = setup()
+    current = [datetime(2026, 12, 31, 23, 59, 50, tzinfo=timezone.utc)]
+    budget = Budget(SiteClient(ledger, 'https://site.test', 'test'), NOW, clock=lambda: current[0])
+    first = budget.reserve(3000, reservation_id='december')
+    current[0] = datetime(2027, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+    budget.reserve(3000, reservation_id='january')
+    budget.settle(first, 1000)
+    budget.spent()
+    payloads = [json.loads(c[2]['data']) for c in ledger.calls if c[0] == 'POST']
+    assert [payloads[i]['month'] for i in (0, 1)] == ['2026-12', '2027-01']
+    assert payloads[2] == {'id': 'december', 'actualMicros': 1000}
+    assert ledger.calls[-1][1].endswith('?month=2027-01')
+
+
+def test_claude_daily_counter_uses_current_utc_day_after_midnight():
+    from tr_budget import Budget, ClaudeClient
+    _, metered, ledger, raw = setup()
+    current = [datetime(2026, 12, 31, 23, 59, 50, tzinfo=timezone.utc)]
+    metered.budget = Budget(SiteClient(ledger, 'https://site.test', 'test'), NOW, clock=lambda: current[0])
+    client = ClaudeClient(metered, 'test')
+    client.generate_json('topics', task='expansion')
+    current[0] = datetime(2027, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+    client.generate_json('topics', task='expansion')
+    assert client.calls == {'2026-12-31:expansion': 1, '2027-01-01:expansion': 1}
+    assert len([c for c in raw.calls if c[1].endswith('/messages')]) == 2
+
+
+@pytest.mark.parametrize('fixed', [False, True])
+def test_main_uses_live_budget_clock_unless_now_injected(monkeypatch, tmp_path, fixed):
+    import trends_main
+    current = [datetime(2026, 12, 31, 23, 59, 50, tzinfo=timezone.utc)]
+    class Clock:
+        @staticmethod
+        def now(tz): return current[0]
+    monkeypatch.setattr(trends_main, 'datetime', Clock)
+    samples = []
+    def run(args, env, session, generate, now, report, max_stories, budget_clock=None):
+        samples.append(budget_clock())
+        current[0] = datetime(2027, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+        samples.append(budget_clock())
+    monkeypatch.setattr(trends_main, '_run', run)
+    assert trends_main.main(['--out', str(tmp_path)], environ={}, now=NOW if fixed else None) == 0
+    assert samples == ([NOW, NOW] if fixed else [datetime(2026, 12, 31, 23, 59, 50, tzinfo=timezone.utc), current[0]])

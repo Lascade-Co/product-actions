@@ -288,54 +288,60 @@ _Avoid_: transcript digest, SalesIQ report.
 
 ## Language — Trends pipeline
 
-The scheduled job (`.github/workflows/trends-pipeline.yml`, every 6 hours) that writes and publishes
-**Trends stories** to www.marineradar.com: find news → link-check every lead → Claude selects events
-→ Claude writes each story → deterministic gates → headline card → signed publish → one Telegram
-report. Terms below are marineradar's (its `CONTEXT.md`); this repo only produces the stories.
+The desk (`.github/workflows/trends-pipeline.yml`) reads feeds every run, groups events,
+checks sources and claims, writes stories and publishes through the signed site API.
+The Secondary Mac dispatches every 15 minutes; GitHub's six-hour schedule is a fallback.
 
-**Trends story**:
-One news article in marineradar's **Trends** section, with the outlets it's based on, the vessels
-and places it is about (its subjects) and its social copy. Stored by marineradar, published here
-through the signed `POST /api/trends/stories`.
+**Desk state**: durable namespaced JSON in the site's D1 store, accessed by the signed
+`/api/trends/desk` API. Seen items and open events expire after seven days; event-to-slug
+maps after 30 days. Dry runs use separate `dry:` namespaces. Spend is always shared.
+
+**Trends story**: one immutable article in MarineRadar's Trends section, with sources,
+subjects and social copy. The server assigns `publishedAt` at insert.
 _Avoid_: post, blog post (those are Hub terms).
 
-**Story index**:
-marineradar's list of published **Trends stories** with their subjects and source URLs, read here
-through the signed `GET /api/trends/stories` (last 30 days). It drives event selection and the
-repeat gate, and a source URL already in it can't ground a new story (the site answers
-`409 duplicate-source`).
+**Developing story**: an important first report supported by one named news source.
+A second independent agreeing source can confirm it. Unconfirmed stories remain Developing.
+Contradictions receive a reports-differ notice and a linked follow-up; text is never replaced.
 
-**Follow-up story**:
-A new **Trends story** about a further development of an earlier one, which it links to. A
-published story is never edited; each development gets its own story.
+**Official source**: an identified maritime authority in `data/trends_feeds.json`, such
+as UKMTO, a coast guard or a port authority. One official source can confirm a story.
 
-**Lead**:
-One news item a provider (Gemini, OpenAI, ScrapeCreators) returned for a topic in
-`data/trends_topics.json`, dated within the last 48 hours.
+**Signal**: a vessel search spike, watched-ship AIS gap/jump, or social cluster that
+triggers a targeted news search. A signal is never evidence for publishing on its own.
 
-**Gated source**:
-A **lead** whose page passed the link check (live article, not a search page, a social host or a
-redirect wrapper). Only gated sources reach Claude's writer and the story's `newsSources`.
+**Event**: one incident or disruption changing where or how ships move, tracked by a
+stable event ID across stories. Markets, company news and general regulation are outside scope.
 
-**Dry run**:
-The default. Posts with `?dry=1`, uploads no card, and keeps each story's JSON and card as the
-sealed artifact `trends-preview`. While the repository variable `TRENDS_LIVE` is not `true`, every
-run is dry, scheduled or dispatched. Once it is `true`, scheduled runs are live and a dispatched run
-is live only with `dry_run=false`.
+**Story index**: the site's signed list of stories from the last 30 days. It retains
+status, event identity, source URLs and timestamps for grouping and repeat checks.
+
+**Follow-up story**: a linked article with a new confirmation, correction or development
+for an existing event. Source URLs can be reused within the same event. Incident date
+is retained; the development date drives freshness checks.
+
+**Lead**: a fresh feed item, official notice or search result. Updated source text can
+re-enter as a lead. Full source timestamps are retained; date-only leads do not enter
+latency measurements.
+
+**Gated source**: a live article or official PDF that passed the source check. Social
+hosts and redirect wrappers are not story sources. The writer sees up to six sources,
+6,000 characters each, and a separate draft check verifies its claims.
+
+**Dry run**: validates publication with `?dry=1`, uploads no media, never PATCHes live
+stories, and stores previews as the sealed `trends-preview` artifact. `TRENDS_LIVE`
+is the one master switch; dispatched live runs also require `dry_run=false`.
 
 ## Relationships — Trends pipeline
 
-- Every event needs at least two **gated sources** from different sites; the story's numbers and
-  subjects must appear in their texts (the first 6,000 characters of each, the part Claude saw).
-- An event dated more than 3 days before the run's UTC date, or after it, is skipped as a stale
-  event; a **gated source** whose lead or page date is more than 7 days before the run fails the
-  sources gate.
-- `--max-stories` that is not a positive integer is reported and exits 2.
-- A **follow-up story** links the earlier story, which must be in the **story index**.
-- A card is uploaded only after a dry publish settles the slug, so a slug collision never
-  overwrites another story's card.
-- Only an unreachable **story index**, an unavailable Claude or every provider failing makes a red
-  run; a skipped or failed story is reported and the run continues.
+- Confirmation requires two independent agreeing websites or one official source.
+- Importance must reach 3/5. The ceiling is 20 stories per UTC day and six per run.
+- A new development must not be future-dated and must be no more than three days old.
+- The spend ledger atomically reserves each paid attempt before transport. Uncertain
+  outcomes keep their reservation; an unreachable ledger prevents paid calls.
+- A card is uploaded only after a dry publish settles its slug.
+- Daily reports separate coverage, publication latency, corrections/takedowns and
+  Developing stories still unconfirmed after 72 hours. Unavailable measures say so.
 
 ## Example dialogue
 

@@ -1,0 +1,27 @@
+# Discovery sources and verification
+
+Checked 2026-12-05. Feed reads are free HTTP requests. Failed sources are logged and do not suppress working sources. Discovery never marks an item seen; the caller must persist its event first and then call `mark_seen`. Updated timestamps cause an item to re-enter while retaining its original `first_seen`.
+
+## Feed checks
+
+HTTP 200 with RSS/XML: gCaptain, Splash247, Hellenic Shipping News, Seatrade Maritime, Offshore Energy, Google News, Maritime Executive (`/articles.rss`), and IMB (`https://icc-ccs.org/feed/`).
+
+Safety4Sea's `/feed/` returned the homepage HTML. The configuration now reads the homepage's article headings and dates (`.jeg_post_title`, `.jeg_meta_date`); this markup was inspected on the live page. Date-only sources retain date-only values. They can enter on their publication day but are excluded from time-to-live measurement: a date does not establish an exact six-hour age. Items with full timestamps must be at most six hours old, using the newer publication or update time.
+
+UKMTO and JMIC returned HTTP 403. MARAD returned HTTP 403. USCG's RSS endpoint returned HTTP 200 with an empty body; its RSS index returned HTTP 403. These sources remain configured but live parsing is unverified until the upstream endpoints permit access. No claim is made that they currently provide working coverage in this environment. IMB's old live-report URL returned 404; its current piracy-broadcast page contains an empty table. The working ICC/IMB news RSS replaces it, but incident-by-incident IMB coverage remains unverified.
+
+The real UKMTO PDF fixture was downloaded unchanged from MSCIO's public mirror. See `fixtures/ukmto_pdf_provenance.txt`. This tests actual PDF text extraction without relying on access to UKMTO's blocked host.
+
+## Ship service contracts and fixtures
+
+The spike SQL and HMAC transport were ported from the local read-only reference files `marineradar-trends/scripts/spike-alert.mjs` and `marineradar-trends/lib/clickhouse.ts`. The query uses unique devices over the same two 24-hour windows, excludes the same default ship names, groups by `entity_id`, retains the latest name as a label, and has no five-result limit. Every retry is freshly signed with `X-Timestamp` and `X-Signature: sha256=<HMAC(timestamp.body)>`.
+
+The ship API contract came from `marine_web/lib/shipApi.ts` and `lib/types.ts`: Bearer authorization, `/ships/?longitude&latitude&radius`, `/ships/{mmsi}/track/`, and track `positions` containing `lat`, `lon`, `speed`, `lastPositionUtc`. Set `SHIP_API_ORIGIN` to the production origin; the reference client defaults to staging. No key was read or committed. Live ship responses were not requested without an authorized runtime key.
+
+AIS tests use explicit synthetic track fixtures matching that reference schema; they are not represented as recorded vessel observations. Tests cover the six-hour and three-knot gap boundaries, the 100-nautical-mile chokepoint rule, jump speed, chronological sorting, equal timestamps, and antimeridian crossing. Recorded production track validation remains an owner check once the ship key is installed. Signals contain search queries only and cannot themselves serve as story sources.
+
+## Official-source attribution
+
+An official feed's outbound link is authoritative only when its HTTPS destination belongs to that configured authority. Third-party articles retain ordinary-source status. Verified official mirrors can be listed explicitly in a feed's `allowed_hosts`; no mirror is trusted by filename or label alone. The pipeline must repeat `is_official_url` against the checked final URL after redirects before granting official-source confirmation.
+
+Fixture provenance remains unchanged: the PDF is an actual UKMTO document from MSCIO, while the AIS point sequences are synthetic schema-matching cases, not recorded ship tracks.

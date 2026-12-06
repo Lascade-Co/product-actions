@@ -10,7 +10,6 @@ import json
 import os
 import re
 import sys
-import traceback
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -19,16 +18,20 @@ from urllib.parse import urlparse
 
 import requests
 
-import claude_api
-from claude_api import ClaudeError
+from tr_budget import ClaudeError, BudgetError, Budget, MeteredSession, ClaudeClient
 from notify import telegram_send
 from tr_card import fold, render_card
 from tr_gates import check_story
 from tr_links import WRAPPER_HOSTS, check_url
-from tr_news import PROVIDERS, find_news, strip_tracking
-from tr_report import Report
+from tr_news import find_news, strip_tracking
+from tr_report import Report, measures, summary_due
+from tr_desk import DeskClient
+from tr_events import (group_events, agreement, publication_rule, persist_event, source_snapshot,
+                       recheck_sources, queue_correction, resume_pending)
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 from tr_site import SiteClient, SiteError
-from tr_writer import LINK, SITE_TREND, select, to_html, write
+from tr_writer import LINK, SITE_TREND, to_html, write
 
 ROOT = Path(__file__).resolve().parents[2]
 TOPICS = ROOT / "data" / "trends_topics.json"
@@ -147,7 +150,9 @@ def assemble_story(draft, event, sources, cover, now, *, slug=None) -> dict:
         "slug": slug,
         "title": title,
         "summary": draft["summary"],
-        "publishedAt": iso_z(now),
+        "eventId": event["event_id"],
+        "status": event.get("status", "confirmed"),
+        "disputed": event.get("disputed", False),
         "eventDate": event["event_date"],
         "category": CATEGORY,
         "contentHtml": to_html(draft["paragraphs"], related=[r["slug"] for r in candidates]),
@@ -199,6 +204,8 @@ class Run:
         self.now, self.dry, self.out, self.report = now, dry, out, report
         self.since = iso_z(now - timedelta(days=INDEX_DAYS))
         self.index: list[dict] = []
+        self.desk = None
+        self.events = {}
 
     def load_index(self):
         try:
@@ -211,12 +218,24 @@ class Run:
         """(lead, LinkResult) for every lead whose page is a live article off a redirect wrapper."""
         with ThreadPoolExecutor(max_workers=CHECK_WORKERS) as pool:
             results = list(pool.map(lambda l: check_url(self.session, l.url, source=True), leads))
+        from tr_feeds import is_official_url, timestamp
+        feed_config = json.loads((ROOT / "data/trends_feeds.json").read_text())
         gated, finals = [], set()
         for lead, res in zip(leads, results):
             final = res.final_url or res.url
             if not res.ok or _host(final) in WRAPPER_HOSTS or final in finals:
                 continue
             finals.add(final)
+            lead.summary = res.text[:300]
+            lead.official = is_official_url(final, feed_config)
+            lead.first_seen = getattr(lead, "first_seen", None) or iso_z(self.now)
+            lead.published_at = getattr(lead, "published_at", None) or res.published
+            candidates = [v for v in (getattr(lead, "development_date", None), getattr(lead, "date", None),
+                                      res.modified) if timestamp(v)]
+            if candidates:
+                lead.development_date = max(candidates, key=timestamp)[:10]
+            if res.modified:
+                lead.updated = res.modified
             gated.append((lead, res))
         print(f"[trends] leads: {len(leads)} found, {len(gated)} passed the link check")
         return gated
@@ -260,7 +279,7 @@ class Run:
         return related, texts
 
     def event(self, ev, by_url):
-        pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url]
+        pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
         sources = [res for _, res in pairs]
         outlets, news = {}, []
         for lead, res in pairs:
@@ -272,8 +291,14 @@ class Run:
         related, texts = self.related_for(sources, ev.get("follow_up_of"))
         follow_up = ev.get("follow_up_of") if ev.get("follow_up_of") in texts else None
         ev = {**ev, "follow_up_of": follow_up}
+        verdict = ev.get("agreement_verdict", {})
         gate = dict(sources=sources, index=self.index, related_texts=texts, event_date=ev["event_date"],
-                    now=self.now, lead_dates=[lead.date for lead, _ in pairs])
+                    now=self.now, lead_dates=[lead.date for lead, _ in pairs],
+                    event_id=ev["event_id"], development_date=ev.get("development_date"),
+                    status=ev.get("status", "confirmed"), official_urls=ev.get("official_urls", []),
+                    agreement_verdict=verdict, earlier_sources=ev.get("earlier_sources", []),
+                    new_development=ev.get("new_development"))
+        self.write_attempts = 0
         draft = self.draft(ev, sources, related, outlets, label)
         if draft is None:
             return
@@ -306,7 +331,9 @@ class Run:
             (self.out / f"{slug}.json").write_text(json.dumps(story, ensure_ascii=False, indent=2))
             (self.out / f"{slug}.webp").write_bytes(card)
             self.accept(story, f"{self.client.origin}/trends/{slug}")
-            return
+            return story
+        if self.desk and (ev.get("disputed") or ev.get("correction")) and follow_up:
+            queue_correction(self.desk, ev, story, follow_up, self.now)
         try:
             url = self.client.upload_media(slug, COVER_NAME, card, "image/webp")
         except SiteError as e:
@@ -321,24 +348,68 @@ class Run:
         if status != 201:
             self.report.fail(title, f"publish after card upload: {_reason(status, data)}")
             return
+        if not data.get("publishedAt"):
+            self.report.fail(title, "publish response missing server publishedAt")
+            return
+        story["publishedAt"] = data["publishedAt"]
         self.accept(story, f"{self.client.origin}/trends/{slug}")
+        if self.desk and (ev.get("disputed") or ev.get("correction")) and follow_up:
+            resume_pending(self.desk, self.index, self.publish_pending, self.client.patch, self.now,
+                           alert=self.report.notices.append)
+        return story
+
+    def publish_pending(self, story):
+        # Re-render from the stored complete payload: a crash before media upload is recoverable.
+        if self.dry:
+            return {"slug": story["slug"]}
+        if daily_count(self.index, self.now) >= 20:
+            raise ValueError("daily story ceiling")
+        card = render_card(*card_inputs(story, story["eventDate"]))
+        status, response = self.client.publish(story, dry=True)
+        if status != 200:
+            raise SiteError("pending preflight refused", status)
+        self.client.upload_media(story["slug"], COVER_NAME, card, "image/webp")
+        status, response = self.client.publish(story, dry=False)
+        if status != 201 or not response.get("publishedAt"):
+            raise SiteError("pending publish not confirmed", status)
+        story = {**story, "publishedAt": response["publishedAt"]}
+        self.accept(story, self.client.origin + "/trends/" + story["slug"])
+        return response
 
     def dated(self, ev, gate, draft):
         """The event and gate inputs re-dated to the writer's event date (read from the full sources; the
         selection only saw lead snippets). (None, None) after reporting the skip when that date is stale."""
         when = draft["event_date"]
+        if ev.get("follow_up_of") and when != ev["event_date"]:
+            self.report.skip(draft["title"], "writer changed retained incident date")
+            return None, None
         if when != ev["event_date"]:
             print(f"[trends] event date {ev['event_date']} -> {when} (from the writer)")
-        if stale_event(when, self.now):
+        development = ev.get("development_date") or when
+        if stale_event(development, self.now) or when > development:
             print(f"[trends] skipped '{draft['title']}': stale event ({when})")
             self.report.skip(draft["title"], f"stale event ({when})")
             return None, None
-        return {**ev, "event_date": when}, {**gate, "event_date": when}
+        return {**ev, "event_date": when}, {**gate, "event_date": when, "development_date": development}
 
     def draft(self, ev, sources, related, outlets, label, retry_note=None):
         """The writer's draft, or None after reporting the skip (bad shape or an unusable Claude reply)."""
+        if getattr(self, "write_attempts", 0) >= 2:
+            self.report.skip(label, "writer retry limit")
+            return None
+        self.write_attempts = getattr(self, "write_attempts", 0) + 1
         try:
-            return write(ev, sources, related, generate=self.generate, outlets=outlets, retry_note=retry_note)
+            draft = write(ev, sources, related, generate=self.generate, outlets=outlets, retry_note=retry_note,
+                          agreement_verdict=ev.get("agreement_verdict"), published_claims=ev.get("published_claims"))
+            from tr_writer import check_draft
+            verdict = check_draft(draft, sources, ev.get("agreement_verdict", {}), generate=self.generate)
+            if not verdict["supported"]:
+                if retry_note:
+                    self.report.skip(label, "draft has unsupported claims after rewrite")
+                    return None
+                return self.draft(ev, sources, related, outlets, label,
+                                  retry_note="The factual claim check failed. Use only supported source claims and their attributions.")
+            return draft
         except ValueError as e:
             self.report.skip(label, f"writer: {e}")
         except ClaudeError as e:
@@ -371,50 +442,216 @@ class Run:
     def accept(self, story, url):
         print(f"[trends] {'would publish' if self.dry else 'published'} {story['slug']}")
         self.report.publish(story["title"], url, [(n["outlet"], n["url"]) for n in story["newsSources"]])
-        self.index.append({"slug": story["slug"], "title": story["title"], "publishedAt": story["publishedAt"],
+        self.index.append({"slug": story["slug"], "title": story["title"], "publishedAt": story.get("publishedAt"), "previewAt": iso_z(self.now) if self.dry else None,
+                           "eventId": story["eventId"], "status": story["status"], "disputed": story["disputed"],
                            "eventDate": story["eventDate"], "subjects": story["subjects"],
                            "sourceUrls": [n["url"] for n in story["newsSources"]]})
 
 
-def _run(args, env, session, generate, now, report: Report, max_stories: int) -> None:
+def daily_count(index, now):
+    return sum(str(row.get("publishedAt") or row.get("previewAt") or "")[:10] == now.date().isoformat() for row in index)
+
+
+def discover_leads(session, desk, topics, keys, now, env, index, generate, report):
+    from tr_feeds import discover as feeds
+    from tr_signals import discover as signals
+    from tr_news import sweep_topics, targeted_search
+    from tr_social import discover as social
+    from tr_topics import active_topics, expand
+    from tr_budget import SOCIAL_INTERVAL_HOURS
+    feed_config = json.loads((ROOT / "data/trends_feeds.json").read_text())
+    chokepoints = json.loads((ROOT / "data/trends_chokepoints.json").read_text())
+    leads = feeds(session, feed_config, desk, now)
+    open_rows = desk.list("event")
+    # Success timestamps schedule normal work; attempt timestamps also bound failed paid work.
+    topics = active_topics(topics, desk)
+    if desk.due("expansion", 24, now) and desk.due("attempt:expansion", 24, now):
+        desk.mark_success("attempt:expansion", now)
+        expand(desk, [r["value"] for r in open_rows], index, now, generate=generate)
+        desk.mark_success("expansion", now)
+        topics = active_topics(topics, desk)
+    if desk.due("sweep", 6, now) and desk.due("attempt:sweep", 6, now):
+        desk.mark_success("attempt:sweep", now)
+        found, failed = find_news(session, sweep_topics(topics, now), now, keys)
+        leads.extend(vars(l) for l in found)
+        report.providers_failed.extend(failed)
+        if not failed:
+            desk.mark_success("sweep", now)
+    queries = signals(session, desk, chokepoints, now,
+                      ingest_secret=env.get("INGEST_QUERY_SECRET", ""),
+                      ship_api_key=env.get("SHIP_API_KEY", ""),
+                      ingest_endpoint=env.get("INGEST_QUERY_ENDPOINT", "https://ingest.lascade.com/query"),
+                      ship_api_origin=env.get("SHIP_API_ORIGIN", "https://staging.ship.lascade.com"))
+    if desk.due("social", SOCIAL_INTERVAL_HOURS, now) and desk.due("attempt:social", SOCIAL_INTERVAL_HOURS, now):
+        desk.mark_success("attempt:social", now)
+        social_queries, failed = social(session, topics, now, keys.get("scrapecreators", ""))
+        queries.extend(social_queries)
+        report.providers_failed.extend(failed)
+        if not failed:
+            desk.mark_success("social", now)
+    targeted = [q["query"] if isinstance(q, dict) else q for q in queries]
+    targeted += [e["value"].get("title", "") for e in open_rows
+                 if e["value"].get("status") == "developing"]
+    targeted += [l.get("title", "") for l in leads if not l.get("official")]
+    found, failed = targeted_search(session, targeted, now, keys, desk, active=True)
+    leads.extend(vars(l) for l in found)
+    report.providers_failed.extend(failed)
+    out = []
+    for lead in leads:
+        lead.setdefault("date", (lead.get("updated") or lead.get("published_at") or now.date().isoformat())[:10])
+        lead.setdefault("first_seen", iso_z(now))
+        lead.setdefault("topic", "")
+        out.append(SimpleNamespace(**lead))
+    return out
+
+
+def _run(args, env, session, generate, now, report: Report, max_stories: int, budget_clock=None) -> None:
     secret = env.get("TRENDS_PUBLISH_SECRET") or ""
     if not secret:
         raise Infra("TRENDS_PUBLISH_SECRET is not set")
     origin = env.get("MARINERADAR_SITE_ORIGIN") or SITE_DEFAULT
-    out = Path(args.out)
-    run = Run(SiteClient(session, origin, secret), session, generate, now, report.dry, out, report)
+    site = SiteClient(session, origin, secret)
+    desk = DeskClient(site, dry=report.dry)
+    budget = Budget(site, now, clock=budget_clock)
+    metered = MeteredSession(session, budget, scrape_credit_micros=positive_int(env.get("SCRAPECREATORS_CREDIT_MICROS", "")))
+    generate = generate or ClaudeClient(metered, env.get("CLAUDE_API_KEY", ""), desk=DeskClient(site)).generate_json
+    run = Run(site, metered, generate, now, report.dry, Path(args.out), report)
+    run.desk = desk
     run.load_index()
-
+    resume_pending(desk, run.index, run.publish_pending, site.patch, now, alert=report.notices.append)
     topics = json.loads(Path(args.topics).read_text())
-    keys = {"gemini": env.get("GEMINI_API_KEY") or "", "openai": env.get("OPEN_AI_KEY") or "",
-            "scrapecreators": env.get("SCRAPECREATORS_API_KEY") or ""}
-    leads, failed = find_news(session, topics, now, keys)
-    report.providers_failed = list(failed)
-    if not leads and {f.split(":", 1)[0] for f in failed} >= {name for name, _ in PROVIDERS}:
-        raise Infra("every news provider failed")
-
-    gated = run.gated_leads(leads)
-    if len(gated) < 2:
-        return
-    by_url = {lead.url: (lead, res) for lead, res in gated}
+    keys = {"gemini": env.get("GEMINI_API_KEY") or "", "scrapecreators": env.get("SCRAPECREATORS_API_KEY") or ""}
+    open_events = []
+    rechecked = []
+    for row in desk.list("event"):
+        event, changed = recheck_sources(row["value"], lambda u: check_url(metered, u, source=True), now)
+        desk.put("event", row["key"], event, expires_at=row.get("expiresAt"))
+        open_events.append(event)
+        rechecked.extend(changed)
     try:
-        events = select([lead for lead, _ in gated], run.index, max_stories, generate=generate)
-    except ValueError as e:
-        report.skip("event selection", f"malformed model output: {e}")
-        return
-    print(f"[trends] {len(events)} events selected")
-    for ev in events:
-        if stale_event(ev["event_date"], now):
-            print(f"[trends] skip: stale event ({ev['event_date']})")
-            report.skip(ev.get("why") or "event", f"stale event ({ev['event_date']})")
-            continue
-        try:
-            run.event(ev, by_url)
-        except (ClaudeError, Infra):
-            raise
-        except Exception as e:  # one broken story must not stop the others; frames only, never the message
-            print(f"[trends] internal error: {type(e).__name__}\n" + "".join(traceback.format_tb(e.__traceback__)))
-            report.fail(ev.get("why") or "event", f"internal error: {type(e).__name__}")
+        leads = discover_leads(metered, desk, topics, keys, now, env, run.index, generate, report) + rechecked
+        # Unpublished events survive provider outages and process death after the seen write.
+        for ev in open_events:
+            if not ev.get("published_slug") or ev.get("needs_publish"):
+                leads.extend(SimpleNamespace(**l) for l in ev.get("leads", []))
+        unique = {l.url: l for l in leads}
+        leads = list(unique.values())[:150]
+        gated = run.gated_leads(leads)
+        by_url = {lead.url: (lead, res) for lead, res in gated}
+        events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now)
+        for ev in events:
+            # Index identities survive desk expiry; re-fetch prior URLs as retained incident evidence.
+            if not ev.get("sources"):
+                ev["sources"] = []
+                for url in ev.get("prior_source_urls", [])[:6]:
+                    retained_source = check_url(metered, url, source=True)
+                    if retained_source.ok:
+                        ev["sources"].append(source_snapshot(retained_source, retained_source.site_name, now))
+            # Reuse retained verified source evidence when the new lead is a second source.
+            for old in ev.get("sources", []):
+                if old["url"] not in by_url:
+                    lead = SimpleNamespace(url=old["url"], title=ev.get("title", ""), outlet=old.get("outlet", ""),
+                                           date=old.get("modified") or old.get("published"))
+                    result = check_url(metered, lead.url, source=True)
+                    if result.ok:
+                        by_url[lead.url] = (lead, result)
+            ev["needs_publish"] = True
+            ev["leads"] = [vars(l) for l, _ in gated if l.url in ev["lead_urls"]]
+            ev["earlier_sources"] = [v for src in ev.get("sources", []) for v in [src, *src.get("versions", [])]]
+            for lead, result in gated:
+                if lead.url not in ev["new_lead_urls"]:
+                    continue
+                benchmark = getattr(lead, "official", False) or any(
+                    n in lead.outlet.lower() for n in ("gcaptain", "splash"))
+                from tr_report import _timestamp
+                previous_measure = desk.get("benchmark", lead.url, {})
+                dates = [v for v in (previous_measure.get("published_at"),
+                         getattr(lead, "published_at", None)) if _timestamp(v)]
+                first_report = min(dates, key=_timestamp) if dates else None
+                desk.put("benchmark", lead.url, {"event_id":ev["event_id"], "benchmark":benchmark,
+                         "importance":ev["importance"], "published_at":first_report},
+                         expires_at=iso_z(now+timedelta(days=7)))
+            # JSON desk snapshots contain only data, never LinkResult instances.
+            saved = {k:v for k,v in ev.items() if k != "earlier_sources"}
+            persist_event(desk, saved, leads, now)
+            if stale_event(ev["development_date"], now):
+                report.skip(ev.get("title", "event"), "stale development")
+                continue
+            pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
+            sources = [r for _, r in pairs]
+            for lead, result in pairs:
+                result.outlet = _outlet(lead, result.final_url, result.site_name)
+                if getattr(lead, "provider", "") == "recheck":
+                    result.development_date = lead.development_date
+            # Keep current labels and historical versions for the agreement prompt.
+            retained = {src["url"]:src for src in ev.get("sources", [])}
+            ev["sources"] = [{**source_snapshot(r, r.outlet, now),
+                              "versions":retained.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]
+            prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
+            if prior and not any(e.get("event_id") == ev["event_id"] and e.get("published_claims") for e in open_events):
+                ev["published_claims"] = site.story_text(prior["slug"]) or ev.get("published_claims", "")
+            from tr_feeds import is_official_url
+            authorities = json.loads((ROOT / "data/trends_feeds.json").read_text())
+            ev["official_urls"] = [u for r in sources if is_official_url(r.final_url or r.url, authorities)
+                                   for u in (r.url, r.final_url) if u]
+            verdict = agreement(ev, sources, generate=generate)
+            ev["agreement_verdict"] = verdict
+            prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
+            if prior and not verdict["agrees"] and not report.dry:
+                site.patch(prior["slug"], {"disputed": True})
+            status = publication_rule(ev, sources, verdict)
+            if status is None:
+                continue
+            ev["status"] = status
+            ev["correction"] = not verdict["agrees"] and verdict.get("same_source_correction", False)
+            ev["disputed"] = not verdict["agrees"] and len(sources) >= 2
+            if prior and verdict["agrees"] and status == "confirmed" and prior.get("status") == "developing":
+                if not report.dry:
+                    site.patch(prior["slug"], {"status":"confirmed", "addSources":[
+                        {"url":r.final_url or r.url,"outlet":r.outlet} for r in sources]})
+                if not verdict.get("new_facts"):
+                    ev["published_slug"] = prior["slug"]
+                    ev["needs_publish"], ev["pending_leads"] = False, []
+                    desk.put("event", ev["event_id"], {k:v for k,v in ev.items() if k != "earlier_sources"},
+                             expires_at=iso_z(now+timedelta(days=7)))
+                    continue
+            if prior and verdict["agrees"] and not verdict.get("new_facts"):
+                ev["needs_publish"], ev["pending_leads"] = False, []
+                desk.put("event", ev["event_id"], {k:v for k,v in ev.items() if k != "earlier_sources"},
+                         expires_at=iso_z(now+timedelta(days=7)))
+                continue
+            if daily_count(run.index, now) >= 20 or len(report.published) >= max_stories:
+                break
+            try:
+                story = run.event(ev, by_url)
+            except (ClaudeError, BudgetError, SiteError):
+                raise
+            except Exception as error:
+                report.fail(ev.get("title", "event"), "internal error: " + type(error).__name__)
+                continue
+            if story:
+                ev["needs_publish"], ev["pending_leads"] = False, []
+                ev.update(published_slug=story["slug"], published_at=story.get("publishedAt") or iso_z(now), published_claims=" ".join([story["summary"], story["contentHtml"]]))
+                old_sources = {src["url"]:src for src in ev.get("sources", [])}
+                ev["sources"] = [{**source_snapshot(r, r.outlet, now),
+                                  "versions":old_sources.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]
+                ev.pop("earlier_sources", None)
+                desk.put("event", ev["event_id"], ev, expires_at=iso_z(now+timedelta(days=7)))
+                desk.put("slugmap", ev["event_id"], [r["slug"] for r in run.index if r.get("eventId") == ev["event_id"]],
+                         expires_at=iso_z(now+timedelta(days=30)))
+    except BudgetError:
+        day = now.date().isoformat()
+        if not desk.get("alerts", "budget:"+day):
+            report.notices.append("Paid calls stopped: budget cap, unverified rate, or ledger unavailable.")
+            desk.put("alerts", "budget:"+day, True, expires_at=iso_z(now+timedelta(days=2)))
+        raise
+    finally:
+        report.spent_micros = budget.spent()
+    day = now.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+    if summary_due(now, desk.get("lastrun", "daily-summary")):
+        benchmarks = [r["value"] for r in desk.list("benchmark")]
+        report.daily = measures(run.index, benchmarks, site.corrections(), now)
+        desk.put("lastrun", "daily-summary", day)
 
 
 def _deliver(report: Report, env, send) -> None:
@@ -432,11 +669,13 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--live", action="store_true", help="publish for real (default: dry run)")
     p.add_argument("--dry-run", action="store_true", help="force a dry run (wins over --live)")
-    p.add_argument("--max-stories", default="4", help="a positive integer (default 4)")
+    p.add_argument("--max-stories", default="6", help="safety cap, at most six stories per run")
+    p.add_argument("--mode", choices=("fast", "full"), default="fast")
     p.add_argument("--out", default="out")
     p.add_argument("--topics", default=str(TOPICS))
     args = p.parse_args(argv)
     env = os.environ if environ is None else environ
+    fixed_now = now
     now = now or datetime.now(timezone.utc)
     dry = args.dry_run or not args.live
     Path(args.out).mkdir(parents=True, exist_ok=True)
@@ -450,9 +689,12 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
     print(f"[trends] {'DRY RUN' if dry else 'LIVE'} run, at most {max_stories} stories")
     code = 0
     try:
-        _run(args, env, session or requests.Session(), generate or claude_api.generate_json, now, report, max_stories)
+        _run(args, env, session or requests.Session(), generate, now, report, min(max_stories, 6),
+             budget_clock=(lambda: fixed_now) if fixed_now is not None else (lambda: datetime.now(timezone.utc)))
     except Infra as e:
         report.fatal, code = str(e), 1
+    except (BudgetError, SiteError) as e:
+        report.fatal, code = f"desk or budget unavailable ({type(e).__name__})", 1
     except ClaudeError as e:
         report.fatal, code = f"Claude unavailable ({e.reason})", 1
     except Exception as e:  # never print the message: it may hold a URL
