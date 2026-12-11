@@ -13,6 +13,9 @@ import requests
 from tr_feeds import iso, timestamp
 
 LOG = logging.getLogger(__name__)
+# Bound the free-but-slow ship API work per run (see DISCOVERY.md).
+AIS_SHIPS_PER_CHOKEPOINT = 20
+AIS_TRACKS_PER_RUN = 60
 SPIKE_SQL = """
 SELECT entity_id, argMax(entity_name, event_time) AS name,
   uniqExactIf(device_id, event_time >= now() - INTERVAL 24 HOUR AND event_time <= now()) AS dev24,
@@ -94,8 +97,8 @@ def _get(session, url, key, params=None):
     return response.json()
 
 
-def discover(session, desk, chokepoints, now, *, ingest_secret="", ship_api_key="", ingest_endpoint="https://ingest.lascade.com/query", ship_api_origin="https://staging.ship.lascade.com"):
-    signals, watched = [], {}
+def discover(session, desk, chokepoints, now, *, ingest_secret="", ship_api_key="", ingest_endpoint="https://ingest.lascade.com/query", ship_api_origin="https://staging.ship.lascade.com", on_notice=None):
+    signals, spiked, nearby = [], {}, {}
     if ingest_secret:
         try:
             for spike in search_spikes(session, ingest_secret, ingest_endpoint):
@@ -105,31 +108,43 @@ def discover(session, desk, chokepoints, now, *, ingest_secret="", ship_api_key=
                 signals.append({"kind": "search_spike", "entity_id": spike["entity_id"], "mmsi": mmsi,
                                 "query": f'{name} vessel shipping incident', "first_seen": iso(now)})
                 if mmsi:
-                    watched[mmsi] = name
+                    spiked[mmsi] = name
         except (requests.RequestException, RuntimeError):
             LOG.warning("Search spike service unavailable")
     if not ship_api_key:
         return signals
     origin = ship_api_origin.rstrip("/")
+    skipped = 0
     for choke in chokepoints:
         try:
             data = _get(session, f"{origin}/ships/?", ship_api_key,
                         {"longitude": choke["longitude"], "latitude": choke["latitude"], "radius": choke.get("radius", 100)})
-            for ship in data.get("ships", []):
-                mmsi = str(ship.get("mmsi", ""))
-                if re.fullmatch(r"\d{9}", mmsi):
-                    watched[mmsi] = ship.get("name") or mmsi
+            ships = [s for s in data.get("ships", []) if re.fullmatch(r"\d{9}", str(s.get("mmsi", "")))]
+            # The API's order is kept; ships past the per-chokepoint bound neither qualify nor get polled.
+            skipped += max(0, len(ships) - AIS_SHIPS_PER_CHOKEPOINT)
+            for ship in ships[:AIS_SHIPS_PER_CHOKEPOINT]:
+                mmsi = str(ship["mmsi"])
+                nearby.setdefault(mmsi, ship.get("name") or mmsi)
         except (requests.RequestException, RuntimeError):
             LOG.warning("Nearby ship lookup unavailable at %s", choke["name"])
     # Only a current spike/proximity result renews the seven-day watch. Updating
     # a retained ship's positions must not make that watch permanent.
-    expiry = {mmsi: iso(now + timedelta(days=7)) for mmsi in watched}
+    qualified = {**nearby, **spiked}
+    expiry = {mmsi: iso(now + timedelta(days=7)) for mmsi in qualified}
+    names, checked = dict(qualified), {}
     # The desk omits expired rows, so an expired, unqualified ship is not polled.
     for entry in desk.list("ais"):
         value = entry["value"]
-        watched.setdefault(entry["key"], value.get("name") or entry["key"])
+        names.setdefault(entry["key"], value.get("name") or entry["key"])
         expiry.setdefault(entry["key"], entry["expiresAt"])
-    for mmsi, name in watched.items():
+        checked[entry["key"]] = value.get("checked_at") or ""
+    # Search spikes first; every other watched ship by least recently checked (never checked first),
+    # so ships over the per-run bound are polled on a later run.
+    others = sorted((m for m in names if m not in spiked), key=lambda m: checked.get(m, ""))
+    order = [*spiked, *others]
+    skipped += max(0, len(order) - AIS_TRACKS_PER_RUN)
+    for mmsi in order[:AIS_TRACKS_PER_RUN]:
+        name = names[mmsi]
         try:
             track = _get(session, f"{origin}/ships/{mmsi}/track/", ship_api_key,
                          {"start_date": (now-timedelta(hours=48)).date().isoformat(), "end_date": now.date().isoformat()})
@@ -145,4 +160,7 @@ def discover(session, desk, chokepoints, now, *, ingest_secret="", ship_api_key=
                                 "query": f'{name} vessel incident latest news', "first_seen": iso(now)})
         except (requests.RequestException, RuntimeError):
             LOG.warning("Track lookup unavailable for %s", mmsi)
+    if skipped and on_notice:
+        on_notice(f"AIS: {skipped} ship lookups skipped this run (limits {AIS_SHIPS_PER_CHOKEPOINT} per chokepoint, "
+                  f"{AIS_TRACKS_PER_RUN} tracks per run).")
     return signals

@@ -531,7 +531,7 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
                           ingest_secret=env["INGEST_QUERY_SECRET"],
                           ship_api_key=env["SHIP_API_KEY"],
                           ingest_endpoint=env.get("INGEST_QUERY_ENDPOINT", "https://ingest.lascade.com/query"),
-                          ship_api_origin=env["SHIP_API_ORIGIN"])
+                          ship_api_origin=env["SHIP_API_ORIGIN"], on_notice=report.notices.append)
 
     if desk.due("social", SOCIAL_INTERVAL_HOURS, now) and desk.due("attempt:social", SOCIAL_INTERVAL_HOURS, now):
         desk.mark_success("attempt:social", now)

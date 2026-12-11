@@ -20,6 +20,8 @@ The spike SQL and HMAC transport were ported from the local read-only reference 
 
 The ship API contract came from `marine_web/lib/shipApi.ts` and `lib/types.ts`: Bearer authorization, `/ships/?longitude&latitude&radius`, `/ships/{mmsi}/track/`, and track `positions` containing `lat`, `lon`, `speed`, `lastPositionUtc`. Set `SHIP_API_ORIGIN` to the production origin. When any of `INGEST_QUERY_SECRET`, `SHIP_API_KEY`, or `SHIP_API_ORIGIN` is absent, the entire signals stage is skipped with one Telegram notice; the rest of the run proceeds. The pipeline does not implicitly select staging. No key was read or committed. Live ship responses were not requested without an authorized runtime key.
 
+AIS work is bounded per run: at most **20 ships per chokepoint** (in the ship API's order) qualify as nearby, and at most **60 track lookups per run**. Search-spike ships are polled first; every other watched ship is polled least recently checked first (never-checked ships first), so ships over the bound are polled on a later run. Skipped lookups are counted once in the run report. With 30-minute dispatches this caps ship API work at 60 tracks plus one nearby query per chokepoint per run.
+
 AIS tests use explicit synthetic track fixtures matching that reference schema; they are not represented as recorded vessel observations. Tests cover the six-hour and three-knot gap boundaries, the 100-nautical-mile chokepoint rule, jump speed, chronological sorting, equal timestamps, and antimeridian crossing. Recorded production track validation remains an owner check once the ship key is installed. Signals contain search queries only and cannot themselves serve as story sources.
 
 ## Official-source attribution

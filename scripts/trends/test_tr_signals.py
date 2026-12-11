@@ -132,3 +132,37 @@ def test_watch_expiry_is_extended_only_when_ship_qualifies_again(qualification):
                     '/track/':Resp(payload={'positions':[point(26.5,56.5,'2026-12-05T11:00:00Z')]})})
     tr_signals.discover(session, desk, CHOKE, NOW, ingest_secret='secret', ship_api_key='key')
     assert desk.entries['ais','123456789']['expiresAt'] == '2026-12-12T12:00:00Z'
+
+
+def test_ais_work_is_bounded_per_chokepoint_and_per_run_with_spikes_first_and_rotation():
+    from datetime import timedelta
+    chokes = [{"name": f"C{i}", "latitude": 26.5, "longitude": 50 + i, "radius": 100} for i in range(4)]
+    desk = ExpiringDesk(NOW)
+
+    class Ships(Fake):
+        def _go(self, method, url, **kw):
+            if "/ships/?" in url:
+                lon = kw["params"]["longitude"]
+                # 30 ships near each chokepoint; MMSIs are unique per chokepoint.
+                return Resp(payload={"ships": [{"mmsi": 100000000 + lon * 1000 + i, "name": f"S{lon}-{i}"}
+                                               for i in range(30)]})
+            return super()._go(method, url, **kw)
+    session = Ships({"/query": Resp(payload={"columns": ["entity_id", "name", "dev24", "devprev"],
+                                             "rows": [["v_mmsi_999999999", "SPIKED", 9, 1]]}),
+                     "/track/": Resp(payload={"positions": [point(26.5, 56.5, "2026-12-05T11:00:00Z")]})})
+    notices = []
+    tr_signals.discover(session, desk, chokes, NOW, ingest_secret="secret", ship_api_key="key",
+                        on_notice=notices.append)
+    tracks = [c[1] for c in session.calls if "/track/" in c[1]]
+    assert len(tracks) == tr_signals.AIS_TRACKS_PER_RUN == 60
+    assert "/ships/999999999/track/" in tracks[0], "a search spike is polled first"
+    # 4 x 10 ships over the per-chokepoint bound, then 1 spike + 80 qualified - 60 polled.
+    assert notices == ["AIS: 61 ship lookups skipped this run (limits 20 per chokepoint, 60 tracks per run)."]
+    first = {url.split("/ships/")[1].split("/")[0] for url in tracks}
+    session.calls.clear()
+    later = NOW + timedelta(minutes=30)
+    desk.now = later
+    tr_signals.discover(session, desk, chokes, later, ship_api_key="key", on_notice=notices.append)
+    second = {c[1].split("/ships/")[1].split("/")[0] for c in session.calls if "/track/" in c[1]}
+    never_polled = {str(100000000 + (50 + c) * 1000 + i) for c in range(4) for i in range(20)} - first
+    assert never_polled and never_polled <= second, "ships skipped by the run bound go first next run"
