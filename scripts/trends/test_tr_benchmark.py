@@ -19,8 +19,9 @@ def test_official_benchmark_survives_later_discovery_failure(monkeypatch):
          'published_at': '2026-12-04T11:00:00Z', 'official': True, 'provider': 'feed'}])
     def unavailable(*a, **kw):
         raise ClaudeError('unavailable')
-    with pytest.raises(ClaudeError):
-        trends_main.discover_leads(session, desk, ['seed'], KEYS, NOW, SIGNAL_ENV, [], unavailable, Report(False))
+    report = Report(False)
+    trends_main.discover_leads(session, desk, ['seed'], KEYS, NOW, SIGNAL_ENV, [], unavailable, report)
+    assert 'Topic expansion skipped (unavailable).' in report.notices
     rows = [row['value'] for row in desk.list('benchmark')]
     assert len(rows) == 1 and rows[0]['benchmark'] is True
     assert measures([], rows, [], NOW)['coverage'] == '0/1'
@@ -88,7 +89,7 @@ def test_main_keeps_qualified_headline_when_fetch_or_event_grouping_fails(monkey
         raise ClaudeError('event grouping unavailable')
     code = trends_main.main(['--out', str(tmp_path)], session=site, generate=generate, now=NOW,
                             environ={'TRENDS_PUBLISH_SECRET': 'fixture'}, send=lambda *a, **kw: None)
-    assert code == (1 if fetch_ok else 0)
+    assert code == 0  # a grouping failure skips grouping for the run; it is not an infrastructure failure
     rows = [value['value'] for (ns, key), value in site.desk.items() if ns == 'dry:benchmark']
     assert measures([], rows, [], NOW)['coverage'] == '0/1'
     assert not site.posts('/api/trends/stories')

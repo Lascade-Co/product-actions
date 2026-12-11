@@ -190,11 +190,15 @@ class MeteredSession:
         response = self._raw('POST', 'https://api.anthropic.com/v1/messages/count_tokens',
                              json={k: v for k, v in payload.items() if k not in ('max_tokens', 'thinking')},
                              headers=headers, timeout=30)
+        # A count failure is an Anthropic problem, not a ledger one: skip the step, no paid call is made.
         if response.status_code != 200:
-            raise BudgetError('token count unavailable; no paid call made')
-        tokens = response.json().get('input_tokens')
+            raise ClaudeError(f'token-count-unavailable:HTTP {response.status_code}')
+        try:
+            tokens = response.json().get('input_tokens')
+        except (ValueError, AttributeError):
+            tokens = None
         if type(tokens) is not int or tokens < 0:
-            raise BudgetError('invalid token count')
+            raise ClaudeError('token-count-unavailable:invalid')
         return tokens
 
     def paid_request(self, provider, method, url, *, input_tokens=None, **kwargs):

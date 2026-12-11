@@ -81,8 +81,10 @@ def test_failed_provider_does_not_repeat_expensive_sweep_on_next_fast_run(monkey
 
 def test_failed_expansion_does_not_repeat_model_call_until_due(monkeypatch):
     session, raw, desk, generate, _, _ = environment(monkeypatch, claude=Resp(503))
-    with pytest.raises(ClaudeError):
-        discover(session, desk, generate)
+    report = Report(False)
+    trends_main.discover_leads(session, desk, [f'seed {i}' for i in range(15)], KEYS, NOW, SIGNAL_ENV, [],
+                               generate, report)
+    assert report.notices == ['Topic expansion skipped (Claude HTTP 503).']
     assert desk.get('lastrun', 'expansion') is None
     discover(session, desk, generate, NOW + timedelta(minutes=15))
     assert len([c for c in raw.calls if c[1].endswith('/messages')]) == 1

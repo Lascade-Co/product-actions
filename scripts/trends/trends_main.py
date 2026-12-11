@@ -1,9 +1,11 @@
 """Trends pipeline: find maritime news, have Claude write Trends stories, gate them, render a card, publish.
 
 Dry unless --live: a dry run uploads no media, calls the publish endpoint with ?dry=1 and writes each
-story's JSON and card to --out for the sealed preview. Exit 1 only for infrastructure failures (site
-index unreachable, Claude unavailable, every news provider failed) and 2 for a --max-stories that is not a
-positive integer; story-level failures (including stale events) are reported and the run continues.
+story's JSON and card to --out for the sealed preview. Exit 1 only for infrastructure failures (site or
+desk unreachable, spend ledger unavailable or at its cap) and 2 for a --max-stories that is not a
+positive integer. A Claude failure or unusable reply for one event skips that event; a grouping failure
+skips grouping for the run; a daily Claude limit pauses that work until the next UTC day. Each is reported
+and the run continues.
 """
 import argparse
 import hashlib
@@ -47,7 +49,7 @@ SLUG_MAX = 80
 EVENT_MAX_AGE_DAYS = 3  # an event older than this (or after the run's UTC date) is not news any more
 CHECK_WORKERS = 8
 CARD_W, CARD_H = 1280, 720
-# Claude replies that are unusable for this one story; every other ClaudeError is infrastructure.
+# Claude replies that are unusable for this one story. Any ClaudeError skips only the event it was for.
 MALFORMED_REPLY = ("invalid-json", "incomplete-response", "empty-response", "refusal")
 
 
@@ -419,10 +421,9 @@ class Run:
         except DailyLimitError:
             raise
         except ClaudeError as e:
-            if not e.reason.startswith(MALFORMED_REPLY):
-                raise
-            print(f"[trends] skipped '{label}': Claude reply unusable ({e.reason})")
-            self.report.skip(label, f"writer: Claude reply unusable ({e.reason})")
+            what = "Claude reply unusable" if e.reason.startswith(MALFORMED_REPLY) else "Claude error"
+            print(f"[trends] skipped '{label}': {what} ({e.reason})")
+            self.report.skip(label, f"writer: {what} ({e.reason})")
         return None
 
     def preflight(self, clean, story_ev, news):
@@ -496,6 +497,13 @@ def _remember_rejections(desk, rejected, now):
                               'reason': row['reason'], 'source_hash': getattr(lead, 'source_hash', None)}, expires_at=iso_z(now + timedelta(days=7)))
 
 
+def _why(error) -> str:
+    """A short, URL-free reason for a skipped Claude step."""
+    if isinstance(error, ClaudeError):
+        return error.reason[:120]
+    return f"{type(error).__name__}: {str(error)[:120]}"
+
+
 def daily_limit_reached(desk, report, task, now):
     """A task's daily Claude calls are used up: that work stops quietly until the next UTC day, with one
     report notice per task per day."""
@@ -530,6 +538,9 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
             topics = active_topics(topics, desk)
         except DailyLimitError as error:
             daily_limit_reached(desk, report, error.task, now)
+        except (ClaudeError, ValueError) as error:
+            # The attempt time is already saved, so a failing expansion is not retried for a day.
+            report.notices.append(f"Topic expansion skipped ({_why(error)}).")
     if desk.due("sweep", 6, now) and desk.due("attempt:sweep", 6, now):
         # Rotate topics by the scheduled slot, so an early (within tolerance) sweep still moves on.
         slot = desk.mark_success("attempt:sweep", now, 6)
@@ -618,6 +629,10 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             # Ungrouped leads are not marked seen; they are grouped once the limit resets.
             daily_limit_reached(desk, report, error.task, now)
             events = []
+        except (ClaudeError, ValueError) as error:
+            # Unusable grouping: the leads stay unseen and are grouped again next run.
+            report.notices.append(f"Grouping skipped this run ({_why(error)}).")
+            events = []
         _remember_rejections(desk, rejected, now)
         paused = False  # a daily Claude limit for per-event work was reached this run
         for ev in events:
@@ -690,6 +705,10 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 daily_limit_reached(desk, report, error.task, now)
                 paused = True
                 continue
+            except (ClaudeError, ValueError) as error:
+                # The event stays queued and is checked again next run.
+                report.skip(ev.get("title", "event"), f"agreement: {_why(error)}")
+                continue
             ev["agreement_verdict"] = verdict
             prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
             if prior and not verdict["agrees"] and not report.dry:
@@ -724,7 +743,10 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 daily_limit_reached(desk, report, error.task, now)
                 paused = True
                 continue
-            except (ClaudeError, BudgetError, SiteError):
+            except ClaudeError as error:
+                report.skip(ev.get("title", "event"), f"Claude: {_why(error)}")
+                continue
+            except (BudgetError, SiteError):
                 raise
             except Exception as error:
                 report.fail(ev.get("title", "event"), "internal error: " + type(error).__name__)

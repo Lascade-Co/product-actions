@@ -205,10 +205,11 @@ def test_claude_budget_failure_propagates_for_daily_cap_alert():
 
 
 def test_count_failure_makes_no_paid_call():
-    from tr_budget import ClaudeClient, BudgetError
+    from tr_budget import ClaudeClient, ClaudeError
     _, metered, ledger, raw = setup()
     raw.routes['count_tokens'] = Resp(503)
-    with pytest.raises(BudgetError):
+    # An Anthropic count failure skips that step (ClaudeError); it is not a ledger failure.
+    with pytest.raises(ClaudeError, match='token-count-unavailable'):
         ClaudeClient(metered, 'test').generate_json('group', task='grouping')
     assert not ledger.calls
 

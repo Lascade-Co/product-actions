@@ -473,16 +473,37 @@ def test_malformed_claude_reply_skips_the_story_and_the_run_continues(world, rea
 
 
 @pytest.mark.parametrize("reason", ["auth", "rate-limit", "timeout", "request-failed:overloaded",
-                                    "sdk-unavailable", "cli-failed"])
-def test_claude_infrastructure_errors_in_writing_are_fatal(world, reason):
+                                    "Claude HTTP 529", "token-count-unavailable:HTTP 503"])
+def test_claude_errors_in_writing_skip_only_that_event(world, reason):
     def generate(prompt):
-        if prompt.startswith("You write"):
+        if prompt.startswith("You write") and "gcaptain.com" in prompt:
             raise ClaudeError(reason)
-        return gen([EVENT_A])(prompt)
+        return gen([EVENT_A, EVENT_B])(prompt)
     site = FakeSite()
-    assert world["run"](site, generate, argv=["--live"]) == 1
-    assert [c for c in site.calls if c[0] == "POST"] == []
-    assert f"Claude unavailable ({reason})" in world["sent"][0][2]
+    assert world["run"](site, generate, argv=["--live"]) == 0
+    live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
+    assert [b["title"] for b in live] == [DRAFT_B["title"]]
+    text = world["sent"][0][2]
+    assert f"writer: Claude error ({reason})" in text and "Run failed" not in text
+    # A transport error is not a rejection: the event stays queued for the next run.
+    event = next(row["value"] for (ns, _), row in site.desk.items()
+                 if ns == "event" and LEADS[0].url in row["value"]["lead_urls"])
+    assert event["needs_publish"] is True
+
+
+@pytest.mark.parametrize("failure", [ClaudeError("overloaded"), ValueError("invalid agreement verdict")])
+def test_agreement_failure_skips_only_that_event(world, monkeypatch, failure):
+    real = trends_main.agreement
+    def flaky(event, sources, generate=None):
+        if any("gcaptain.com" in (s.final_url or s.url) for s in sources):
+            raise failure
+        return real(event, sources, generate=generate)
+    monkeypatch.setattr(trends_main, "agreement", flaky)
+    site = FakeSite()
+    assert world["run"](site, gen([EVENT_A, EVENT_B]), argv=["--live"]) == 0
+    live = [json.loads(c[2]["data"]) for c in site.posts("/api/trends/stories") if "dry=1" not in c[1]]
+    assert [b["title"] for b in live] == [DRAFT_B["title"]]
+    assert "agreement: " in world["sent"][0][2]
 
 
 def test_unexpected_error_outside_a_story_reports_and_exits_1(world, monkeypatch, capsys):
@@ -522,13 +543,15 @@ def test_zero_events_sends_the_no_story_line(world):
     assert "No new qualifying story this run." in world["sent"][0][2]
 
 
-def test_claude_unavailable_reports_and_exits_1(world):
+@pytest.mark.parametrize("failure", [ClaudeError("overloaded"), ValueError("grouping must return events")])
+def test_grouping_failure_skips_grouping_and_the_run_continues(world, failure):
     def generate(prompt):
-        raise ClaudeError("overloaded")
+        raise failure
     site = FakeSite()
-    assert world["run"](site, generate, argv=["--live"]) == 1
-    assert [c for c in site.calls if c[0] == "POST"] == []
-    assert "Claude" in world["sent"][0][2]
+    assert world["run"](site, generate, argv=["--live"]) == 0
+    assert [c for c in site.calls if c[0] == "POST" and "/api/trends/stories" in c[1]] == []
+    assert not [key for key in site.desk if key[0] == "seen"], "ungrouped leads are grouped again next run"
+    assert "Grouping skipped this run (" in world["sent"][0][2]
 
 
 def test_every_news_provider_failed_exits_1(world):
