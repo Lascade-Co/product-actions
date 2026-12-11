@@ -1230,3 +1230,13 @@ def test_desk_value_refused_as_too_large_skips_only_that_event(world):
     live = [json.loads(c[2]['data']) for c in site.posts('/api/trends/stories') if 'dry=1' not in c[1]]
     assert [b['title'] for b in live] == [DRAFT_B['title']]
     assert 'desk state too large to save' in world['sent'][0][2]
+
+
+@pytest.mark.parametrize("status,rejected", [(409, True), (422, True), (429, False), (401, False)])
+def test_only_site_gate_statuses_reject_an_event(world, status, rejected):
+    site = FakeSite()
+    site.dry = [Resp(status, {"reason": "duplicate-source"})]
+    assert world["run"](site, gen([EVENT_A]), argv=["--live"]) == 0
+    event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
+    assert ("rejected" in event) is rejected
+    assert event["needs_publish"] is (not rejected)

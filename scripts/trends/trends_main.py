@@ -50,6 +50,9 @@ EVENT_MAX_AGE_DAYS = 3  # an event older than this (or after the run's UTC date)
 CHECK_WORKERS = 8
 CARD_W, CARD_H = 1280, 720
 # Claude replies that are unusable for this one story. Any ClaudeError skips only the event it was for.
+# Dry-publish statuses that judge the story itself: validation 400, duplicate slug/source 409, unknown
+# correctedBy 422. Other statuses (401, 403, 408, 429, ...) are not verdicts on the event.
+SITE_GATE_STATUSES = (400, 409, 422)
 MALFORMED_REPLY = ("invalid-json", "incomplete-response", "empty-response", "refusal")
 
 
@@ -449,7 +452,7 @@ class Run:
                 continue
             print(f"[trends] skipped '{clean['title']}': {_reason(status, data)}")
             self.report.skip(clean["title"], _reason(status, data))
-            if 400 <= status < 500:  # the site's own gates (duplicate source, validation); 5xx is retried
+            if status in SITE_GATE_STATUSES:  # the site's own gates; auth, rate limits and 5xx stay queued
                 self.rejection = _reason(status, data)
             return None
         return None

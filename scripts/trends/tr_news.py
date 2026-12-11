@@ -303,7 +303,7 @@ def targeted_search(session, queries, now, keys, desk, active=False):
         item['active'] = item['active'] or active
         queued[key] = item
         desk.put('search_queue', key, item, expires_at=iso(now + timedelta(hours=6)))
-    # A social sweep is not repeated on fast runs. Its remaining work therefore
+    # A social sweep runs at most once per interval, not on every run. Its remaining work therefore
     # comes from the desk even when this run supplies no fresh queries.
     for key, item in queued.items():
         cached = cache_values[key] if key in cache_values else desk.get('cache', key)
