@@ -734,7 +734,6 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
     p.add_argument("--live", action="store_true", help="publish for real (default: dry run)")
     p.add_argument("--dry-run", action="store_true", help="force a dry run (wins over --live)")
     p.add_argument("--max-stories", default="6", help="safety cap, at most six stories per run")
-    p.add_argument("--mode", choices=("fast", "full"), default="fast")
     p.add_argument("--out", default="out")
     p.add_argument("--topics", default=str(TOPICS))
     args = p.parse_args(argv)

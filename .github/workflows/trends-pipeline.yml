@@ -1,7 +1,7 @@
 name: Trends Pipeline
 
-# Breaking-news desk: feeds and own-data searches every 15 minutes via the Secondary Mac.
-# Durable desk state controls due paid sweeps; the 6-hour schedule is the fallback.
+# Breaking-news desk: a cron-job.org job dispatches this every 30 minutes (scripts/trends/SCHEDULER.md).
+# Durable desk state decides which paid stages are due; the 6-hour schedule is the fallback.
 # All paid calls reserve spend first; statuses and corrections use the signed Trends API.
 # Every run is dry while the repository variable TRENDS_LIVE is not 'true', scheduled or dispatched.
 # With TRENDS_LIVE 'true', a scheduled run is live and a dispatched run is live only with
@@ -15,11 +15,6 @@ on:
         description: Validate and preview only (no upload, no publish); live also needs TRENDS_LIVE=true
         type: boolean
         default: true
-      mode:
-        description: Cadence hint; durable last-success times decide due sweeps
-        type: choice
-        options: [fast, full]
-        default: fast
       max_stories:
         description: At most this many stories this run
         default: '6'
@@ -104,10 +99,9 @@ jobs:
         env:
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
           PYTHONPATH: scripts/common:scripts/trends
-          MODE: ${{ inputs.mode || 'full' }}
           MAX_STORIES: ${{ inputs.max_stories || '6' }}
         run: |
-          ARGS=("--mode=$MODE" "--max-stories=$MAX_STORIES" --out out)
+          ARGS=("--max-stories=$MAX_STORIES" --out out)
           if [ "$LIVE" = "true" ]; then ARGS+=(--live); fi
           python3 scripts/trends/trends_main.py "${ARGS[@]}"
 

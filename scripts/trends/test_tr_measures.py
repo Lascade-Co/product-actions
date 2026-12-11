@@ -29,15 +29,16 @@ def test_report_includes_spend_and_daily_measurements():
     assert 'coverage: 1/2' in report.render()
 
 
-def test_clock_and_workflow_have_explicit_live_dispatch_and_all_import_paths():
+def test_scheduler_doc_and_workflow_have_explicit_live_dispatch_and_all_import_paths():
     import ast
-    import plistlib
     from pathlib import Path
     import yaml
     root = Path(__file__).resolve().parents[2]
     workflow = yaml.load((root / '.github/workflows/trends-pipeline.yml').read_text(), Loader=yaml.BaseLoader)
     inputs = workflow['on']['workflow_dispatch']['inputs']
-    assert inputs['mode']['options'] == ['fast', 'full']
+    # The cadence comes from desk state; the trigger carries no mode hint.
+    assert set(inputs) == {'dry_run', 'max_stories'}
+    assert workflow['concurrency'] == {'group': 'trends-pipeline', 'cancel-in-progress': 'false'}
     steps = workflow['jobs']['publish']['steps']
     sparse = next(s['with']['sparse-checkout'].split() for s in steps if s.get('uses', '').startswith('actions/checkout'))
     assert {'scripts/trends','scripts/common','data','requirements.txt'} <= set(sparse)
@@ -50,12 +51,14 @@ def test_clock_and_workflow_have_explicit_live_dispatch_and_all_import_paths():
                 name = node.module.split('.')[0]
                 for local in (root / 'scripts').glob(f'*/{name}.py'):
                     assert str(local.parent.relative_to(root)) in sparse
-    clock = root / 'scripts/trends/clock'
-    plist = plistlib.loads((clock / 'com.lascade.trends-clock.plist').read_bytes())
-    assert plist['StartInterval'] == 900
-    script = (clock / 'dispatch.sh').read_text()
-    assert '-f dry_run=false' in script and '--ref main' in script
-    assert 'find-generic-password' in script
+    assert not (root / 'scripts/trends/clock').exists()
+    doc = (root / 'scripts/trends/SCHEDULER.md').read_text()
+    assert ('https://api.github.com/repos/Lascade-Co/product-actions/actions/workflows/'
+            'trends-pipeline.yml/dispatches') in doc
+    assert '{"ref":"main","inputs":{"dry_run":"false"}}' in doc
+    for header in ('Bearer <token>', 'application/vnd.github+json', 'X-GitHub-Api-Version', '2022-11-28'):
+        assert header in doc
+    assert 'Every 30 minutes' in doc and '204' in doc
 
 
 def test_followups_do_not_inflate_event_time_to_live():

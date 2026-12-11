@@ -38,7 +38,7 @@ On 2026-12-05 the coordinator verified product-actions SiteClient, DeskClient, B
 
 Post-merge fast/full production previews still need verification. Add signal credentials and the production ship origin through Infisical, then verify blocked official feeds and recorded ship tracks. The current AIS fixtures are synthetic.
 
-The [Mac clock](clock/README.md) remains files only. After both production previews pass, supply its limited GitHub token and OneUptime heartbeat URL through the macOS keychain and install the clock. No clock was installed or dispatched in this lane.
+A cron-job.org job dispatches the desk every 30 minutes, with GitHub's six-hour schedule as the fallback; [SCHEDULER.md](SCHEDULER.md) gives the exact request and token scope. Start that job only after both production previews pass. No scheduler was created or dispatched in this lane.
 
 Daily reports count desk corrections from index stories carrying `correctedBy`, separately from the site's editorial takedowns/corrections log. Traffic remains explicitly unmeasured without Search Console access. A correction by one source is a Developing follow-up with `disputed=false`, naming both versions; the original receives `disputed=true` and `correctedBy`, consistent with the API's two-source requirement for new disputed stories.
 

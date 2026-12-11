@@ -290,7 +290,9 @@ _Avoid_: transcript digest, SalesIQ report.
 
 The desk (`.github/workflows/trends-pipeline.yml`) reads feeds every run, groups events,
 checks sources and claims, writes stories and publishes through the signed site API.
-The Secondary Mac dispatches every 15 minutes; GitHub's six-hour schedule is a fallback.
+A cron-job.org job dispatches it every 30 minutes; GitHub's six-hour schedule is a fallback.
+How often each stage runs (feeds every run, paid search sweep every six hours) comes from the
+desk's stored last-success times, not from the trigger.
 
 **Desk state**: durable namespaced JSON in the site's D1 store, accessed by the signed
 `/api/trends/desk` API. Seen items and open events expire after seven days; event-to-slug
