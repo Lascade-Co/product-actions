@@ -36,6 +36,8 @@ Infisical's existing `/trends-pipeline` export passes all configured values to t
 
 Deploy the site's migrations and API first, then product-actions.
 
+Desk state follows the site's limits. `DeskClient.list` follows the `next` cursor (`after=`) page by page, at most 50 pages. Keys over 1,024 characters (long URLs) are stored under their SHA-256. A value over 256 KiB is not sent: event snapshots first drop older source versions (at most three are kept per source) and cut long texts; anything still too large, or refused with HTTP 413, skips only that event or cache entry.
+
 On 2026-12-05 the coordinator verified product-actions SiteClient, DeskClient, Budget and assemble_story against the real marine_radar_blog local Worker (`wrangler dev`, both migrations on fresh local D1). All checks passed: one-source Developing POST returned 201 and server publishedAt; the index returned status/eventId; dry PATCH returned the would-be story without mutation; live confirmation PATCH added sources; same-event source reuse returned 201 and other-event reuse returned 409 duplicate-source; disputed/correctedBy PATCH succeeded; live and dry desk put/get/delete were isolated; double settlement applied the delta of 400 only once; over-cap reservation was refused. Pending-correction recovery itself was exercised only against fakes.
 
 Post-merge fast/full production previews still need verification. Add signal credentials and the production ship origin through Infisical, then verify blocked official feeds and recorded ship tracks. The current AIS fixtures are synthetic.

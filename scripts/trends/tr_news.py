@@ -11,6 +11,7 @@ from tr_links import WRAPPER_HOSTS, resolve_redirects
 
 TIMEOUT = 30
 RETRIES = 2
+CACHE_LEADS = 100  # leads cached per targeted query; keeps each desk value far below its size limit
 BACKOFF = 0.4
 WINDOW_HOURS = 48
 GIVE_UP_AFTER = 2  # consecutive failed topics before a provider is skipped
@@ -279,7 +280,7 @@ def targeted_search(session, queries, now, keys, desk, active=False):
     import hashlib
     from dataclasses import asdict
     from tr_budget import TARGETED_PER_RUN
-    from tr_desk import iso
+    from tr_desk import DeskValueTooLarge, iso
     leads, failed, pending, seen = [], [], [], set()
     queued = {entry['key']: entry['value'] for entry in desk.list('search_queue')}
     cache_values = {}
@@ -321,7 +322,10 @@ def targeted_search(session, queries, now, keys, desk, active=False):
         failed.extend(errors)
         if not errors:
             expiry = now + (timedelta(minutes=30) if item['active'] else timedelta(hours=6))
-            desk.put('cache', key, [asdict(lead) for lead in found], expires_at=iso(expiry))
+            try:
+                desk.put('cache', key, [asdict(lead) for lead in found][:CACHE_LEADS], expires_at=iso(expiry))
+            except DeskValueTooLarge:
+                pass  # an oversized result is used this run but not cached
         desk.delete('search_queue', key)
         leads.extend(found)
     return leads, list(dict.fromkeys(failed))

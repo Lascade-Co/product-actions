@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from tr_writer import registrable_domain
 
 MAX_LEADS = 150
+MAX_VERSIONS = 3  # earlier versions kept per source; agreement reads the latest, gates read these
 LEAD_CHARS = 300
 AGREEMENT_CHARS = 8000
 
@@ -343,6 +344,7 @@ def recheck_sources(event, fetch, now):
         if changed:
             versions = previous.setdefault('versions', [])
             versions.append({k: v for k, v in previous.items() if k != 'versions'})
+            del versions[:-MAX_VERSIONS]
             leads.append(SimpleNamespace(url=current['url'], title=event.get('title', 'Source correction'),
                          outlet=previous.get('outlet', ''), date=now.date().isoformat(), provider='recheck', topic='',
                          published_at=current['modified'] or current['published'], updated=_iso(now),
@@ -352,6 +354,35 @@ def recheck_sources(event, fetch, now):
     leads = list({lead.url: lead for lead in leads}.values())
     out['pending_leads'] = [vars(lead) for lead in leads]
     return out, leads
+
+
+def bound_event(event, limit):
+    """A copy of an event snapshot that fits `limit` bytes of JSON: older source versions go first, then
+    long texts are cut. Current source URLs, hashes and identities are kept."""
+    out = copy.deepcopy(event)
+    size = lambda: len(json.dumps(out, ensure_ascii=False, default=str).encode())
+    def texts(chars):
+        for source in out.get('sources', []):
+            for row in [source, *source.get('versions', [])]:
+                if isinstance(row.get('text'), str):
+                    row['text'] = row['text'][:chars]
+        for row in out.get('leads', []):
+            if isinstance(row, dict) and isinstance(row.get('summary'), str):
+                row['summary'] = row['summary'][:min(chars, 300)]
+        verdict = out.get('agreement_verdict')
+        if isinstance(verdict, dict):
+            for row in verdict.get('earlier_versions', []):
+                if isinstance(row, dict) and isinstance(row.get('text'), str):
+                    row['text'] = row['text'][:chars]
+        if isinstance(out.get('published_claims'), str):
+            out['published_claims'] = out['published_claims'][:chars * 4]
+    steps = [lambda: [s.__setitem__('versions', s.get('versions', [])[-1:]) for s in out.get('sources', [])],
+             lambda: texts(3000), lambda: texts(1000), lambda: texts(300)]
+    for step in steps:
+        if size() <= limit:
+            break
+        step()
+    return out
 
 
 def queue_correction(desk, event, draft, original_slug, now):

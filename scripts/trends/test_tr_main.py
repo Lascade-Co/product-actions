@@ -1213,3 +1213,20 @@ def test_publication_rule_rejection_is_recorded_and_not_rejudged(world):
     event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
     assert event["rejected"]["reason"].startswith("publication rule:")
     assert event["needs_publish"] is False
+
+
+def test_desk_value_refused_as_too_large_skips_only_that_event(world):
+    from tr_testkit import Resp as R
+    class Refuses(FakeSite):
+        def request(self, method, url, **kw):
+            if method == 'PUT' and '/api/trends/desk' in url:
+                body = json.loads(kw['data'])
+                if body['ns'] == 'event' and LEADS[0].url in body['value'].get('lead_urls', []):
+                    self.calls.append((method, url, kw))
+                    return R(413)
+            return super().request(method, url, **kw)
+    site = Refuses()
+    assert world['run'](site, gen([EVENT_A, EVENT_B]), argv=['--live']) == 0
+    live = [json.loads(c[2]['data']) for c in site.posts('/api/trends/stories') if 'dry=1' not in c[1]]
+    assert [b['title'] for b in live] == [DRAFT_B['title']]
+    assert 'desk state too large to save' in world['sent'][0][2]

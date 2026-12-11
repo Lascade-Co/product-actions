@@ -28,7 +28,7 @@ from tr_gates import check_confirmation_sources, check_story
 from tr_links import WRAPPER_HOSTS, check_url
 from tr_news import find_news, strip_tracking
 from tr_report import Report, measures, summary_due
-from tr_desk import DeskClient
+from tr_desk import DeskClient, DeskValueTooLarge
 from tr_events import (group_events, agreement, publication_rule, persist_event, source_snapshot,
                        recheck_sources, queue_correction, resume_pending, PublicationDeferred)
 from types import SimpleNamespace
@@ -648,7 +648,11 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
     rechecked = []
     for row in desk.list("event"):
         event, changed = recheck_sources(row["value"], lambda u: check_url(metered, u, source=True), now)
-        desk.put("event", row["key"], event, expires_at=row.get("expiresAt"))
+        try:
+            desk.put("event", row["key"], event, expires_at=row.get("expiresAt"))
+        except DeskValueTooLarge:
+            report.skip(event.get("title", "event"), "desk state too large to save")
+            continue
         open_events.append(event)
         rechecked.extend(changed)
     try:
@@ -678,159 +682,164 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
         _remember_rejections(desk, rejected, now)
         paused = False  # a daily Claude limit for per-event work was reached this run
         for ev in events:
-            # Recovery owns the stored payload until publication and correction linking finish.
-            # Re-check here because an earlier event in this run may have queued a job.
-            if any(row['value']['event_id'] == ev['event_id'] for row in desk.list('pending')):
-                continue
-            if ev['importance'] < 3:
-                continue
-            # Index identities survive desk expiry; re-fetch prior URLs as retained incident evidence.
-            if not ev.get("sources"):
-                ev["sources"] = []
-                for url in ev.get("prior_source_urls", [])[:6]:
-                    retained_source = check_url(metered, url, source=True)
-                    if retained_source.ok:
-                        ev["sources"].append(source_snapshot(retained_source, retained_source.site_name, now))
-            # Reuse retained verified source evidence when the new lead is a second source.
-            for old in ev.get("sources", []):
-                if old["url"] not in by_url:
-                    lead = SimpleNamespace(url=old["url"], title=ev.get("title", ""), outlet=old.get("outlet", ""),
-                                           date=old.get("modified") or old.get("published"))
-                    result = check_url(metered, lead.url, source=True)
-                    if result.ok:
-                        by_url[lead.url] = (lead, result)
-            event_leads = [l for l, _ in gated if l.url in ev["lead_urls"]]
-            if ev.get("rejected"):
-                # Re-open only for a lead/source the rejection was not judged on, or a changed page.
-                judged = ev["rejected"].get("judged") or {}
-                fresh = [l for l in event_leads if l.url in ev["new_lead_urls"] and
-                         (l.url not in judged or judged[l.url] != getattr(l, "source_hash", None))]
-                if not fresh:
-                    _mark_seen_rejected(desk, ev, [l for l in event_leads if l.url in ev["new_lead_urls"]],
-                                        ev["rejected"]["reason"], now)
-                    continue
-                ev.pop("rejected")
-            ev["needs_publish"] = True
-            ev["leads"] = [vars(l) for l in event_leads]
-            ev["earlier_sources"] = [v for src in ev.get("sources", []) for v in [src, *src.get("versions", [])]]
-            for lead, result in gated:
-                if lead.url not in ev["new_lead_urls"]:
-                    continue
-                benchmark = _host(lead.url).removeprefix("www.") in (
-                    "ukmto.org", "icc-ccs.org", "gcaptain.com", "splash247.com")
-                from tr_report import _timestamp
-                previous_measure = desk.get("benchmark", lead.url, {})
-                dates = [v for v in (previous_measure.get("published_at"),
-                         getattr(lead, "published_at", None)) if _timestamp(v)]
-                first_report = min(dates, key=_timestamp) if dates else None
-                desk.put("benchmark", lead.url, {**previous_measure, "event_id":ev["event_id"],
-                         "benchmark":previous_measure.get("benchmark", benchmark),
-                         "importance":previous_measure.get("importance", ev["importance"]), "published_at":first_report},
-                         expires_at=iso_z(now+timedelta(days=7)))
-            # JSON desk snapshots contain only data, never LinkResult instances.
-            saved = {k:v for k,v in ev.items() if k != "earlier_sources"}
-            persist_event(desk, saved, leads, now)
-            pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
-            if stale_event(ev["development_date"], now):
-                _reject(desk, report, ev, "stale development", _judged(pairs), event_leads, now)
-                continue
-            if paused:
-                continue  # persisted and still queued; it is processed once the limit resets
-            sources = [r for _, r in pairs]
-            for lead, result in pairs:
-                result.outlet = _outlet(lead, result.final_url, result.site_name)
-                if getattr(lead, "provider", "") == "recheck":
-                    result.development_date = lead.development_date
-            # Keep current labels and historical versions for the agreement prompt.
-            retained = {src["url"]:src for src in ev.get("sources", [])}
-            ev["sources"] = [{**source_snapshot(r, r.outlet, now),
-                              "versions":retained.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]
-            prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
-            if prior and (ev.get("index_reconciled") or not any(e.get("event_id") == ev["event_id"] and e.get("published_claims") for e in open_events)):
-                ev["published_claims"] = site.story_text(prior["slug"]) or ev.get("published_claims", "")
-            from tr_feeds import is_official_url
-            authorities = json.loads((ROOT / "data/trends_feeds.json").read_text())
-            ev["official_urls"] = [u for r in sources if is_official_url(r.final_url or r.url, authorities)
-                                   for u in (r.url, r.final_url) if u]
             try:
-                verdict = agreement(ev, sources, generate=generate)
-            except DailyLimitError as error:
-                daily_limit_reached(desk, report, error.task, now)
-                paused = True
-                continue
-            except (ClaudeError, ValueError) as error:
-                # The event stays queued and is checked again next run.
-                report.skip(ev.get("title", "event"), f"agreement: {_why(error)}")
-                continue
-            ev["agreement_verdict"] = verdict
-            prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
-            # A disagreement changes the published story only through its correcting follow-up: Run.event
-            # queues that follow-up after every gate, and recovery PATCHes disputed + correctedBy together
-            # once it is published. A disagreement that publishes nothing changes nothing.
-            status = publication_rule(ev, sources, verdict)
-            if status is None:
-                reason = ("publication rule: conflicting reports need two sources or a same-source correction"
-                          if not verdict["agrees"] else "publication rule: no publishable sources")
-                _reject(desk, report, ev, reason, _judged(pairs), event_leads, now)
-                continue
-            ev["status"] = status
-            ev["correction"] = not verdict["agrees"] and verdict.get("same_source_correction", False)
-            ev["disputed"] = not verdict["agrees"] and len(sources) >= 2
-            if prior and verdict["agrees"] and status == "confirmed" and prior.get("status") == "developing":
-                # Upgrade in place only after the sources pass the source gate (agreement already agrees).
-                blocked = check_confirmation_sources(
-                    sources, index=run.index, event_id=ev["event_id"],
-                    development_date=ev.get("development_date") or ev["event_date"], now=now,
-                    official_urls=ev["official_urls"], verdict=verdict,
-                    lead_dates=[getattr(lead, "date", None) for lead, _ in pairs],
-                    retained_urls=prior.get("sourceUrls") or [])
-                if blocked:
-                    report.skip(ev.get("title", "event"), f"confirmation not applied: {blocked}")
-                elif not report.dry:
-                    site.patch(prior["slug"], {"status":"confirmed", "addSources":[
-                        {"url":r.final_url or r.url,"outlet":r.outlet} for r in sources]})
-                if not blocked and not verdict.get("new_facts"):
-                    ev["published_slug"] = prior["slug"]
+                # Recovery owns the stored payload until publication and correction linking finish.
+                # Re-check here because an earlier event in this run may have queued a job.
+                if any(row['value']['event_id'] == ev['event_id'] for row in desk.list('pending')):
+                    continue
+                if ev['importance'] < 3:
+                    continue
+                # Index identities survive desk expiry; re-fetch prior URLs as retained incident evidence.
+                if not ev.get("sources"):
+                    ev["sources"] = []
+                    for url in ev.get("prior_source_urls", [])[:6]:
+                        retained_source = check_url(metered, url, source=True)
+                        if retained_source.ok:
+                            ev["sources"].append(source_snapshot(retained_source, retained_source.site_name, now))
+                # Reuse retained verified source evidence when the new lead is a second source.
+                for old in ev.get("sources", []):
+                    if old["url"] not in by_url:
+                        lead = SimpleNamespace(url=old["url"], title=ev.get("title", ""), outlet=old.get("outlet", ""),
+                                               date=old.get("modified") or old.get("published"))
+                        result = check_url(metered, lead.url, source=True)
+                        if result.ok:
+                            by_url[lead.url] = (lead, result)
+                event_leads = [l for l, _ in gated if l.url in ev["lead_urls"]]
+                if ev.get("rejected"):
+                    # Re-open only for a lead/source the rejection was not judged on, or a changed page.
+                    judged = ev["rejected"].get("judged") or {}
+                    fresh = [l for l in event_leads if l.url in ev["new_lead_urls"] and
+                             (l.url not in judged or judged[l.url] != getattr(l, "source_hash", None))]
+                    if not fresh:
+                        _mark_seen_rejected(desk, ev, [l for l in event_leads if l.url in ev["new_lead_urls"]],
+                                            ev["rejected"]["reason"], now)
+                        continue
+                    ev.pop("rejected")
+                ev["needs_publish"] = True
+                ev["leads"] = [vars(l) for l in event_leads]
+                ev["earlier_sources"] = [v for src in ev.get("sources", []) for v in [src, *src.get("versions", [])]]
+                for lead, result in gated:
+                    if lead.url not in ev["new_lead_urls"]:
+                        continue
+                    benchmark = _host(lead.url).removeprefix("www.") in (
+                        "ukmto.org", "icc-ccs.org", "gcaptain.com", "splash247.com")
+                    from tr_report import _timestamp
+                    previous_measure = desk.get("benchmark", lead.url, {})
+                    dates = [v for v in (previous_measure.get("published_at"),
+                             getattr(lead, "published_at", None)) if _timestamp(v)]
+                    first_report = min(dates, key=_timestamp) if dates else None
+                    desk.put("benchmark", lead.url, {**previous_measure, "event_id":ev["event_id"],
+                             "benchmark":previous_measure.get("benchmark", benchmark),
+                             "importance":previous_measure.get("importance", ev["importance"]), "published_at":first_report},
+                             expires_at=iso_z(now+timedelta(days=7)))
+                # JSON desk snapshots contain only data, never LinkResult instances.
+                saved = {k:v for k,v in ev.items() if k != "earlier_sources"}
+                persist_event(desk, saved, leads, now)
+                pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
+                if stale_event(ev["development_date"], now):
+                    _reject(desk, report, ev, "stale development", _judged(pairs), event_leads, now)
+                    continue
+                if paused:
+                    continue  # persisted and still queued; it is processed once the limit resets
+                sources = [r for _, r in pairs]
+                for lead, result in pairs:
+                    result.outlet = _outlet(lead, result.final_url, result.site_name)
+                    if getattr(lead, "provider", "") == "recheck":
+                        result.development_date = lead.development_date
+                # Keep current labels and historical versions for the agreement prompt.
+                retained = {src["url"]:src for src in ev.get("sources", [])}
+                ev["sources"] = [{**source_snapshot(r, r.outlet, now),
+                                  "versions":retained.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]
+                prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
+                if prior and (ev.get("index_reconciled") or not any(e.get("event_id") == ev["event_id"] and e.get("published_claims") for e in open_events)):
+                    ev["published_claims"] = site.story_text(prior["slug"]) or ev.get("published_claims", "")
+                from tr_feeds import is_official_url
+                authorities = json.loads((ROOT / "data/trends_feeds.json").read_text())
+                ev["official_urls"] = [u for r in sources if is_official_url(r.final_url or r.url, authorities)
+                                       for u in (r.url, r.final_url) if u]
+                try:
+                    verdict = agreement(ev, sources, generate=generate)
+                except DailyLimitError as error:
+                    daily_limit_reached(desk, report, error.task, now)
+                    paused = True
+                    continue
+                except (ClaudeError, ValueError) as error:
+                    # The event stays queued and is checked again next run.
+                    report.skip(ev.get("title", "event"), f"agreement: {_why(error)}")
+                    continue
+                ev["agreement_verdict"] = verdict
+                prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
+                # A disagreement changes the published story only through its correcting follow-up: Run.event
+                # queues that follow-up after every gate, and recovery PATCHes disputed + correctedBy together
+                # once it is published. A disagreement that publishes nothing changes nothing.
+                status = publication_rule(ev, sources, verdict)
+                if status is None:
+                    reason = ("publication rule: conflicting reports need two sources or a same-source correction"
+                              if not verdict["agrees"] else "publication rule: no publishable sources")
+                    _reject(desk, report, ev, reason, _judged(pairs), event_leads, now)
+                    continue
+                ev["status"] = status
+                ev["correction"] = not verdict["agrees"] and verdict.get("same_source_correction", False)
+                ev["disputed"] = not verdict["agrees"] and len(sources) >= 2
+                if prior and verdict["agrees"] and status == "confirmed" and prior.get("status") == "developing":
+                    # Upgrade in place only after the sources pass the source gate (agreement already agrees).
+                    blocked = check_confirmation_sources(
+                        sources, index=run.index, event_id=ev["event_id"],
+                        development_date=ev.get("development_date") or ev["event_date"], now=now,
+                        official_urls=ev["official_urls"], verdict=verdict,
+                        lead_dates=[getattr(lead, "date", None) for lead, _ in pairs],
+                        retained_urls=prior.get("sourceUrls") or [])
+                    if blocked:
+                        report.skip(ev.get("title", "event"), f"confirmation not applied: {blocked}")
+                    elif not report.dry:
+                        site.patch(prior["slug"], {"status":"confirmed", "addSources":[
+                            {"url":r.final_url or r.url,"outlet":r.outlet} for r in sources]})
+                    if not blocked and not verdict.get("new_facts"):
+                        ev["published_slug"] = prior["slug"]
+                        ev["needs_publish"], ev["pending_leads"] = False, []
+                        desk.put("event", ev["event_id"], {k:v for k,v in ev.items() if k != "earlier_sources"},
+                                 expires_at=iso_z(now+timedelta(days=7)))
+                        continue
+                if prior and verdict["agrees"] and not verdict.get("new_facts"):
                     ev["needs_publish"], ev["pending_leads"] = False, []
                     desk.put("event", ev["event_id"], {k:v for k,v in ev.items() if k != "earlier_sources"},
                              expires_at=iso_z(now+timedelta(days=7)))
                     continue
-            if prior and verdict["agrees"] and not verdict.get("new_facts"):
-                ev["needs_publish"], ev["pending_leads"] = False, []
-                desk.put("event", ev["event_id"], {k:v for k,v in ev.items() if k != "earlier_sources"},
-                         expires_at=iso_z(now+timedelta(days=7)))
+                if daily_count(run.index, now) >= 20 or len(report.published) >= max_stories:
+                    break
+                try:
+                    story = run.event(ev, by_url)
+                except DailyLimitError as error:
+                    # Writing or the claim check is used up today; this and later events stay queued.
+                    daily_limit_reached(desk, report, error.task, now)
+                    paused = True
+                    continue
+                except ClaudeError as error:
+                    report.skip(ev.get("title", "event"), f"Claude: {_why(error)}")
+                    continue
+                except (BudgetError, SiteError):
+                    raise
+                except Exception as error:
+                    report.fail(ev.get("title", "event"), "internal error: " + type(error).__name__)
+                    continue
+                if not story and run.rejection:
+                    # Run.event already reported the skip; remember the verdict so it is not re-judged every run.
+                    _reject(desk, report, ev, run.rejection, _judged(pairs), event_leads, now, skip=False)
+                    continue
+                if story:
+                    ev["needs_publish"], ev["pending_leads"] = False, []
+                    ev.update(event_date=story["eventDate"], published_slug=story["slug"], published_at=story.get("publishedAt") or iso_z(now), published_claims=" ".join([story["summary"], story["contentHtml"]]))
+                    old_sources = {src["url"]:src for src in ev.get("sources", [])}
+                    ev["sources"] = [{**source_snapshot(r, r.outlet, now),
+                                      "versions":old_sources.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]
+                    ev.pop("earlier_sources", None)
+                    desk.put("event", ev["event_id"], ev, expires_at=iso_z(now+timedelta(days=7)))
+                    desk.put("slugmap", ev["event_id"], [r["slug"] for r in run.index if r.get("eventId") == ev["event_id"]],
+                             expires_at=iso_z(now+timedelta(days=30)))
+            except DeskValueTooLarge:
+                # One oversized desk value skips this event; it is not an infrastructure failure.
+                report.skip(ev.get("title", "event"), "desk state too large to save")
                 continue
-            if daily_count(run.index, now) >= 20 or len(report.published) >= max_stories:
-                break
-            try:
-                story = run.event(ev, by_url)
-            except DailyLimitError as error:
-                # Writing or the claim check is used up today; this and later events stay queued.
-                daily_limit_reached(desk, report, error.task, now)
-                paused = True
-                continue
-            except ClaudeError as error:
-                report.skip(ev.get("title", "event"), f"Claude: {_why(error)}")
-                continue
-            except (BudgetError, SiteError):
-                raise
-            except Exception as error:
-                report.fail(ev.get("title", "event"), "internal error: " + type(error).__name__)
-                continue
-            if not story and run.rejection:
-                # Run.event already reported the skip; remember the verdict so it is not re-judged every run.
-                _reject(desk, report, ev, run.rejection, _judged(pairs), event_leads, now, skip=False)
-                continue
-            if story:
-                ev["needs_publish"], ev["pending_leads"] = False, []
-                ev.update(event_date=story["eventDate"], published_slug=story["slug"], published_at=story.get("publishedAt") or iso_z(now), published_claims=" ".join([story["summary"], story["contentHtml"]]))
-                old_sources = {src["url"]:src for src in ev.get("sources", [])}
-                ev["sources"] = [{**source_snapshot(r, r.outlet, now),
-                                  "versions":old_sources.get(r.final_url or r.url, {}).get("versions", [])} for r in sources]
-                ev.pop("earlier_sources", None)
-                desk.put("event", ev["event_id"], ev, expires_at=iso_z(now+timedelta(days=7)))
-                desk.put("slugmap", ev["event_id"], [r["slug"] for r in run.index if r.get("eventId") == ev["event_id"]],
-                         expires_at=iso_z(now+timedelta(days=30)))
     except BudgetError:
         day = now.date().isoformat()
         if not desk.get("alerts", "budget:"+day):

@@ -418,3 +418,12 @@ def test_refusal_is_checked_before_content_and_names_its_category():
         ClaudeClient(metered, 'fixture').generate_json('agree', task='agreement')
     assert error.value.reason == 'refusal:cyber'
     assert len([call for call in ledger.calls if '/settle' in call[1]]) == 1
+
+
+def test_settlement_refused_by_the_server_cap_fails_closed():
+    from tr_budget import BudgetError
+    budget, _, ledger, _ = setup({'/reserve': Resp(payload={'ok': True}), '/settle': Resp(409, payload={'ok': False})})
+    reservation = budget.reserve(1000)
+    with pytest.raises(BudgetError, match='cap'):
+        budget.settle(reservation, 5000)
+    assert reservation.settled is False
