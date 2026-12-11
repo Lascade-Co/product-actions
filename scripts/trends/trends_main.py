@@ -53,6 +53,9 @@ CARD_W, CARD_H = 1280, 720
 # Dry-publish statuses that judge the story itself: validation 400, duplicate slug/source 409, unknown
 # correctedBy 422. Other statuses (401, 403, 408, 429, ...) are not verdicts on the event.
 SITE_GATE_STATUSES = (400, 409, 422)
+# Failed Claude attempts (unusable reply, refusal, HTTP or token-count error) allowed on one judged
+# source set before the event is parked like a gate rejection.
+CLAUDE_ATTEMPTS = 3
 MALFORMED_REPLY = ("invalid-json", "incomplete-response", "empty-response", "refusal")
 
 
@@ -288,6 +291,8 @@ class Run:
         return related, texts
 
     def event(self, ev, by_url):
+        self.rejection = None  # set when a gate (not a transport or site failure) rejects the event
+        self.claude_failure = None  # set when the writer or claim check got no usable Claude reply
         pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
         sources = [res for _, res in pairs]
         outlets, news = {}, []
@@ -308,7 +313,6 @@ class Run:
                     agreement_verdict=verdict, earlier_sources=ev.get("earlier_sources", []),
                     new_development=ev.get("new_development"))
         self.write_attempts = 0
-        self.rejection = None  # set when a gate (not a transport or site failure) rejects the event
         draft = self.draft(ev, sources, related, outlets, label)
         if draft is None:
             return
@@ -427,12 +431,14 @@ class Run:
             return draft
         except ValueError as e:
             self.report.skip(label, f"writer: {e}")
+            self.claude_failure = f"writer: {e}"
         except DailyLimitError:
             raise
         except ClaudeError as e:
             what = "Claude reply unusable" if e.reason.startswith(MALFORMED_REPLY) else "Claude error"
             print(f"[trends] skipped '{label}': {what} ({e.reason})")
             self.report.skip(label, f"writer: {what} ({e.reason})")
+            self.claude_failure = f"writer: {what} ({e.reason})"
         return None
 
     def preflight(self, clean, story_ev, news):
@@ -528,11 +534,28 @@ def _reject(desk, report, ev, reason, judged, leads, now, *, skip=True):
     re-opens only when a lead or source not in `judged` (or with a changed page) arrives."""
     if skip:
         report.skip(ev.get("title", "event"), reason)
+    ev.pop("claude_attempts", None)
     ev.update(needs_publish=False, pending_leads=[],
               rejected={"reason": reason[:300], "at": iso_z(now), "judged": judged})
     desk.put("event", ev["event_id"], {k: v for k, v in ev.items() if k != "earlier_sources"},
              expires_at=iso_z(now + timedelta(days=7)))
     _mark_seen_rejected(desk, ev, leads, reason[:300], now)
+
+
+def _claude_failed(desk, report, ev, reason, judged, leads, now):
+    """Count a failed Claude attempt on this judged source set (a new set restarts the count). After
+    CLAUDE_ATTEMPTS the event is parked like a gate rejection, so it re-opens only on a new lead or page."""
+    attempts = ev.get("claude_attempts") or {}
+    if attempts.get("judged") != judged:
+        attempts = {"count": 0, "judged": judged}
+    attempts.update(count=attempts["count"] + 1, reason=reason[:300])
+    if attempts["count"] >= CLAUDE_ATTEMPTS:
+        ev.pop("claude_attempts", None)
+        _reject(desk, report, ev, f"claude: {reason}", judged, leads, now, skip=False)
+        return
+    ev["claude_attempts"] = attempts
+    desk.put("event", ev["event_id"], {k: v for k, v in ev.items() if k != "earlier_sources"},
+             expires_at=iso_z(now + timedelta(days=7)))
 
 
 def _remember_rejections(desk, rejected, now):
@@ -767,8 +790,9 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                     paused = True
                     continue
                 except (ClaudeError, ValueError) as error:
-                    # The event stays queued and is checked again next run.
+                    # The event stays queued and is checked again next run, up to CLAUDE_ATTEMPTS times.
                     report.skip(ev.get("title", "event"), f"agreement: {_why(error)}")
+                    _claude_failed(desk, report, ev, f"agreement: {_why(error)}", _judged(pairs), event_leads, now)
                     continue
                 ev["agreement_verdict"] = verdict
                 prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
@@ -819,6 +843,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                     continue
                 except ClaudeError as error:
                     report.skip(ev.get("title", "event"), f"Claude: {_why(error)}")
+                    _claude_failed(desk, report, ev, f"Claude: {_why(error)}", _judged(pairs), event_leads, now)
                     continue
                 except (BudgetError, SiteError):
                     raise
@@ -829,7 +854,11 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                     # Run.event already reported the skip; remember the verdict so it is not re-judged every run.
                     _reject(desk, report, ev, run.rejection, _judged(pairs), event_leads, now, skip=False)
                     continue
+                if not story and run.claude_failure:
+                    _claude_failed(desk, report, ev, run.claude_failure, _judged(pairs), event_leads, now)
+                    continue
                 if story:
+                    ev.pop("claude_attempts", None)
                     ev["needs_publish"], ev["pending_leads"] = False, []
                     ev.update(event_date=story["eventDate"], published_slug=story["slug"], published_at=story.get("publishedAt") or iso_z(now), published_claims=" ".join([story["summary"], story["contentHtml"]]))
                     old_sources = {src["url"]:src for src in ev.get("sources", [])}

@@ -1240,3 +1240,64 @@ def test_only_site_gate_statuses_reject_an_event(world, status, rejected):
     event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
     assert ("rejected" in event) is rejected
     assert event["needs_publish"] is (not rejected)
+
+
+def test_event_with_repeatedly_unusable_writer_replies_is_parked_until_a_new_lead(world):
+    writes = []
+    def generate_for(events):
+        inner = gen(events)
+        def generate(prompt):
+            if prompt.startswith("You write"):
+                writes.append(prompt)
+                raise ClaudeError("invalid-json")
+            return inner(prompt)
+        return generate
+    site = FakeSite()
+    for run in range(5):
+        assert world["run"](site, generate_for([EVENT_A]), argv=["--live"]) == 0
+        event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
+        if run < 2:
+            assert event["needs_publish"] is True and event["claude_attempts"]["count"] == run + 1
+    assert len(writes) == 3, "three failed attempts on the same sources, then parked"
+    assert event["needs_publish"] is False and "claude_attempts" not in event
+    assert event["rejected"]["reason"] == "claude: writer: Claude reply unusable (invalid-json)"
+    assert set(event["rejected"]["judged"]) == {LEADS[0].url, LEADS[1].url}
+    # A genuinely new source re-opens it, with a fresh attempt count.
+    new = lead("https://www.bbc.com/news/talara", "bbc.com", "Talara seized")
+    TEXTS[new.url] = TEXT_A
+    try:
+        world["leads"] = [*LEADS, new]
+        reopened = {"lead_ids": [1], "event_id": event["event_id"], "event_date": "2026-12-03",
+                    "follow_up_of": None, "why": "seizure"}
+        assert world["run"](site, generate_for([reopened]), argv=["--live"]) == 0
+    finally:
+        del TEXTS[new.url]
+    assert len(writes) == 4
+    event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
+    assert "rejected" not in event and event["claude_attempts"]["count"] == 1
+
+
+def test_claude_attempt_count_restarts_when_the_judged_sources_change(world, monkeypatch):
+    calls = []
+    def failing(event, sources, generate=None):
+        calls.append(1)
+        raise ClaudeError("overloaded")
+    monkeypatch.setattr(trends_main, "agreement", failing)
+    site = FakeSite()
+    for _ in range(2):
+        assert world["run"](site, gen([EVENT_A]), argv=["--live"]) == 0
+    event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
+    assert event["claude_attempts"]["count"] == 2
+    # A changed page is a new judged set: the count starts again instead of parking the event.
+    original = trends_main.check_url
+    def changed(session, url, source=True):
+        result = original(session, url, source=source)
+        if url == LEADS[0].url:
+            result.text += " Updated: the crew are reported safe."
+        return result
+    monkeypatch.setattr(trends_main, "check_url", changed)
+    assert world["run"](site, gen([EVENT_A]), argv=["--live"]) == 0
+    event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
+    assert "rejected" not in event and event["needs_publish"] is True
+    assert event["claude_attempts"]["count"] == 1
+    assert len(calls) == 3
