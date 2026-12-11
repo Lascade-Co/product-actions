@@ -1152,3 +1152,64 @@ def test_daily_grouping_limit_skips_grouping_without_marking_leads_seen(world):
     assert world['run'](site, generate, argv=['--live']) == 0
     assert not [key for key in site.desk if key[0] in ('seen', 'event')]
     assert 'Daily Claude limit reached for grouping' in world['sent'][0][2]
+
+
+def test_rejected_event_is_not_regrouped_or_rewritten_on_unchanged_runs(world):
+    # The reviewer's regression: an unchanged event that a gate rejected must not cost grouping and
+    # Sonnet writing on every run.
+    bad = dict(DRAFT_A, paragraphs=["gCaptain reports 99 crew were detained."])
+    site = FakeSite()
+    prompts = []
+    for _ in range(4):
+        assert world["run"](site, gen([EVENT_A], drafts=(bad, DRAFT_B), seen=prompts), argv=["--live"]) == 0
+    assert len([p for p in prompts if p.startswith("You choose")]) == 1
+    assert len(_writes(prompts)) == 1
+    event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
+    assert event["needs_publish"] is False
+    assert event["rejected"]["reason"].startswith("facts: number not in any source: 99")
+    assert set(event["rejected"]["judged"]) == {LEADS[0].url, LEADS[1].url}
+    assert all(row["value"].get("reason") for (ns, _), row in site.desk.items() if ns == "seen")
+    assert "facts: number not in any source" in world["sent"][0][2]
+    assert "facts: number not in any source" not in world["sent"][-1][2]
+
+
+def test_rejected_event_reopens_for_a_genuinely_new_source(world):
+    bad = dict(DRAFT_A, paragraphs=["gCaptain reports 99 crew were detained."])
+    site = FakeSite()
+    prompts = []
+    assert world["run"](site, gen([EVENT_A], drafts=(bad, DRAFT_B), seen=prompts), argv=["--live"]) == 0
+    # The same leads again: nothing to do.
+    assert world["run"](site, gen([EVENT_A], seen=prompts), argv=["--live"]) == 0
+    assert len(_writes(prompts)) == 1
+    # A new outlet reports the same incident: grouping sees only the new lead and joins it to the event.
+    new = lead("https://www.bbc.com/news/talara", "bbc.com", "Talara seized")
+    TEXTS[new.url] = TEXT_A
+    try:
+        world["leads"] = [*LEADS, new]
+        event_id = next(row["value"]["event_id"] for (ns, _), row in site.desk.items() if ns == "event")
+        reopened = {"lead_ids": [1], "event_id": event_id, "event_date": "2026-12-03", "follow_up_of": None,
+                    "why": "seizure"}
+        assert world["run"](site, gen([reopened], seen=prompts), argv=["--live"]) == 0
+    finally:
+        del TEXTS[new.url]
+    choose = [p for p in prompts if p.startswith("You choose")]
+    assert len(choose) == 2 and "bbc.com" in choose[-1] and "reuters.com" not in choose[-1]
+    assert len(_writes(prompts)) == 2, "the new source re-opens the event for writing"
+    event = next(row["value"] for (ns, _), row in site.desk.items()
+                 if ns == "event" and new.url in row["value"]["lead_urls"])
+    assert "rejected" not in event
+
+
+def test_publication_rule_rejection_is_recorded_and_not_rejudged(world):
+    world["leads"] = LEADS[:1]
+    world["verdict"] = {"agrees": False, "new_facts": True, "sources": [
+        {"url": LEADS[0].url, "outlet": "gCaptain", "origin": "gCaptain"}]}
+    site = FakeSite()
+    prompts = []
+    for _ in range(3):
+        assert world["run"](site, gen([dict(EVENT_A, lead_ids=[1])], seen=prompts), argv=["--live"]) == 0
+    assert len([p for p in prompts if p.startswith("You choose")]) == 1
+    assert not _writes(prompts)
+    event = next(row["value"] for (ns, _), row in site.desk.items() if ns == "event")
+    assert event["rejected"]["reason"].startswith("publication rule:")
+    assert event["needs_publish"] is False

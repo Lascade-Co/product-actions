@@ -305,6 +305,7 @@ class Run:
                     agreement_verdict=verdict, earlier_sources=ev.get("earlier_sources", []),
                     new_development=ev.get("new_development"))
         self.write_attempts = 0
+        self.rejection = None  # set when a gate (not a transport or site failure) rejects the event
         draft = self.draft(ev, sources, related, outlets, label)
         if draft is None:
             return
@@ -325,6 +326,7 @@ class Run:
         if failures:
             print(f"[trends] skipped '{draft['title']}': {'; '.join(failures)}")
             self.report.skip(draft["title"], "; ".join(failures))
+            self.rejection = "; ".join(failures)
             return
         title = clean["title"]
         card = render_card(*card_inputs(clean, ev["event_date"]))
@@ -388,6 +390,7 @@ class Run:
         when = draft["event_date"]
         if ev.get("follow_up_of") and when != ev["event_date"]:
             self.report.skip(draft["title"], "writer changed retained incident date")
+            self.rejection = "writer changed retained incident date"
             return None, None
         if when != ev["event_date"]:
             print(f"[trends] event date {ev['event_date']} -> {when} (from the writer)")
@@ -395,6 +398,7 @@ class Run:
         if stale_event(development, self.now) or when > development:
             print(f"[trends] skipped '{draft['title']}': stale event ({when})")
             self.report.skip(draft["title"], f"stale event ({when})")
+            self.rejection = f"stale event ({when})"
             return None, None
         return {**ev, "event_date": when}, {**gate, "event_date": when, "development_date": development}
 
@@ -402,6 +406,7 @@ class Run:
         """The writer's draft, or None after reporting the skip (bad shape or an unusable Claude reply)."""
         if getattr(self, "write_attempts", 0) >= 2:
             self.report.skip(label, "writer retry limit")
+            self.rejection = "writer retry limit"
             return None
         self.write_attempts = getattr(self, "write_attempts", 0) + 1
         try:
@@ -412,6 +417,7 @@ class Run:
             if not verdict["supported"]:
                 if retry_note:
                     self.report.skip(label, "draft has unsupported claims after rewrite")
+                    self.rejection = "draft has unsupported claims after rewrite"
                     return None
                 return self.draft(ev, sources, related, outlets, label,
                                   retry_note="The factual claim check failed. Use only supported source claims and their attributions.")
@@ -443,6 +449,8 @@ class Run:
                 continue
             print(f"[trends] skipped '{clean['title']}': {_reason(status, data)}")
             self.report.skip(clean["title"], _reason(status, data))
+            if 400 <= status < 500:  # the site's own gates (duplicate source, validation); 5xx is retried
+                self.rejection = _reason(status, data)
             return None
         return None
 
@@ -487,6 +495,41 @@ def _processed_version(desk, lead, unfinished_events=()):
         return source_hash == seen['source_hash']
     return bool(timestamp(version) and timestamp(seen.get('updated')) and
                 timestamp(version) <= timestamp(seen['updated']))
+
+
+def _needs_work(event):
+    """Unpublished or queued work. A rejected event waits for a genuinely new lead or source version."""
+    if event.get("rejected"):
+        return False
+    return not event.get("published_slug") or event.get("needs_publish") or event.get("pending_leads")
+
+
+def _judged(pairs):
+    """{url: page hash} of the lead/source set an event was judged on."""
+    return {lead.url: getattr(lead, "source_hash", None) or getattr(result, "source_hash", None)
+            for lead, result in pairs}
+
+
+def _mark_seen_rejected(desk, ev, leads, reason, now):
+    """Seen rows with a reason: the same lead versions do not re-enter grouping."""
+    expires = iso_z(now + timedelta(days=7))
+    for lead in leads:
+        key, version = _lead_seen_version(lead)
+        desk.put("seen", key, {"updated": version, "first_seen": getattr(lead, "first_seen", None) or iso_z(now),
+                               "event_id": ev["event_id"], "reason": reason,
+                               "source_hash": getattr(lead, "source_hash", None)}, expires_at=expires)
+
+
+def _reject(desk, report, ev, reason, judged, leads, now, *, skip=True):
+    """Record why the event was not published and what it was judged on, and stop replaying it. It
+    re-opens only when a lead or source not in `judged` (or with a changed page) arrives."""
+    if skip:
+        report.skip(ev.get("title", "event"), reason)
+    ev.update(needs_publish=False, pending_leads=[],
+              rejected={"reason": reason[:300], "at": iso_z(now), "judged": judged})
+    desk.put("event", ev["event_id"], {k: v for k, v in ev.items() if k != "earlier_sources"},
+             expires_at=iso_z(now + timedelta(days=7)))
+    _mark_seen_rejected(desk, ev, leads, reason[:300], now)
 
 
 def _remember_rejections(desk, rejected, now):
@@ -612,12 +655,11 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
         leads = discover_leads(metered, desk, topics, keys, now, env, run.index, generate, report) + rechecked
         # Unpublished events survive provider outages and process death after the seen write.
         for ev in open_events:
-            if not ev.get("published_slug") or ev.get("needs_publish"):
+            if _needs_work(ev) and (not ev.get("published_slug") or ev.get("needs_publish")):
                 leads.extend(SimpleNamespace(**l) for l in ev.get("leads", []))
         unique = {l.url: l for l in leads}
         leads = list(unique.values())[:150]
-        unfinished = [event for event in open_events
-                      if not event.get('published_slug') or event.get('needs_publish') or event.get('pending_leads')]
+        unfinished = [event for event in open_events if _needs_work(event)]
         gated = [(lead, result) for lead, result in run.gated_leads(leads)
                  if not _processed_version(desk, lead, unfinished)]
         by_url = {lead.url: (lead, res) for lead, res in gated}
@@ -657,8 +699,19 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                     result = check_url(metered, lead.url, source=True)
                     if result.ok:
                         by_url[lead.url] = (lead, result)
+            event_leads = [l for l, _ in gated if l.url in ev["lead_urls"]]
+            if ev.get("rejected"):
+                # Re-open only for a lead/source the rejection was not judged on, or a changed page.
+                judged = ev["rejected"].get("judged") or {}
+                fresh = [l for l in event_leads if l.url in ev["new_lead_urls"] and
+                         (l.url not in judged or judged[l.url] != getattr(l, "source_hash", None))]
+                if not fresh:
+                    _mark_seen_rejected(desk, ev, [l for l in event_leads if l.url in ev["new_lead_urls"]],
+                                        ev["rejected"]["reason"], now)
+                    continue
+                ev.pop("rejected")
             ev["needs_publish"] = True
-            ev["leads"] = [vars(l) for l, _ in gated if l.url in ev["lead_urls"]]
+            ev["leads"] = [vars(l) for l in event_leads]
             ev["earlier_sources"] = [v for src in ev.get("sources", []) for v in [src, *src.get("versions", [])]]
             for lead, result in gated:
                 if lead.url not in ev["new_lead_urls"]:
@@ -677,12 +730,12 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             # JSON desk snapshots contain only data, never LinkResult instances.
             saved = {k:v for k,v in ev.items() if k != "earlier_sources"}
             persist_event(desk, saved, leads, now)
+            pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
             if stale_event(ev["development_date"], now):
-                report.skip(ev.get("title", "event"), "stale development")
+                _reject(desk, report, ev, "stale development", _judged(pairs), event_leads, now)
                 continue
             if paused:
                 continue  # persisted and still queued; it is processed once the limit resets
-            pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
             sources = [r for _, r in pairs]
             for lead, result in pairs:
                 result.outlet = _outlet(lead, result.final_url, result.site_name)
@@ -716,6 +769,9 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             # once it is published. A disagreement that publishes nothing changes nothing.
             status = publication_rule(ev, sources, verdict)
             if status is None:
+                reason = ("publication rule: conflicting reports need two sources or a same-source correction"
+                          if not verdict["agrees"] else "publication rule: no publishable sources")
+                _reject(desk, report, ev, reason, _judged(pairs), event_leads, now)
                 continue
             ev["status"] = status
             ev["correction"] = not verdict["agrees"] and verdict.get("same_source_correction", False)
@@ -760,6 +816,10 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 raise
             except Exception as error:
                 report.fail(ev.get("title", "event"), "internal error: " + type(error).__name__)
+                continue
+            if not story and run.rejection:
+                # Run.event already reported the skip; remember the verdict so it is not re-judged every run.
+                _reject(desk, report, ev, run.rejection, _judged(pairs), event_leads, now, skip=False)
                 continue
             if story:
                 ev["needs_publish"], ev["pending_leads"] = False, []
