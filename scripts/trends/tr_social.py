@@ -26,13 +26,14 @@ def _time(value):
         return None
 
 
-def discover(session, topics, now, key):
+def discover(session, topics, now, key, slot=None):
+    """`slot` is the sweep's scheduled time (default `now`); it picks the rotating topic."""
     if not key:
         return [], ['social: no key']
     topics = list(dict.fromkeys(topics))
     if not topics:
         return [], []
-    offset = int(now.timestamp()) // (SOCIAL_INTERVAL_HOURS * 3600) % len(topics)
+    offset = int((slot or now).timestamp()) // (SOCIAL_INTERVAL_HOURS * 3600) % len(topics)
     selected = [topics[(offset + i) % len(topics)][:200] for i in range(min(SOCIAL_TOPICS, len(topics)))]
     queries, failed = [], []
     for topic in selected:

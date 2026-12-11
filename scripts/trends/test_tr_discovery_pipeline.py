@@ -207,3 +207,31 @@ def test_targeted_query_rotation_is_persistent_and_isolated_in_dry_namespace(mon
     assert searches == ['first ship news', 'first ship news', 'second ship news']
     assert len([key for ns,key in site_http.desk if ns == 'lastrun' and key.startswith('search:')]) == 1
     assert len([key for ns,key in site_http.desk if ns == 'dry:lastrun' and key.startswith('search:')]) == 2
+
+
+def _sweeps(raw):
+    return len([c for c in raw.calls if 'generativelanguage' in c[1]]) // 3
+
+
+def test_late_sweep_followed_by_on_time_run_does_not_skip_a_cycle(monkeypatch):
+    session, raw, desk, generate, _, _ = environment(monkeypatch)
+    late = NOW + timedelta(minutes=20)
+    discover(session, desk, generate, late)
+    assert _sweeps(raw) == 1
+    # The next on-time dispatch is 5h40 after the late sweep: inside the 30-minute tolerance.
+    discover(session, desk, generate, NOW + timedelta(hours=6))
+    assert _sweeps(raw) == 2
+    # The recorded slot stays on the late schedule, so the sweep after that is not early.
+    assert desk.get('lastrun', 'sweep') == '2026-12-05T18:20:00Z'
+
+
+def test_on_time_half_hourly_runs_keep_the_sweep_at_one_per_six_hours(monkeypatch):
+    session, raw, desk, generate, _, _ = environment(monkeypatch)
+    times = [NOW + timedelta(minutes=30 * i) for i in range(72 * 2)]  # 72 hours of 30-minute dispatches
+    for when in times:
+        session.budget._clock = lambda when=when: when  # daily Claude counters follow the run's day
+        discover(session, desk, generate, when)
+    # First sweep at 0h, then each slot fires up to 30 minutes early (5h30, 11h30, ...) but the recorded
+    # slots stay six hours apart: ceil((72h + 30m) / 6h) = 13, not the 14 an unanchored tolerance gives.
+    assert _sweeps(raw) == 13
+    assert desk.get('lastrun', 'attempt:sweep') == '2026-12-08T12:00:00Z'

@@ -3,6 +3,10 @@ import json
 from datetime import datetime, timedelta, timezone
 from tr_site import SiteError, form_encode
 
+# Dispatches arrive every 30 minutes and GitHub's fallback schedule can run late; a stage whose interval
+# has nearly passed is treated as due rather than waiting a whole extra cycle.
+DUE_TOLERANCE = timedelta(minutes=30)
+
 
 def iso(value):
     return value.astimezone(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
@@ -50,9 +54,23 @@ class DeskClient:
         path = '/api/trends/desk?' + form_encode([('ns', self._ns(ns)), ('key', key)])
         return self._response(self.site._send('DELETE', path), 'desk delete')
 
-    def due(self, name, interval_hours, now):
+    def _last(self, name):
         last = self.get('lastrun', name)
-        return not last or now - datetime.fromisoformat(last.replace('Z', '+00:00')) >= timedelta(hours=interval_hours)
+        return datetime.fromisoformat(last.replace('Z', '+00:00')) if last else None
 
-    def mark_success(self, name, now):
-        self.put('lastrun', name, iso(now))
+    def due(self, name, interval_hours, now):
+        """Due once the interval has passed, less DUE_TOLERANCE, so dispatch jitter (a late run followed by
+        an on-time one) does not skip a whole cycle."""
+        last = self._last(name)
+        return not last or now - last >= timedelta(hours=interval_hours) - DUE_TOLERANCE
+
+    def mark_success(self, name, now, interval_hours=None):
+        """Record a run. With `interval_hours`, a run that came early within the tolerance records the
+        scheduled time (previous + interval), so the stage never runs more often than once per interval."""
+        stamp = now
+        if interval_hours is not None:
+            last = self._last(name)
+            if last and now < last + timedelta(hours=interval_hours):
+                stamp = last + timedelta(hours=interval_hours)
+        self.put('lastrun', name, iso(stamp))
+        return stamp

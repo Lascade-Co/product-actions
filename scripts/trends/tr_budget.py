@@ -313,13 +313,19 @@ def monthly_worst_case(scrape_credit_micros):
     account-specific overrides should be checked with their verified rate.
     """
     from tr_news import RETRIES
+    from tr_desk import DUE_TOLERANCE
     attempts = RETRIES + 1
-    result = {'days': 31, 'search_attempts': attempts}
+    # A six-hour stage may fire up to DUE_TOLERANCE early, but its recorded slots stay one interval apart,
+    # so a month holds at most ceil((month + tolerance) / interval) runs of it.
+    tolerance = DUE_TOLERANCE.total_seconds() / 60
+    sweeps = math.ceil((31 * 24 * 60 + tolerance) / (6 * 60))
+    socials = math.ceil((31 * 24 * 60 + tolerance) / (SOCIAL_INTERVAL_HOURS * 60))
+    result = {'days': 31, 'search_attempts': attempts, 'sweeps': sweeps}
     for task, (model, output, inputs, daily) in TASKS.items():
         ip, op = MODEL_PRICES[model]
         result[task + '_micros'] = 31 * daily * math.ceil(reserved_input_tokens(inputs) * ip + output * op)
-    result['sweep_micros'] = 31 * 4 * SWEEP_TOPICS * attempts * (GEMINI_RESERVE + scrape_credit_micros)
+    result['sweep_micros'] = sweeps * SWEEP_TOPICS * attempts * (GEMINI_RESERVE + scrape_credit_micros)
     result['targeted_micros'] = 31 * 96 * TARGETED_PER_RUN * attempts * scrape_credit_micros
-    result['social_micros'] = 31 * (24 // SOCIAL_INTERVAL_HOURS) * SOCIAL_TOPICS * 4 * attempts * scrape_credit_micros
+    result['social_micros'] = socials * SOCIAL_TOPICS * 4 * attempts * scrape_credit_micros
     result['total_micros'] = sum(value for key, value in result.items() if key.endswith('_micros'))
     return result

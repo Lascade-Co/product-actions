@@ -510,17 +510,18 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     # Success timestamps schedule normal work; attempt timestamps also bound failed paid work.
     topics = active_topics(topics, desk)
     if desk.due("expansion", 24, now) and desk.due("attempt:expansion", 24, now):
-        desk.mark_success("attempt:expansion", now)
+        desk.mark_success("attempt:expansion", now, 24)
         expand(desk, [r["value"] for r in open_rows], index, now, generate=generate)
-        desk.mark_success("expansion", now)
+        desk.mark_success("expansion", now, 24)
         topics = active_topics(topics, desk)
     if desk.due("sweep", 6, now) and desk.due("attempt:sweep", 6, now):
-        desk.mark_success("attempt:sweep", now)
-        found, failed = find_news(session, sweep_topics(topics, now), now, keys)
+        # Rotate topics by the scheduled slot, so an early (within tolerance) sweep still moves on.
+        slot = desk.mark_success("attempt:sweep", now, 6)
+        found, failed = find_news(session, sweep_topics(topics, slot), now, keys)
         leads.extend(vars(l) for l in found)
         report.providers_failed.extend(failed)
         if not failed:
-            desk.mark_success("sweep", now)
+            desk.mark_success("sweep", now, 6)
     signal_vars = ("INGEST_QUERY_SECRET", "SHIP_API_KEY", "SHIP_API_ORIGIN")
     missing_signals = [key for key in signal_vars if not (env.get(key) or "").strip()]
     queries = []
@@ -534,12 +535,12 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
                           ship_api_origin=env["SHIP_API_ORIGIN"], on_notice=report.notices.append)
 
     if desk.due("social", SOCIAL_INTERVAL_HOURS, now) and desk.due("attempt:social", SOCIAL_INTERVAL_HOURS, now):
-        desk.mark_success("attempt:social", now)
-        social_queries, failed = social(session, topics, now, keys.get("scrapecreators", ""))
+        slot = desk.mark_success("attempt:social", now, SOCIAL_INTERVAL_HOURS)
+        social_queries, failed = social(session, topics, now, keys.get("scrapecreators", ""), slot=slot)
         queries.extend(social_queries)
         report.providers_failed.extend(failed)
         if not failed:
-            desk.mark_success("social", now)
+            desk.mark_success("social", now, SOCIAL_INTERVAL_HOURS)
     targeted = [q["query"] if isinstance(q, dict) else q for q in queries]
     targeted += [e["value"].get("title", "") for e in open_rows
                  if e["value"].get("status") == "developing"]

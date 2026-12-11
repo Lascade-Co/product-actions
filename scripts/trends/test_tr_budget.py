@@ -148,7 +148,8 @@ def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_149():
     assert costs['days'] == 31 and costs['search_attempts'] == 3
     assert costs['writing_micros'] == 63_736_000  # includes 10% input margin
     assert costs['targeted_micros'] == 16_784_640  # 31 * 96 * 1 * 3 * .001880
-    assert costs['total_micros'] == 143_818_548
+    assert costs['sweeps'] == 125  # 31 days of six-hour slots, one of them up to 30 minutes early
+    assert costs['total_micros'] == 144_175_890
 
 
 def test_unpriced_endpoint_and_provider_override_fail_before_spending():

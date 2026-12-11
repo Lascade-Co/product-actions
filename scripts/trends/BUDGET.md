@@ -38,13 +38,15 @@ Claude transport has no implicit retries. The 40 writing calls cover 20 drafts a
 
 The approved reduction order is applied: social every 6 hours; one rotating social topic per sweep; one targeted search per fast run; one topic expansion/day; at most 48 grouping calls/day; three rotating sweep topics every 6 hours. The full seed list and up to ten active phrases remain available in the rotation. This makes recall increasingly feed-led; a single phrase need not be searched during every six-hour interval.
 
+Six-hour stages (sweep, social) are due once their interval has passed less a 30-minute tolerance (`tr_desk.DUE_TOLERANCE`), so dispatch jitter does not skip a cycle. A run inside the tolerance records the scheduled slot (previous + six hours), not its own time, so the slots stay six hours apart: a 31-day month holds at most ceil((744 h + 30 min) / 6 h) = **125** sweeps.
+
 Search retries come from `tr_news.RETRIES = 2`, so every worst-case search includes **three HTTP attempts**. Claude daily caps already count calls; no extra hidden retry multiplier is applied. Persistent search failures are throttled by durable attempt timestamps, separately from successful completion timestamps. Cache savings are excluded from the bound.
 
 | Search work | Formula for a 31-day month | Default-rate maximum |
 | --- | --- | ---: |
-| Seed/active-topic sweep | 31 × 4 × 3 topics × 3 attempts × (35,318 Gemini + 1,880 SC) micros | $41.512968 |
+| Seed/active-topic sweep | 125 sweeps × 3 topics × 3 attempts × (35,318 Gemini + 1,880 SC) micros | $41.847750 |
 | Targeted searches | 31 × 96 × 1 query × 3 attempts × 1,880 micros | $16.784640 |
-| Social | 31 × 4 sweeps × 1 topic × 4 sources × 3 attempts × 1,880 micros | $2.797440 |
-| All Claude and search work | Sum of both tables | **$143.818548** |
+| Social | 125 sweeps × 1 topic × 4 sources × 3 attempts × 1,880 micros | $2.820000 |
+| All Claude and search work | Sum of both tables | **$144.175890** |
 
-The modeled maximum is **$143.818548**, or **$5.181452 below the $149 reservation cap** and **$6.181452 below the $150 hard budget**, using the approved model, default ScrapeCreators rate and 10% input margin. The input-estimation caveat above still applies. The cost test computes these values from the production limits and retry constant. Manual dispatches and dry runs also use the atomic monthly ledger; their extra workload may reach the $149 reservation cap earlier. Daily Claude limits apply to both. Search inputs have an explicit serialized byte limit, and Gemini's output has `maxOutputTokens=512`.
+The modeled maximum is **$144.175890**, or **$4.824110 below the $149 reservation cap** and **$5.824110 below the $150 hard budget**, using the approved model, default ScrapeCreators rate and 10% input margin. The input-estimation caveat above still applies. The cost test computes these values from the production limits and retry constant. Manual dispatches and dry runs also use the atomic monthly ledger; their extra workload may reach the $149 reservation cap earlier. Daily Claude limits apply to both. Search inputs have an explicit serialized byte limit, and Gemini's output has `maxOutputTokens=512`.
