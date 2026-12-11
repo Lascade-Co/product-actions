@@ -141,7 +141,7 @@ def test_pending_resumes_before_publish_and_after_publish_without_duplicate():
     assert len(published) == 1 and desk.list('pending')
     resume_pending(desk, [{'slug': 'aurora-correction', 'eventId': 'evt_a'}], publish,
                    lambda slug, body: patches.append((slug, body)), NOW)
-    assert len(published) == 1 and patches == [('aurora-original', {'correctedBy': 'aurora-correction'})]
+    assert len(published) == 1 and patches == [('aurora-original', {'disputed': True, 'correctedBy': 'aurora-correction'})]
     assert desk.list('pending') == []
 
 

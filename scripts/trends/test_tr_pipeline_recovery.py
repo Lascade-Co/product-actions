@@ -102,8 +102,8 @@ def test_source_change_survives_crash_before_grouping_and_publishes_correction(w
     assert world['run'](site, gen([group], drafts=(draft, draft)), argv=['--live']) == 0
     assert len(live_posts(site)) == 1
     assert live_posts(site)[0]['disputed'] is False  # One-source corrections meet the binding POST contract.
-    assert patches(site)[0] == (slug, {'disputed': True})
-    assert patches(site)[-1] == (slug, {'correctedBy': live_posts(site)[0]['slug']})
+    # Only after the gated follow-up is published, and in one PATCH naming it.
+    assert patches(site) == [(slug, {'disputed': True, 'correctedBy': live_posts(site)[0]['slug']})]
     assert site.desk['event', 'evt_fix']['value']['pending_leads'] == []
 
 
@@ -209,4 +209,102 @@ def test_failed_pending_correction_excludes_normal_regeneration_until_job_recove
     assert world['run'](site, gen([]), argv=['--live']) == 0
     assert [story['slug'] for story in live_posts(site)] == [original['slug'], 'queued-correction']
     assert key not in site.desk
-    assert patches(site)[-1] == (original['slug'], {'correctedBy': 'queued-correction'})
+    assert patches(site)[-1] == (original['slug'], {'disputed': True, 'correctedBy': 'queued-correction'})
+    assert all('correctedBy' in body for _, body in patches(site) if body.get('disputed'))
+
+
+def _published_developing(world, site):
+    world['leads'] = [LEADS[0]]
+    assert world['run'](site, gen([{**EVENT_A, 'lead_ids': [1]}]), argv=['--live']) == 0
+    first = live_posts(site)[0]
+    assert first['status'] == 'developing'
+    site.index_rows = [index_row(first)]
+    site.pages[first['slug']] = 'gCaptain reports Iranian forces seized the tanker Talara on Wednesday.'
+    return first
+
+
+def test_disagreement_that_publishes_nothing_patches_nothing(world):
+    site = FakeSite()
+    first = _published_developing(world, site)
+    world['leads'] = [LEADS[1]]
+    world['verdict'] = {'agrees': False, 'new_facts': True, 'sources': [
+        {'url': LEADS[0].url, 'outlet': 'gCaptain', 'origin': 'gCaptain'},
+        {'url': LEADS[1].url, 'outlet': 'Reuters', 'origin': 'Reuters'}]}
+    # The correcting follow-up fails a gate (an unsupported number), so it is never published.
+    bad = {**DRAFT_A, 'paragraphs': ['gCaptain reports 99 crew were detained.']}
+    event = {**EVENT_A, 'lead_ids': [1], 'follow_up_of': first['slug'], 'new_development': 'conflict'}
+    assert world['run'](site, gen([event], drafts=(bad, bad)), argv=['--live']) == 0
+    assert len(live_posts(site)) == 1
+    assert patches(site) == []
+    assert not [key for key in site.desk if key[0] == 'pending']
+
+
+def test_single_source_disagreement_rejected_by_publication_rule_patches_nothing(world, monkeypatch):
+    site = FakeSite()
+    first = _published_developing(world, site)
+    world['leads'] = [LEADS[1]]
+    world['verdict'] = {'agrees': False, 'new_facts': True, 'same_source_correction': False, 'sources': [
+        {'url': LEADS[1].url, 'outlet': 'Reuters', 'origin': 'Reuters'}]}
+    def only_new(session, url, source=True):
+        # The earlier source is gone, so one disagreeing source remains and publication_rule returns None.
+        return LinkResult(url, url, 200, url == LEADS[1].url, '', 'Reuters reports Talara is underway.', '2026-12-03')
+    monkeypatch.setattr(trends_main, 'check_url', only_new)
+    event = {**EVENT_A, 'lead_ids': [1], 'follow_up_of': first['slug'], 'new_development': 'conflict'}
+    prompts = []
+    assert world['run'](site, gen([event], seen=prompts), argv=['--live']) == 0
+    assert not [p for p in prompts if p.startswith('You write')]
+    assert patches(site) == [] and len(live_posts(site)) == 1
+
+
+def test_published_correction_whose_patch_failed_is_linked_by_a_later_run(world):
+    from tr_testkit import Resp
+
+    class PatchFails(FakeSite):
+        fail = True
+        def request(self, method, url, **kw):
+            if method == 'PATCH' and self.fail:
+                self.calls.append((method, url, kw))
+                return Resp(503)
+            return super().request(method, url, **kw)
+    site = PatchFails()
+    first = _published_developing(world, site)
+    world['leads'] = [LEADS[1]]
+    world['verdict'] = {'agrees': False, 'new_facts': True, 'sources': [
+        {'url': LEADS[0].url, 'outlet': 'gCaptain', 'origin': 'gCaptain'},
+        {'url': LEADS[1].url, 'outlet': 'Reuters', 'origin': 'Reuters'}]}
+    draft = {**DRAFT_A, 'title': 'Reports differ on Talara',
+             'paragraphs': [f'gCaptain reports Talara was seized, as in the [earlier report](https://www.marineradar.com/trends/{first["slug"]}). '
+                            'Reuters reports Talara remains underway.']}
+    event = {**EVENT_A, 'lead_ids': [1], 'follow_up_of': first['slug'], 'new_development': 'conflict'}
+    assert world['run'](site, gen([event], drafts=(draft, draft)), argv=['--live']) == 0
+    follow_up = live_posts(site)[1]
+    [job] = [row['value'] for (ns, _), row in site.desk.items() if ns == 'pending']
+    assert job['published_slug'] == follow_up['slug'] and job['failures'] == 1
+    site.fail = False
+    site.index_rows.append(index_row(follow_up))
+    world['leads'] = []
+    assert world['run'](site, gen([]), argv=['--live']) == 0
+    assert len(live_posts(site)) == 2, 'the follow-up is not published twice'
+    assert patches(site)[-1] == (first['slug'], {'disputed': True, 'correctedBy': follow_up['slug']})
+    assert all(body == {'disputed': True, 'correctedBy': follow_up['slug']} for _, body in patches(site))
+    assert not [key for key in site.desk if key[0] == 'pending']
+
+
+def test_confirmation_upgrade_is_blocked_when_the_new_source_fails_the_source_gate(world, monkeypatch):
+    site = FakeSite()
+    first = _published_developing(world, site)
+    world['leads'] = [LEADS[1]]
+    world['verdict'] = {'agrees': True, 'new_facts': False, 'sources': [
+        {'url': LEADS[0].url, 'outlet': 'gCaptain', 'origin': 'gCaptain'},
+        {'url': LEADS[1].url, 'outlet': 'Reuters', 'origin': 'Reuters'}]}
+    original = trends_main.check_url
+    def stale_second(session, url, source=True):
+        result = original(session, url, source=source)
+        if url == LEADS[1].url:
+            result.published = '2026-11-20'  # more than seven days from the development
+        return result
+    monkeypatch.setattr(trends_main, 'check_url', stale_second)
+    event = {**EVENT_A, 'lead_ids': [1], 'follow_up_of': first['slug'], 'new_development': 'confirmation'}
+    assert world['run'](site, gen([event]), argv=['--live']) == 0
+    assert patches(site) == [], 'no status change or addSources before the source gate passes'
+    assert 'confirmation not applied: sources:' in world['sent'][-1][2]

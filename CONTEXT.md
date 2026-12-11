@@ -341,6 +341,10 @@ is the one master switch; dispatched live runs also require `dry_run=false`.
 - A new development must not be future-dated and must be no more than three days old.
 - The spend ledger atomically reserves each paid attempt before transport. Uncertain
   outcomes keep their reservation; an unreachable ledger prevents paid calls.
+- A published story changes only through gated steps: it is marked disputed in the same step that
+  publishes its correcting follow-up (so a disputed story always names `correctedBy`), and it moves
+  from Developing to Confirmed only after the new source passes the source gate and agrees. A
+  disagreement that publishes nothing changes nothing.
 - A card is uploaded only after a dry publish settles its slug.
 - Daily reports separate coverage, publication latency, corrections/takedowns and
   Developing stories still unconfirmed after 72 hours. Unavailable measures say so.

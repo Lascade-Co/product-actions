@@ -208,6 +208,31 @@ def _gate_sources(sources, event, now, lead_dates, status=None, official_urls=()
     return None
 
 
+def check_confirmation_sources(sources, *, index, event_id, development_date, now, official_urls=(),
+                               verdict=None, lead_dates=None, retained_urls=()) -> str | None:
+    """The source gate a Developing story must pass before it is upgraded to Confirmed in place (no new
+    draft): every source a live article off a redirect wrapper, the confirmed-status source rules
+    (count, independent origins, dates; official authority only from URLs checked after redirects) and
+    no source already used by another event's story. Returns the first failure, or None."""
+    from tr_links import WRAPPER_HOSTS
+    for s in sources:
+        final = s.final_url or s.url
+        if not s.ok:
+            return f"sources: not ok: {s.url}"
+        if (urlsplit(final).hostname or "").lower() in WRAPPER_HOSTS:
+            return f"sources: redirect wrapper is not a source: {final[:80]}"
+    failure = _gate_sources(sources, development_date, now, lead_dates, 'confirmed', official_urls, verdict,
+                            set(retained_urls))
+    if failure:
+        return failure
+    urls = {_norm_url(u) for s in sources for u in (s.url, s.final_url) if u}
+    for row in index:
+        used = {_norm_url(_url_value(u)) for u in row.get("sourceUrls") or []}
+        if urls & used and row.get("eventId") != event_id:
+            return f"repeat: source already used by {row.get('slug', '?')}"
+    return None
+
+
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 

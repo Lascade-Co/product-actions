@@ -388,8 +388,14 @@ def resume_pending(desk, index, publish, patch, now, alert=None):
                 job['published_slug'] = slug
                 job['publishedAt'] = response.get('publishedAt')
                 desk.put('pending', key, job)
+            elif not job.get('published_slug'):
+                # Already published (this run or an earlier one): remember it, so only the link remains.
+                job['published_slug'] = slug
+                desk.put('pending', key, job)
+            # The original is marked disputed only here, after its gated correction is published, and
+            # always together with correctedBy. A failed PATCH keeps the job; a later run completes it.
             if not getattr(desk, 'dry', False):
-                patch(job['original_slug'], {'correctedBy': slug})
+                patch(job['original_slug'], {'disputed': True, 'correctedBy': slug})
             # A successful recovery must also stop the event replay path, before removing the job.
             event = desk.get('event', job['event_id'])
             if event:

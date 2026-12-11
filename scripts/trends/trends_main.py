@@ -24,7 +24,7 @@ import requests
 from tr_budget import ClaudeError, BudgetError, Budget, MeteredSession, ClaudeClient, DailyLimitError
 from notify import telegram_send
 from tr_card import fold, render_card
-from tr_gates import check_story
+from tr_gates import check_confirmation_sources, check_story
 from tr_links import WRAPPER_HOSTS, check_url
 from tr_news import find_news, strip_tracking
 from tr_report import Report, measures, summary_due
@@ -711,8 +711,9 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 continue
             ev["agreement_verdict"] = verdict
             prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
-            if prior and not verdict["agrees"] and not report.dry:
-                site.patch(prior["slug"], {"disputed": True})
+            # A disagreement changes the published story only through its correcting follow-up: Run.event
+            # queues that follow-up after every gate, and recovery PATCHes disputed + correctedBy together
+            # once it is published. A disagreement that publishes nothing changes nothing.
             status = publication_rule(ev, sources, verdict)
             if status is None:
                 continue
@@ -720,10 +721,19 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             ev["correction"] = not verdict["agrees"] and verdict.get("same_source_correction", False)
             ev["disputed"] = not verdict["agrees"] and len(sources) >= 2
             if prior and verdict["agrees"] and status == "confirmed" and prior.get("status") == "developing":
-                if not report.dry:
+                # Upgrade in place only after the sources pass the source gate (agreement already agrees).
+                blocked = check_confirmation_sources(
+                    sources, index=run.index, event_id=ev["event_id"],
+                    development_date=ev.get("development_date") or ev["event_date"], now=now,
+                    official_urls=ev["official_urls"], verdict=verdict,
+                    lead_dates=[getattr(lead, "date", None) for lead, _ in pairs],
+                    retained_urls=prior.get("sourceUrls") or [])
+                if blocked:
+                    report.skip(ev.get("title", "event"), f"confirmation not applied: {blocked}")
+                elif not report.dry:
                     site.patch(prior["slug"], {"status":"confirmed", "addSources":[
                         {"url":r.final_url or r.url,"outlet":r.outlet} for r in sources]})
-                if not verdict.get("new_facts"):
+                if not blocked and not verdict.get("new_facts"):
                     ev["published_slug"] = prior["slug"]
                     ev["needs_publish"], ev["pending_leads"] = False, []
                     desk.put("event", ev["event_id"], {k:v for k,v in ev.items() if k != "earlier_sources"},
