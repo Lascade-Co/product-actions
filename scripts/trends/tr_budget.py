@@ -30,6 +30,8 @@ SETTLEMENT_HEADROOM_MICROS = 1_000_000
 RESERVATION_CAP_MICROS = CAP_MICROS - SETTLEMENT_HEADROOM_MICROS
 SCRAPECREATORS_DEFAULT_CREDIT_MICROS = 1880
 SOCIAL_INTERVAL_HOURS = 6
+# cron-job.org dispatches every 30 minutes (48/day) plus GitHub's six-hourly fallback (4/day).
+RUNS_PER_DAY = 52
 SOCIAL_TOPICS = 1
 TARGETED_PER_RUN = 1
 SWEEP_TOPICS = 3
@@ -37,13 +39,22 @@ EXPANSION_PER_DAY = 1
 SEARCH_OUTPUT_TOKENS = 512
 SEARCH_INPUT_TOKENS = 1024
 # Count-token admission bounds include ALL prompt framing and prior-story context.
+# (model, max output tokens, max input tokens, calls per UTC day). Output limits leave room for a full
+# reply with thinking off; writing is 32/day (16 drafts plus one rewrite each) to keep the month under $149.
 TASKS = {
-    'grouping': ('claude-haiku-5-5', 1500, 50000, 48),
-    'agreement': ('claude-haiku-5-5', 500, 10000, 60),
-    'writing': ('claude-sonnet-5-5', 2500, 12000, 40),
-    'draft': ('claude-haiku-5-5', 500, 50000, 40),
-    'expansion': ('claude-haiku-5-5', 800, 10000, EXPANSION_PER_DAY),
+    'grouping': ('claude-haiku-5-5', 4000, 50000, 48),
+    'agreement': ('claude-haiku-5-5', 2000, 10000, 60),
+    'writing': ('claude-sonnet-5-5', 4000, 12000, 32),
+    'draft': ('claude-haiku-5-5', 2000, 50000, 40),
+    'expansion': ('claude-haiku-5-5', 2000, 10000, EXPANSION_PER_DAY),
 }
+# Haiku 5.5 and Sonnet 5.5 think adaptively when `thinking` is omitted, and thinking tokens count toward
+# max_tokens. Haiku accepts "disabled" (default effort medium); Sonnet 5.5 rejects "disabled" with a 400 and
+# turns thinking off with "between_tools" (no other field, effort high or below; its default high is kept).
+# No effort or sampling parameters are sent.
+THINKING = {'claude-haiku-5-5': {'type': 'disabled'}, 'claude-sonnet-5-5': {'type': 'between_tools'}}
+# Replies whose stop_reason is not one of these are unusable for the task.
+COMPLETE_STOPS = (None, 'end_turn', 'stop_sequence')
 # Dollars per million tokens numerically equal micro-dollars per token.
 MODEL_PRICES = {'claude-haiku-5-5': (0.10, 0.50), 'claude-sonnet-5-5': (2, 10)}
 
@@ -167,8 +178,10 @@ class MeteredSession:
 
     def count_tokens(self, payload, headers):
         # Anthropic documents token counting as free. It has no inference output.
+        # Thinking is off for every task, so it does not change the input count; leaving it out keeps the
+        # free count independent of thinking options the count endpoint may not take.
         response = self._raw('POST', 'https://api.anthropic.com/v1/messages/count_tokens',
-                             json={k: v for k, v in payload.items() if k != 'max_tokens'},
+                             json={k: v for k, v in payload.items() if k not in ('max_tokens', 'thinking')},
                              headers=headers, timeout=30)
         if response.status_code != 200:
             raise BudgetError('token count unavailable; no paid call made')
@@ -255,7 +268,8 @@ class ClaudeClient:
         if count >= daily:
             raise ClaudeError('daily Claude call ceiling')
         headers = {'x-api-key': self.key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'}
-        payload = {'model': model, 'max_tokens': output, 'messages': [{'role': 'user', 'content': prompt}]}
+        payload = {'model': model, 'max_tokens': output, 'thinking': dict(THINKING[model]),
+                   'messages': [{'role': 'user', 'content': prompt}]}
         try:
             tokens = self.session.count_tokens(payload, headers)
             if tokens > max_input:
@@ -270,8 +284,13 @@ class ClaudeClient:
             if response.status_code != 200:
                 raise ClaudeError(f'Claude HTTP {response.status_code}')
             result = response.json()
-            if result.get('stop_reason') == 'max_tokens':
-                raise ClaudeError('incomplete-response:max_tokens')
+            # Check why generation stopped before reading content: a refusal or a cut-off reply is unusable.
+            stop = result.get('stop_reason')
+            if stop == 'refusal':
+                category = (result.get('stop_details') or {}).get('category')
+                raise ClaudeError('refusal' + (f':{category}' if category else ''))
+            if stop not in COMPLETE_STOPS:
+                raise ClaudeError(f'incomplete-response:{stop}')
             text = ''.join(block.get('text', '') for block in result.get('content', []) if block.get('type') == 'text').strip()
             if text.startswith('```'):
                 text = text.partition('\n')[2].rsplit('```', 1)[0].strip()
@@ -325,7 +344,7 @@ def monthly_worst_case(scrape_credit_micros):
         ip, op = MODEL_PRICES[model]
         result[task + '_micros'] = 31 * daily * math.ceil(reserved_input_tokens(inputs) * ip + output * op)
     result['sweep_micros'] = sweeps * SWEEP_TOPICS * attempts * (GEMINI_RESERVE + scrape_credit_micros)
-    result['targeted_micros'] = 31 * 96 * TARGETED_PER_RUN * attempts * scrape_credit_micros
+    result['targeted_micros'] = 31 * RUNS_PER_DAY * TARGETED_PER_RUN * attempts * scrape_credit_micros
     result['social_micros'] = socials * SOCIAL_TOPICS * 4 * attempts * scrape_credit_micros
     result['total_micros'] = sum(value for key, value in result.items() if key.endswith('_micros'))
     return result

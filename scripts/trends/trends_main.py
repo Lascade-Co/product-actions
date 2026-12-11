@@ -48,7 +48,7 @@ EVENT_MAX_AGE_DAYS = 3  # an event older than this (or after the run's UTC date)
 CHECK_WORKERS = 8
 CARD_W, CARD_H = 1280, 720
 # Claude replies that are unusable for this one story; every other ClaudeError is infrastructure.
-MALFORMED_REPLY = ("invalid-json", "incomplete-response", "empty-response")
+MALFORMED_REPLY = ("invalid-json", "incomplete-response", "empty-response", "refusal")
 
 
 class Infra(Exception):

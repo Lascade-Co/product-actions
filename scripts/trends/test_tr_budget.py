@@ -113,10 +113,18 @@ def test_claude_models_limits_usage_and_no_hidden_retry():
     claude = ClaudeClient(metered, 'test')
     assert claude.generate_json('group these', task='grouping') == {'ok': True}
     payload = [c[2]['json'] for c in raw.calls if c[1].endswith('/messages')][0]
-    assert payload['model'] == 'claude-haiku-5-5' and payload['max_tokens'] == 1500
+    assert payload['model'] == 'claude-haiku-5-5' and payload['max_tokens'] == 4000
+    assert payload['thinking'] == {'type': 'disabled'}
     claude.generate_json('write', task='writing')
     assert raw.calls[-1][2]['json']['model'] == 'claude-sonnet-5-5'
-    assert raw.calls[-1][2]['json']['max_tokens'] == 2500
+    assert raw.calls[-1][2]['json']['max_tokens'] == 4000
+    # Sonnet 5.5 rejects "disabled"; "between_tools" turns thinking off and takes no other field.
+    assert raw.calls[-1][2]['json']['thinking'] == {'type': 'between_tools'}
+    for call in raw.calls:
+        body = call[2]['json']
+        assert not {'temperature', 'top_p', 'top_k', 'output_config'} & set(body)
+        if call[1].endswith('/count_tokens'):
+            assert 'thinking' not in body and 'max_tokens' not in body
     assert len([c for c in ledger.calls if '/settle' in c[1]]) == 2
 
 
@@ -146,10 +154,10 @@ def test_monthly_worst_case_includes_retries_and_all_claude_tasks_under_149():
     costs = monthly_worst_case(scrape_credit_micros=1880)
     assert costs['total_micros'] < 149_000_000
     assert costs['days'] == 31 and costs['search_attempts'] == 3
-    assert costs['writing_micros'] == 63_736_000  # includes 10% input margin
-    assert costs['targeted_micros'] == 16_784_640  # 31 * 96 * 1 * 3 * .001880
+    assert costs['writing_micros'] == 65_868_800  # includes 10% input margin
+    assert costs['targeted_micros'] == 9_091_680  # 31 * 52 runs * 1 * 3 * .001880
     assert costs['sweeps'] == 125  # 31 days of six-hour slots, one of them up to 30 minutes early
-    assert costs['total_micros'] == 144_175_890
+    assert costs['total_micros'] == 142_819_330
 
 
 def test_unpriced_endpoint_and_provider_override_fail_before_spending():
@@ -233,7 +241,7 @@ def test_real_grouping_and_writer_paths_use_task_models_and_token_limits():
     assert write({'event_date': '2026-12-05'}, sources, [], generate=client.generate_json)['title'] == 'Tanker fire'
     paid = [c for c in raw.calls if c[1].endswith('/messages')]
     assert [(c[2]['json']['model'], c[2]['json']['max_tokens']) for c in paid] == [
-        ('claude-haiku-5-5', 1500), ('claude-sonnet-5-5', 2500)]
+        ('claude-haiku-5-5', 4000), ('claude-sonnet-5-5', 4000)]
     prompt = paid[1][2]['json']['messages'][0]['content']
     assert 'source5.test' in prompt and 'source6.test' not in prompt
     assert 'x' * 6001 not in prompt
@@ -303,15 +311,15 @@ def test_claude_input_estimate_has_ten_percent_margin_and_actual_overrun_is_sett
     raw.routes['anthropic'] = Resp(payload={'content': [{'type': 'text', 'text': '{"ok": true}'}],
                                           'usage': {'input_tokens': 20000, 'output_tokens': 2500}})
     assert ClaudeClient(metered, 'fixture').generate_json('write', task='writing') == {'ok': True}
-    assert json.loads(ledger.calls[0][2]['data'])['micros'] == 25224  # ceil(101 * 1.1) * 2 + 2500 * 10
+    assert json.loads(ledger.calls[0][2]['data'])['micros'] == 40224  # ceil(101 * 1.1) * 2 + 4000 * 10
     assert json.loads(ledger.calls[1][2]['data'])['actualMicros'] == 65000
 
 
 def test_monthly_bound_includes_input_safety_margin():
     from tr_budget import monthly_worst_case
     costs = monthly_worst_case(1880)
-    assert costs['writing_micros'] == 63_736_000  # 31 * 40 * (13200 * 2 + 2500 * 10)
-    assert costs['grouping_micros'] == 9_300_000  # 31 * 48 * (55000 * .1 + 1500 * .5)
+    assert costs['writing_micros'] == 65_868_800  # 31 * 32 * (13200 * 2 + 4000 * 10)
+    assert costs['grouping_micros'] == 11_160_000  # 31 * 48 * (55000 * .1 + 4000 * .5)
 
 
 @pytest.mark.parametrize('queries', [[], ['one'], ['one', 'two', 'three', 'four']])
@@ -357,6 +365,8 @@ def test_flash_lite_missing_usage_retains_full_reservation():
     ('```', 'end_turn', 'empty-response'),
     ('{"partial":', 'max_tokens', 'incomplete-response:max_tokens'),
     ('{"valid":true}', 'max_tokens', 'incomplete-response:max_tokens'),
+    ('{"valid":true}', 'refusal', 'refusal'),
+    ('{"valid":true}', 'pause_turn', 'incomplete-response:pause_turn'),
 ])
 def test_unusable_claude_output_has_skippable_reason_and_still_settles(content, stop, reason):
     from tr_budget import ClaudeClient, ClaudeError
@@ -395,3 +405,15 @@ def test_other_scrapecreators_failures_keep_the_full_reservation():
     metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
     assert not [c for c in ledger.calls if '/settle' in c[1]]
     assert metered.refused == {}
+
+
+def test_refusal_is_checked_before_content_and_names_its_category():
+    from tr_budget import ClaudeClient, ClaudeError
+    _, metered, ledger, raw = setup()
+    raw.routes['anthropic'] = Resp(payload={'content': [], 'stop_reason': 'refusal',
+                                            'stop_details': {'type': 'refusal', 'category': 'cyber'},
+                                            'usage': {'input_tokens': 100, 'output_tokens': 0}})
+    with pytest.raises(ClaudeError) as error:
+        ClaudeClient(metered, 'fixture').generate_json('agree', task='agreement')
+    assert error.value.reason == 'refusal:cyber'
+    assert len([call for call in ledger.calls if '/settle' in call[1]]) == 1

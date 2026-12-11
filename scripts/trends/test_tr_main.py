@@ -459,7 +459,7 @@ def test_no_retry_when_another_gate_also_fails(world):
     assert "facts: number not in any source: 99" in world["sent"][0][2]
 
 
-@pytest.mark.parametrize("reason", ["invalid-json", "incomplete-response:max_tokens", "empty-response"])
+@pytest.mark.parametrize("reason", ["invalid-json", "incomplete-response:max_tokens", "empty-response", "refusal:cyber"])
 def test_malformed_claude_reply_skips_the_story_and_the_run_continues(world, reason):
     def generate(prompt):
         if prompt.startswith("You write") and "gcaptain.com" in prompt:
