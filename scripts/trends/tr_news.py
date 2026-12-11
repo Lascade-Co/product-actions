@@ -58,10 +58,14 @@ def _post_json(session, url, **kw):
     """POST/GET with retries on 5xx and network errors. Raises ProviderError without leaking the URL."""
     method = kw.pop("method", "post")
     last = "unknown"
+    provider = 'gemini' if 'generativelanguage.googleapis.com' in url else 'scrapecreators'
+    refused = getattr(session, 'refused', None) or {}
+    if provider in refused:
+        # The provider already refused this run (key, credits or plan); do not send it again.
+        raise ProviderError(f"HTTP {refused[provider]} earlier this run")
     for i in range(RETRIES + 1):
         try:
             if hasattr(session, 'paid_request'):
-                provider = 'gemini' if 'generativelanguage.googleapis.com' in url else 'scrapecreators'
                 resp = session.paid_request(provider, method.upper(), url, timeout=TIMEOUT, **kw)
             else:
                 resp = getattr(session, method)(url, timeout=TIMEOUT, **kw)

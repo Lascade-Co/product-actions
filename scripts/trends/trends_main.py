@@ -710,6 +710,9 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             desk.put("alerts", "budget:"+day, True, expires_at=iso_z(now+timedelta(days=2)))
         raise
     finally:
+        for provider, status in metered.refused.items():
+            report.notices.append(f"{provider} refused requests this run (HTTP {status}: key, credits or plan); "
+                                  "not charged, later calls skipped.")
         report.spent_micros = budget.spent()
     day = now.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
     if summary_due(now, desk.get("lastrun", "daily-summary")):

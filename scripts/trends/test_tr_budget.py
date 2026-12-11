@@ -367,3 +367,30 @@ def test_unusable_claude_output_has_skippable_reason_and_still_settles(content, 
     assert error.value.reason == reason
     assert len([call for call in ledger.calls if '/reserve' in call[1]]) == 1
     assert len([call for call in ledger.calls if '/settle' in call[1]]) == 1
+
+
+@pytest.mark.parametrize('status', [401, 402, 403])
+def test_uncharged_scrapecreators_refusal_releases_reservation_and_stops_later_calls(status):
+    import tr_news
+    from tr_report import Report
+    _, metered, ledger, raw = setup()
+    raw.routes['scrapecreators'] = Resp(status)
+    found, failed = tr_news.find_news(metered, ['ship fire', 'port closed', 'tanker seized'], NOW,
+                                      {'scrapecreators': 'fixture'},
+                                      providers=[('scrapecreators', tr_news._scrapecreators)])
+    assert found == [] and failed == ['scrapecreators']
+    # One request is sent and refused; its reservation settles to zero, and no later call is sent.
+    assert len([c for c in raw.calls if 'scrapecreators' in c[1]]) == 1
+    settles = [json.loads(c[2]['data']) for c in ledger.calls if '/settle' in c[1]]
+    assert [s['actualMicros'] for s in settles] == [0]
+    assert metered.refused == {'scrapecreators': status}
+    report = Report(dry=False, providers_failed=['scrapecreators', 'reddit', 'scrapecreators'])
+    assert report.render().count('scrapecreators') == 1
+
+
+def test_other_scrapecreators_failures_keep_the_full_reservation():
+    _, metered, ledger, raw = setup()
+    raw.routes['scrapecreators'] = Resp(429)
+    metered.paid_request('scrapecreators', 'GET', 'https://api.scrapecreators.com/v1/google/search')
+    assert not [c for c in ledger.calls if '/settle' in c[1]]
+    assert metered.refused == {}

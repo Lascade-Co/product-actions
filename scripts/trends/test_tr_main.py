@@ -19,7 +19,7 @@ FIXTURE = json.loads((HERE / "fixtures" / "tr_story_valid.json").read_text())
 NOW = datetime(2026, 12, 4, 12, 20, tzinfo=timezone.utc)
 ENV = {
     "TRENDS_PUBLISH_SECRET": "SENTINEL-site-secret-7f3a9c", "MARINERADAR_SITE_ORIGIN": "https://www.marineradar.com",
-    "GEMINI_API_KEY": "SENTINEL-gemini-key-41b2", "OPEN_AI_KEY": "SENTINEL-openai-key-9d0e",
+    "GEMINI_API_KEY": "SENTINEL-gemini-key-41b2",
     "SCRAPECREATORS_API_KEY": "SENTINEL-scrapecreators-key-5c7a",
     "TELEGRAM_BOT_TOKEN": "SENTINEL-bot-token-2e8f", "TELEGRAM_CHAT_ID": "-100",
 }
@@ -607,8 +607,7 @@ def test_secrets_never_reach_stdout(world, capsys):
     world["run"](FakeSite(), gen([EVENT_A]), argv=["--live"])
     world["run"](FakeSite(index_status=500), gen([EVENT_A]))
     out = capsys.readouterr()
-    for name in ("TRENDS_PUBLISH_SECRET", "TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "OPEN_AI_KEY",
-                 "SCRAPECREATORS_API_KEY"):
+    for name in ("TRENDS_PUBLISH_SECRET", "TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "SCRAPECREATORS_API_KEY"):
         assert ENV[name] not in out.out + out.err
     assert "SENTINEL" not in out.out + out.err
 
@@ -1087,3 +1086,15 @@ def test_real_claude_transport_bad_draft_skips_only_affected_story(world, text, 
     assert len(live) == 1 and live[0]['title'] == DRAFT_B['title']
     assert reason in world['sent'][0][2]
     assert len([call for call in ledger.calls if '/settle' in call[1]]) == 1
+
+
+def test_scrapecreators_refusal_is_reported_once_per_run(world, monkeypatch):
+    def discovery(session, desk, topics, keys, now, env, index, generate, report):
+        session.refused['scrapecreators'] = 402
+        report.providers_failed.extend(['scrapecreators', 'scrapecreators'])
+        return []
+    monkeypatch.setattr(trends_main, 'discover_leads', discovery)
+    assert world['run'](FakeSite(), gen([])) == 0
+    text = world['sent'][0][2]
+    assert text.count('scrapecreators refused requests this run (HTTP 402') == 1
+    assert text.count('News providers failed: scrapecreators') == 1

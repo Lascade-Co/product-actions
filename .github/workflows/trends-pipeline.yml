@@ -85,7 +85,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os
-          for name in ("TRENDS_PUBLISH_SECRET", "GEMINI_API_KEY", "OPEN_AI_KEY", "SCRAPECREATORS_API_KEY",
+          for name in ("TRENDS_PUBLISH_SECRET", "GEMINI_API_KEY", "SCRAPECREATORS_API_KEY",
                        "TELEGRAM_BOT_TOKEN", "INGEST_QUERY_SECRET", "SHIP_API_KEY"):
               value = os.environ.get(name) or ""
               # Workflow commands cannot carry a raw CR or LF, so mask each line on its own.

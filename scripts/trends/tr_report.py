@@ -54,7 +54,8 @@ class Report:
         for what, reason in self.failed:
             lines.append(f"<b>Failed:</b> {escape(what)} ({escape(reason)})")
         if self.providers_failed:
-            lines.append("News providers failed: " + escape(", ".join(self.providers_failed)))
+            # Sweep, social and targeted searches each report failures; name each provider once.
+            lines.append("News providers failed: " + escape(", ".join(dict.fromkeys(self.providers_failed))))
         if not self.published and not self.fatal:
             lines.append(NO_STORY)
         return _cap(lines)

@@ -58,6 +58,8 @@ GEMINI_INPUT_PRICE, GEMINI_OUTPUT_PRICE = .10, .40
 GEMINI_RESERVE = math.ceil(GEMINI_GROUNDING_MICROS + reserved_input_tokens(SEARCH_INPUT_TOKENS) * GEMINI_INPUT_PRICE
                            + SEARCH_OUTPUT_TOKENS * GEMINI_OUTPUT_PRICE)
 PAID_HOSTS = {'api.anthropic.com', 'api.openai.com', 'api.scrapecreators.com', 'generativelanguage.googleapis.com'}
+# ScrapeCreators does not charge a credit for these refusals (bad key, no credits, plan/forbidden).
+SCRAPECREATORS_UNCHARGED = (401, 402, 403)
 
 
 class BudgetError(Exception):
@@ -144,6 +146,8 @@ class MeteredSession:
         self._session, self.budget = session, budget
         self.scrape_credit_micros = (SCRAPECREATORS_DEFAULT_CREDIT_MICROS
                                     if scrape_credit_micros is None else scrape_credit_micros)
+        # Provider -> HTTP status of an uncharged refusal this run; later calls are not sent.
+        self.refused = {}
 
     def _raw(self, method, url, **kwargs):
         if hasattr(self._session, 'request'):
@@ -228,7 +232,11 @@ class MeteredSession:
                     actual = math.ceil(GEMINI_GROUNDING_MICROS + usage['promptTokenCount'] * GEMINI_INPUT_PRICE +
                                        (usage['candidatesTokenCount'] + usage.get('thoughtsTokenCount', 0)) * GEMINI_OUTPUT_PRICE)
             self.budget.settle(reservation, actual)
-        # Non-200 and unknown outcomes keep the full reservation.
+        elif provider == 'scrapecreators' and response.status_code in SCRAPECREATORS_UNCHARGED:
+            # A refused request is not charged: release the reservation instead of keeping it spent.
+            self.budget.settle(reservation, 0)
+            self.refused.setdefault(provider, response.status_code)
+        # Other non-200 and unknown outcomes keep the full reservation.
         return response
 
 
