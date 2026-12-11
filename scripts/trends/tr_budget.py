@@ -83,6 +83,13 @@ class ClaudeError(Exception):
         super().__init__(reason)
 
 
+class DailyLimitError(ClaudeError):
+    """A task's calls for this UTC day are used up; no request was made. Not a failure."""
+    def __init__(self, task):
+        self.task = task
+        super().__init__(f'daily Claude call ceiling: {task}')
+
+
 @dataclass
 class Reservation:
     id: str
@@ -266,7 +273,7 @@ class ClaudeClient:
         count_key = now.strftime('%Y-%m-%d') + ':' + task
         count = self.desk.get('calls', count_key, 0) if self.desk else self.calls.get(count_key, 0)
         if count >= daily:
-            raise ClaudeError('daily Claude call ceiling')
+            raise DailyLimitError(task)
         headers = {'x-api-key': self.key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'}
         payload = {'model': model, 'max_tokens': output, 'thinking': dict(THINKING[model]),
                    'messages': [{'role': 'user', 'content': prompt}]}

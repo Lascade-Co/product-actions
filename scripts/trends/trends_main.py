@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from tr_budget import ClaudeError, BudgetError, Budget, MeteredSession, ClaudeClient
+from tr_budget import ClaudeError, BudgetError, Budget, MeteredSession, ClaudeClient, DailyLimitError
 from notify import telegram_send
 from tr_card import fold, render_card
 from tr_gates import check_story
@@ -416,6 +416,8 @@ class Run:
             return draft
         except ValueError as e:
             self.report.skip(label, f"writer: {e}")
+        except DailyLimitError:
+            raise
         except ClaudeError as e:
             if not e.reason.startswith(MALFORMED_REPLY):
                 raise
@@ -494,6 +496,16 @@ def _remember_rejections(desk, rejected, now):
                               'reason': row['reason'], 'source_hash': getattr(lead, 'source_hash', None)}, expires_at=iso_z(now + timedelta(days=7)))
 
 
+def daily_limit_reached(desk, report, task, now):
+    """A task's daily Claude calls are used up: that work stops quietly until the next UTC day, with one
+    report notice per task per day."""
+    day = now.astimezone(timezone.utc).date().isoformat()
+    key = f"daily:{day}:{task}"
+    if not desk.get("alerts", key):
+        report.notices.append(f"Daily Claude limit reached for {task}; that work resumes after 00:00 UTC.")
+        desk.put("alerts", key, True, expires_at=iso_z(now + timedelta(days=2)))
+
+
 def discover_leads(session, desk, topics, keys, now, env, index, generate, report):
     from tr_feeds import discover as feeds
     from tr_signals import discover as signals
@@ -505,15 +517,19 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     chokepoints = json.loads((ROOT / "data/trends_chokepoints.json").read_text())
     leads = feeds(session, feed_config, desk, now, on_failure=report.notices.append)
     from tr_benchmark import record_benchmarks
-    record_benchmarks(desk, leads, now, generate, on_failure=report.notices.append)
+    record_benchmarks(desk, leads, now, generate, on_failure=report.notices.append,
+                      on_daily_limit=lambda task: daily_limit_reached(desk, report, task, now))
     open_rows = desk.list("event")
     # Success timestamps schedule normal work; attempt timestamps also bound failed paid work.
     topics = active_topics(topics, desk)
     if desk.due("expansion", 24, now) and desk.due("attempt:expansion", 24, now):
         desk.mark_success("attempt:expansion", now, 24)
-        expand(desk, [r["value"] for r in open_rows], index, now, generate=generate)
-        desk.mark_success("expansion", now, 24)
-        topics = active_topics(topics, desk)
+        try:
+            expand(desk, [r["value"] for r in open_rows], index, now, generate=generate)
+            desk.mark_success("expansion", now, 24)
+            topics = active_topics(topics, desk)
+        except DailyLimitError as error:
+            daily_limit_reached(desk, report, error.task, now)
     if desk.due("sweep", 6, now) and desk.due("attempt:sweep", 6, now):
         # Rotate topics by the scheduled slot, so an early (within tolerance) sweep still moves on.
         slot = desk.mark_success("attempt:sweep", now, 6)
@@ -595,8 +611,15 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                  if not _processed_version(desk, lead, unfinished)]
         by_url = {lead.url: (lead, res) for lead, res in gated}
         rejected = []
-        events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now, rejected=rejected)
+        try:
+            events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now,
+                                  rejected=rejected)
+        except DailyLimitError as error:
+            # Ungrouped leads are not marked seen; they are grouped once the limit resets.
+            daily_limit_reached(desk, report, error.task, now)
+            events = []
         _remember_rejections(desk, rejected, now)
+        paused = False  # a daily Claude limit for per-event work was reached this run
         for ev in events:
             # Recovery owns the stored payload until publication and correction linking finish.
             # Re-check here because an earlier event in this run may have queued a job.
@@ -642,6 +665,8 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             if stale_event(ev["development_date"], now):
                 report.skip(ev.get("title", "event"), "stale development")
                 continue
+            if paused:
+                continue  # persisted and still queued; it is processed once the limit resets
             pairs = [by_url[u] for u in ev["lead_urls"] if u in by_url][:6]
             sources = [r for _, r in pairs]
             for lead, result in pairs:
@@ -659,7 +684,12 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             authorities = json.loads((ROOT / "data/trends_feeds.json").read_text())
             ev["official_urls"] = [u for r in sources if is_official_url(r.final_url or r.url, authorities)
                                    for u in (r.url, r.final_url) if u]
-            verdict = agreement(ev, sources, generate=generate)
+            try:
+                verdict = agreement(ev, sources, generate=generate)
+            except DailyLimitError as error:
+                daily_limit_reached(desk, report, error.task, now)
+                paused = True
+                continue
             ev["agreement_verdict"] = verdict
             prior = next((r for r in run.index if r.get("slug") == ev.get("follow_up_of")), None)
             if prior and not verdict["agrees"] and not report.dry:
@@ -689,6 +719,11 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 break
             try:
                 story = run.event(ev, by_url)
+            except DailyLimitError as error:
+                # Writing or the claim check is used up today; this and later events stay queued.
+                daily_limit_reached(desk, report, error.task, now)
+                paused = True
+                continue
             except (ClaudeError, BudgetError, SiteError):
                 raise
             except Exception as error:

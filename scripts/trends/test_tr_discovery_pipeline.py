@@ -235,3 +235,20 @@ def test_on_time_half_hourly_runs_keep_the_sweep_at_one_per_six_hours(monkeypatc
     # slots stay six hours apart: ceil((72h + 30m) / 6h) = 13, not the 14 an unanchored tolerance gives.
     assert _sweeps(raw) == 13
     assert desk.get('lastrun', 'attempt:sweep') == '2026-12-08T12:00:00Z'
+
+
+def test_daily_expansion_and_benchmark_limits_do_not_fail_discovery(monkeypatch):
+    session, raw, desk, generate, _, _ = environment(monkeypatch)
+    def feeds(session, config, desk, now, **kwargs):
+        return [{'url': 'https://gcaptain.com/tanker', 'title': 'Tanker on fire', 'outlet': 'gCaptain',
+                 'date': now.date().isoformat(), 'provider': 'feed', 'official': False}]
+    monkeypatch.setattr(tr_feeds, 'discover', feeds)
+    for task, used in (('expansion', 1), ('grouping', 48)):
+        desk.put('calls', NOW.strftime('%Y-%m-%d') + ':' + task, used)
+    report = Report(False)
+    leads = trends_main.discover_leads(session, desk, ['seed'], KEYS, NOW, SIGNAL_ENV, [], generate, report)
+    assert len(leads) == 1
+    assert not [c for c in raw.calls if 'anthropic' in c[1]]
+    assert report.notices == ['Daily Claude limit reached for grouping; that work resumes after 00:00 UTC.',
+                              'Daily Claude limit reached for expansion; that work resumes after 00:00 UTC.']
+    assert desk.get('lastrun', 'expansion') is None  # retried after the attempt interval, not marked done

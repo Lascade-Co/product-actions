@@ -1098,3 +1098,34 @@ def test_scrapecreators_refusal_is_reported_once_per_run(world, monkeypatch):
     text = world['sent'][0][2]
     assert text.count('scrapecreators refused requests this run (HTTP 402') == 1
     assert text.count('News providers failed: scrapecreators') == 1
+
+
+def test_daily_writing_limit_stops_writing_quietly_and_keeps_events_queued(world):
+    from tr_budget import DailyLimitError
+    seen = []
+    def generate(prompt):
+        if prompt.startswith("You write"):
+            seen.append(prompt)
+            raise DailyLimitError('writing')
+        return gen([EVENT_A, EVENT_B])(prompt)
+    site = FakeSite()
+    assert world['run'](site, generate, argv=['--live']) == 0
+    assert len(seen) == 1, "after the limit, later events do not reach the writer this run"
+    assert not site.posts('/api/trends/stories')
+    events = [row['value'] for (ns, _), row in site.desk.items() if ns == 'event']
+    assert len(events) == 2 and all(e['needs_publish'] for e in events)
+    assert world['sent'][0][2].count('Daily Claude limit reached for writing') == 1
+    assert 'Run failed' not in world['sent'][0][2]
+    # Later runs the same UTC day stay quiet: no second notice.
+    assert world['run'](site, generate, argv=['--live']) == 0
+    assert 'Daily Claude limit' not in world['sent'][1][2]
+
+
+def test_daily_grouping_limit_skips_grouping_without_marking_leads_seen(world):
+    from tr_budget import DailyLimitError
+    def generate(prompt):
+        raise DailyLimitError('grouping')
+    site = FakeSite()
+    assert world['run'](site, generate, argv=['--live']) == 0
+    assert not [key for key in site.desk if key[0] in ('seen', 'event')]
+    assert 'Daily Claude limit reached for grouping' in world['sent'][0][2]
