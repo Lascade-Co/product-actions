@@ -612,6 +612,10 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     feed_config = json.loads((ROOT / "data/trends_feeds.json").read_text())
     chokepoints = json.loads((ROOT / "data/trends_chokepoints.json").read_text())
     leads = feeds(session, feed_config, desk, now, on_failure=report.notices.append)
+    # A tips-only feed (Google News) links to wrapper pages the link check can never resolve, so its
+    # items are not leads: their headlines only seed paid follow-up searches, which find the outlet.
+    tips = [l["title"] for l in leads if l.get("tip")]
+    leads = [l for l in leads if not l.get("tip")]
     from tr_benchmark import record_benchmarks
     record_benchmarks(desk, leads, now, generate, on_failure=report.notices.append,
                       on_daily_limit=lambda task: daily_limit_reached(desk, report, task, now))
@@ -662,6 +666,10 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     # Discovered headlines are follow-up queries only when they read like a maritime incident; the
     # general sweep also returns sport, markets and local news that share words like "port".
     targeted += [l.get("title", "") for l in leads if not l.get("official") and worth_searching(l.get("title", ""))]
+    targeted += [t for t in tips if worth_searching(t)]
+    if tips:
+        report.notices.append(f"Tips: {len(tips)} headlines from tips-only feeds, "
+                              f"{sum(1 for t in tips if worth_searching(t))} queued for follow-up search.")
     found, failed = targeted_search(session, targeted, now, keys, desk, active=True)
     leads.extend(vars(l) for l in found)
     report.providers_failed.extend(failed)

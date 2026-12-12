@@ -289,3 +289,23 @@ def test_only_maritime_incident_headlines_become_paid_follow_up_queries(monkeypa
 ])
 def test_worth_searching_needs_a_maritime_term_and_an_incident(title, wanted):
     assert tr_news.worth_searching(title) is wanted
+
+
+def test_tips_only_feed_headlines_seed_follow_up_searches_but_are_not_leads(monkeypatch):
+    session, raw, desk, generate, _, _ = environment(monkeypatch)
+    def feeds(session, config, desk, now, **kwargs):
+        base = {'outlet': 'Feed', 'date': now.date().isoformat(), 'provider': 'feed', 'official': False}
+        return [{**base, 'url': 'https://gcaptain.com/tanker', 'title': 'Tanker on fire', 'tip': False},
+                {**base, 'url': 'https://news.google.com/rss/articles/CBMiAA', 'tip': True,
+                 'title': 'Houthi drones target bulk carrier in the Red Sea - The National'},
+                {**base, 'url': 'https://news.google.com/rss/articles/CBMiBB', 'tip': True,
+                 'title': 'Port Vale boss purring with winning goal - Shropshire Star'}]
+    monkeypatch.setattr(tr_feeds, 'discover', feeds)
+    monkeypatch.setattr(tr_signals, 'discover', lambda *a, **kw: [])
+    asked = []
+    monkeypatch.setattr(tr_news, 'targeted_search', lambda s, q, *a, **kw: (asked.extend(q), ([], []))[1])
+    report = Report(False)
+    leads = trends_main.discover_leads(session, desk, ['seed'], KEYS, NOW, SIGNAL_ENV, [], generate, report)
+    assert [l.url for l in leads] == ['https://gcaptain.com/tanker']
+    assert asked == ['Tanker on fire', 'Houthi drones target bulk carrier in the Red Sea - The National']
+    assert 'Tips: 2 headlines from tips-only feeds, 1 queued for follow-up search.' in report.notices

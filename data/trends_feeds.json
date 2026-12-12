@@ -78,6 +78,7 @@
   {
     "name": "Google News marine incidents",
     "url": "https://news.google.com/rss/search?q=(ship%20OR%20vessel%20OR%20port)%20(sinking%20OR%20collision%20OR%20closure%20OR%20strike%20OR%20seized%20OR%20storm%20OR%20spill)%20when:6h&hl=en-US&gl=US&ceid=US:en",
-    "official": false
+    "official": false,
+    "tips_only": true
   }
 ]

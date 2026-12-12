@@ -168,3 +168,15 @@ def test_recorded_ukmto_empty_listings_are_reported_as_unavailable():
         notices = []
         assert tr_feeds.parse_feed(content.decode(), feed, NOW, on_failure=notices.append) == []
         assert notices == ['no readable items']
+
+
+def test_tips_only_feed_marks_its_items_as_tips():
+    assert [l["tip"] for l in tr_feeds.parse_feed(RSS, FEED, NOW)] == [False]
+    assert [l["tip"] for l in tr_feeds.parse_feed(RSS, {**FEED, "tips_only": True}, NOW)] == [True]
+
+
+def test_only_google_news_is_configured_as_tips_only():
+    import json
+    from pathlib import Path
+    feeds = json.loads((Path(__file__).resolve().parents[2] / "data/trends_feeds.json").read_text())
+    assert [f["name"] for f in feeds if f.get("tips_only")] == ["Google News marine incidents"]

@@ -6,6 +6,8 @@ Every run prints its full report to the (sealed) job log, whether or not Telegra
 
 A discovered headline becomes a paid follow-up (targeted) search only if it names something maritime (a ship type, port, strait, crew, navy and so on) and an incident (fire, seizure, attack, grounding, closure, delay and so on). The general sweep also returns sport, markets and local news that share words like "port" or "anchor"; those still go to grouping, which can reject them for free, but they no longer take the one paid targeted search a run gets. Signal, social and Developing-story queries are not filtered.
 
+The Google News feed is **tips-only** (`"tips_only": true` in `data/trends_feeds.json`). Its item links are `news.google.com/rss/articles/…` wrappers that Google resolves only in JavaScript, so the link check can never reach the outlet (checked 2026-12-12: 25 of 25 items rejected as an aggregator host). Its items are therefore not leads. Their headlines go through the same maritime-incident filter into the targeted-search queue, where a paid search can find the outlet's own article. The report counts tips and how many were queued.
+
 ## Feed checks
 
 HTTP 200 with RSS/XML: gCaptain, Splash247, Hellenic Shipping News, Seatrade Maritime, Offshore Energy, Google News, Maritime Executive (`/articles.rss`), and IMB (`https://icc-ccs.org/feed/`).
