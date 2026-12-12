@@ -148,7 +148,8 @@ def parse_feed(content, feed, now, *, on_failure=None):
                       "published_at": published, "published": published, "updated": updated,
                       "development_date": max(dates).date().isoformat(),
                       "first_seen": iso(now), "outlet": feed["name"],
-                      "official": is_official_url(url, [feed]), "provider": "feed"})
+                      "official": is_official_url(url, [feed]), "provider": "feed",
+                      "tip": bool(feed.get("tips_only"))})
     return leads
 
 
