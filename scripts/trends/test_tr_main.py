@@ -696,6 +696,28 @@ def test_report_escapes_and_caps_at_telegram_limit():
     text = rep.render()
     assert "A &lt;b&gt; &amp; c" in text and "x &lt; y" in text
     assert len(text) <= 4096
+    plain = rep.render_text()
+    assert "Skipped: A <b> & c (facts: x < y)" in plain and "&lt;" not in plain
+    assert "Story 199" in plain  # the log copy is never truncated
+
+
+def test_report_reaches_the_job_log_without_telegram(world, capsys):
+    env = {k: v for k, v in ENV.items() if not k.startswith("TELEGRAM_")}
+    assert world["run"](FakeSite(), gen([EVENT_A]), env=env) == 0
+    out = capsys.readouterr().out
+    assert "[trends] report:" in out and "[trends]   DRY RUN Trends pipeline" in out
+    assert f"Would publish: {DRAFT_A['title']}" in out
+    assert "[trends]   Grouping: 4 leads, 1 events (1 at importance 3+)." in out
+    assert "2 leads rejected, grouping: no qualifying maritime event: Canal grounding; Bulker aground" in out
+    assert "Telegram is not configured" in out
+
+
+def test_low_importance_events_are_reported_as_skipped(world, capsys):
+    assert world["run"](FakeSite(), gen([dict(EVENT_A, importance=2)])) == 0
+    out = capsys.readouterr().out
+    assert "Grouping: 4 leads, 1 events (0 at importance 3+)." in out
+    assert "importance 2, needs 3+" in out
+    assert "Would publish" not in out
 
 
 # ---- workflow ------------------------------------------------------------

@@ -32,33 +32,41 @@ class Report:
         self.failed.append((what, reason))
 
     def render(self) -> str:
-        head = ("<b>DRY RUN</b> " if self.dry else "") + "<b>Trends pipeline</b>"
+        """The Telegram message: HTML, capped at Telegram's length limit."""
+        return _cap(self._lines(escape, lambda s: f"<b>{s}</b>"))
+
+    def render_text(self) -> str:
+        """The same report as plain text for the job log, which has no length limit."""
+        return "\n".join(self._lines(str, str))
+
+    def _lines(self, esc, bold) -> list[str]:
+        head = (bold("DRY RUN") + " " if self.dry else "") + bold("Trends pipeline")
         lines = [head]
         if self.spent_micros is not None:
             lines.append(f"Month spend: ${self.spent_micros / 1_000_000:.2f} / $150")
-        lines.extend(escape(n) for n in self.notices)
+        lines.extend(esc(n) for n in self.notices)
         if self.daily:
-            lines.append("<b>Daily measures</b>")
-            lines.extend(escape(f"{'editorial_takedowns_corrections' if k == 'wrong_stories' else k}: {v}")
+            lines.append(bold("Daily measures"))
+            lines.extend(esc(f"{'editorial_takedowns_corrections' if k == 'wrong_stories' else k}: {v}")
                          for k, v in self.daily.items())
         if self.fatal:
-            lines.append(f"<b>Run failed:</b> {escape(self.fatal)}")
+            lines.append(f"{bold('Run failed:')} {esc(self.fatal)}")
         verb = "Would publish" if self.dry else "Published"
         for title, url, sources in self.published:
-            lines.append(f"{verb}: <b>{escape(title)}</b>")
-            lines.append(escape(url))  # plain text: Telegram links it, and no quote can break an href
+            lines.append(f"{verb}: {bold(esc(title))}")
+            lines.append(esc(url))  # plain text: Telegram links it, and no quote can break an href
             for outlet, src in sources:
-                lines.append(f"  {escape(outlet)}: {escape(src)}")
+                lines.append(f"  {esc(outlet)}: {esc(src)}")
         for what, reason in self.skipped:
-            lines.append(f"Skipped: {escape(what)} ({escape(reason)})")
+            lines.append(f"Skipped: {esc(what)} ({esc(reason)})")
         for what, reason in self.failed:
-            lines.append(f"<b>Failed:</b> {escape(what)} ({escape(reason)})")
+            lines.append(f"{bold('Failed:')} {esc(what)} ({esc(reason)})")
         if self.providers_failed:
             # Sweep, social and targeted searches each report failures; name each provider once.
-            lines.append("News providers failed: " + escape(", ".join(dict.fromkeys(self.providers_failed))))
+            lines.append("News providers failed: " + esc(", ".join(dict.fromkeys(self.providers_failed))))
         if not self.published and not self.fatal:
             lines.append(NO_STORY)
-        return _cap(lines)
+        return lines
 
 
 def summary_due(now, last_day):
