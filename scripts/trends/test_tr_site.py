@@ -182,3 +182,53 @@ def test_malformed_success_bodies_raise_site_error():
         c, _ = client(resp)
         with pytest.raises(tr_site.SiteError):
             c.upload_media("a", "cover.webp", b"x", "image/webp")
+
+
+def test_patch_signs_exact_body_and_dry_query():
+    c, s = client(FakeResponse(200, {"slug": "a", "status": "confirmed"}))
+    assert c.patch("a", {"status": "confirmed"}, dry=True)["status"] == "confirmed"
+    method, url, kw = s.calls[0]
+    assert method == "PATCH" and url.endswith("/api/trends/stories/a?dry=1")
+    assert kw["headers"]["x-mr-signature"] == expected(1_700_000_000, method, "/api/trends/stories/a?dry=1", kw["data"])
+
+
+def test_patch_rejection_is_not_success():
+    c, _ = client(FakeResponse(409, {"reason": "invalid-status-transition"}))
+    with pytest.raises(tr_site.SiteError):
+        c.patch("a", {"status": "developing"})
+
+
+def test_corrections_reads_scoped_records_not_navigation_or_related_links():
+    html = '''<nav><a href="/trends/menu-story">News</a></nav><h1>Corrections log</h1>
+    <article class="cor"><ol class="cor-list">
+      <li class="cor-item"><time datetime="2026-12-04">4 December 2026</time><span class="cor-chip-story">Story</span><h2 class="cor-title">Casualty figure corrected</h2><p class="cor-text">The source revised 10 deaths to 2.</p><p class="cor-link"><a href="/trends/ship-incident">Affected story</a></p></li>
+      <li class="cor-item"><time datetime="2026-07-30">30 July 2026</time><span class="cor-chip-chart">Chart</span><h2 class="cor-title">Chart removed</h2><p class="cor-text">A normalization artifact.</p></li>
+      <li class="cor-item"><time datetime="2026-12-05">5 December 2026</time><span class="cor-chip-takedown">Takedown</span><h2 class="cor-title">Unverified story withdrawn</h2><p class="cor-text">The report was false.</p></li>
+    </ol><aside><a href="/trends/related-story">Related</a></aside></article>'''
+    c, session = client(FakeResponse(200, text=html))
+    records = c.corrections()
+    assert len(records) == 2
+    assert records[0] == {'date':'2026-12-04','title':'Casualty figure corrected','body':'The source revised 10 deaths to 2.','scope':'story','type':'correction','slug':'ship-incident'}
+    assert records[1]['type'] == 'takedown'
+    assert session.calls[0][1] == ORIGIN + '/trends/corrections'
+    assert 'headers' not in session.calls[0][2]  # public page does not receive a signing credential
+
+
+def test_corrections_distinguishes_known_empty_from_unavailable_or_changed_markup():
+    empty = '<h1>Corrections log</h1><article class="cor"><div class="cor-empty">No corrections have been logged yet.</div></article>'
+    c, _ = client(FakeResponse(200, text=empty))
+    assert c.corrections() == []
+    chart = '<h1>Corrections log</h1><article class="cor"><ol class="cor-list"><li class="cor-item"><time datetime="2026-07-30"></time><span class="cor-chip-sitewide">Site-wide</span><h2 class="cor-title">Attribution</h2><p class="cor-text">Site description fixed.</p></li></ol></article>'
+    c, _ = client(FakeResponse(200, text=chart))
+    assert c.corrections() == []
+    for response in (FakeResponse(404), FakeResponse(503), FakeResponse(200, text='<h1>News</h1><a href="/trends/a">a</a>'), FakeResponse(200, text='<h1>Corrections log</h1><ol class="cor-list"><li class="cor-item">Broken record</li></ol>')):
+        c, _ = client(response)
+        assert c.corrections() is None
+
+
+def test_corrections_network_failure_is_not_reported_as_zero():
+    import requests
+    class Offline:
+        def request(self, *args, **kwargs):
+            raise requests.Timeout('unavailable')
+    assert tr_site.SiteClient(Offline(), ORIGIN, SECRET).corrections() is None

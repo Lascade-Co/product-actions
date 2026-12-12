@@ -51,19 +51,18 @@ def test_each_provider_response_parses_into_leads(monkeypatch):
     by = {l.provider: l for l in leads}
     assert by["gemini"].url == "https://www.reuters.com/world/tanker-seized-1"
     assert by["gemini"].date == "2026-12-03" and by["gemini"].outlet == "reuters.com"
-    assert by["openai"].url == "https://gcaptain.com/ship-fire-at-port/"
-    assert by["openai"].date == "2026-12-04" and by["openai"].topic == "ship seized"
+    assert "openai" not in by
     assert by["scrapecreators"].date == "2026-12-04"
     assert by["scrapecreators"].outlet == "tradewindsnews.com"
 
 
 def test_provider_503_is_reported_and_others_still_return(monkeypatch):
     no_sleep(monkeypatch)
-    f = Fake(routes(o=Resp(503)))
+    f = Fake(routes(g=Resp(503)))
     leads, failed = tr_news.find_news(f, ["ship seized"], NOW, KEYS)
-    assert failed == ["openai"]
-    assert {l.provider for l in leads} == {"gemini", "scrapecreators"}
-    assert sum(1 for c in f.calls if "api.openai.com" in c[1]) == 3  # 1 try + 2 retries
+    assert failed == ["gemini"]
+    assert {l.provider for l in leads} == {"scrapecreators"}
+    assert sum(1 for c in f.calls if "generativelanguage" in c[1]) == 3  # 1 try + 2 retries
 
 
 def test_network_error_is_reported(monkeypatch):
@@ -77,7 +76,7 @@ def test_missing_key_skips_provider_and_is_listed(monkeypatch):
     no_sleep(monkeypatch)
     f = Fake(routes())
     leads, failed = tr_news.find_news(f, ["a"], NOW, {"gemini": "k"})
-    assert failed == ["openai: no key", "scrapecreators: no key"]
+    assert failed == ["scrapecreators: no key"]
     assert {l.provider for l in leads} == {"gemini"}
     assert not any("openai" in c[1] or "scrapecreators" in c[1] for c in f.calls)
 
@@ -116,7 +115,8 @@ def test_a_lead_dated_three_days_ago_is_dropped(monkeypatch):
     no_sleep(monkeypatch)
     f = Fake(routes(g=gemini(text="2026-12-01 Tanker seized off Oman"), o=openai(date="2026-12-02"),
                     s=sc([{"url": "https://a.com/b/c", "title": "Old seizure", "date": "2026-11-30"},
-                          {"url": "https://a.com/b/d", "title": "Undated seizure"}])))
+                          {"url": "https://a.com/b/d", "title": "Undated seizure"},
+                          {"url": "https://gcaptain.com/ship-fire-at-port/", "title": "Fire", "date": "2026-12-02"}])))
     leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
     assert {l.url for l in leads} == {"https://gcaptain.com/ship-fire-at-port/", "https://a.com/b/d"}
     # 2026-12-02 is exactly 48h before NOW's day: kept; 12-01 and 11-30 dropped; undated kept.
@@ -217,7 +217,153 @@ def test_strip_tracking_drops_only_tracking_params_and_the_fragment():
 
 def test_lead_urls_lose_tracking_params(monkeypatch):
     no_sleep(monkeypatch)
-    f = Fake(routes(o=openai(url="https://gcaptain.com/ship-fire-at-port/?utm_source=openai"), s=sc([])))
+    f = Fake(routes(s=sc([{"url": "https://gcaptain.com/ship-fire-at-port/?utm_source=search", "title": "Ship fire", "date": "2026-12-04"}])))
     leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
     assert "https://gcaptain.com/ship-fire-at-port/" in [l.url for l in leads]
     assert not any("utm_" in l.url for l in leads)
+
+
+def test_targeted_search_cache_and_cap(monkeypatch):
+    no_sleep(monkeypatch)
+    from tr_news import targeted_search
+    class Desk:
+        def __init__(self): self.values = {}; self.expires = []
+        def list(self, ns): return [{"key":key,"value":value,"expiresAt":None} for (namespace,key),value in self.values.items() if namespace == ns]
+        def delete(self, ns, key): self.values.pop((ns,key),None)
+        def get(self, ns, key, default=None): return self.values.get((ns, key), default)
+        def put(self, ns, key, value, expires_at=None):
+            self.values[(ns, key)] = value
+            if ns == "cache":
+                self.expires.append(expires_at)
+    desk = Desk()
+    raw = Fake(routes())
+    leads, failed = targeted_search(raw, ['tanker fire', 'port closure'], NOW, KEYS, desk, active=True)
+    assert leads and not failed
+    assert len(raw.calls) == 1 and '/google/search' in raw.calls[0][1]
+    assert desk.expires == ['2026-12-04T12:30:00Z']
+    again, _ = targeted_search(raw, ['tanker fire'], NOW, KEYS, desk, active=True)
+    assert len(raw.calls) == 2 and leads[0] in again
+    assert raw.calls[-1][2]["params"]["query"] == "port closure news"
+
+
+def test_sweep_uses_rotation_and_never_openai(monkeypatch):
+    no_sleep(monkeypatch)
+    from tr_news import sweep_topics
+    topics = [f'topic {i}' for i in range(15)]
+    assert len(sweep_topics(topics, NOW)) == 3
+    assert set(sweep_topics(topics, NOW)).isdisjoint(sweep_topics(topics, NOW.replace(hour=18)))
+    raw = Fake(routes())
+    tr_news.find_news(raw, ['seizure'], NOW, KEYS)
+    assert not any('api.openai.com' in c[1] for c in raw.calls)
+    config = raw.calls[0][2]['json']['generationConfig']
+    assert config['maxOutputTokens'] == 512 and config['thinkingConfig']['thinkingBudget'] == 0
+
+
+def test_search_leads_keep_first_seen_to_seconds(monkeypatch):
+    no_sleep(monkeypatch)
+    leads, _ = tr_news.find_news(Fake(routes()), ['ship seized'], NOW, KEYS)
+    assert leads[0].first_seen == '2026-12-04T12:00:00Z'
+
+
+class SearchDesk:
+    def __init__(self):
+        self.values = {}
+        self.expiries = {}
+        self.now = NOW
+    def list(self, ns):
+        return [{"key":key,"value":value,"expiresAt":self.expiries.get((namespace,key))}
+                for (namespace,key),value in self.values.items() if namespace == ns
+                and (not self.expiries.get((namespace,key)) or datetime.fromisoformat(self.expiries[namespace,key].replace("Z","+00:00")) > self.now)]
+    def delete(self, ns, key):
+        self.values.pop((ns,key),None)
+    def get(self, ns, key, default=None):
+        return self.values.get((ns, key), default)
+    def put(self, ns, key, value, expires_at=None):
+        self.values[ns,key] = value
+        self.expiries[ns,key] = expires_at
+    def expire_cache(self):
+        self.values = {key:value for key,value in self.values.items() if key[0] != 'cache'}
+
+
+def test_targeted_search_rotates_unseen_then_oldest_even_after_failures(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk = SearchDesk()
+    raw = Fake(routes(s=Resp(503)))
+    queries = ['first ship', 'second ship', 'third ship']
+    searched = []
+    for run in range(4):
+        start = len(raw.calls)
+        tr_news.targeted_search(raw, queries, NOW + timedelta(minutes=15*run), KEYS, desk, active=True)
+        attempted = {call[2]['params']['query'] for call in raw.calls[start:]}
+        assert len(attempted) == 1
+        searched.append(attempted.pop())
+    assert searched == ['first ship news', 'second ship news', 'third ship news', 'first ship news']
+
+
+def test_targeted_search_cache_does_not_hide_unsearched_queries_or_later_cached_results(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk = SearchDesk()
+    raw = Fake(routes())
+    first, _ = tr_news.targeted_search(raw, ['first ship'], NOW, KEYS, desk, active=True)
+    # Cached first ship is behind more uncached work than the call cap.
+    found, _ = tr_news.targeted_search(raw, ['second ship','third ship','first ship'], NOW+timedelta(minutes=15), KEYS, desk, active=True)
+    assert len(raw.calls) == 2
+    assert first[0] in found
+    assert [call[2]['params']['query'] for call in raw.calls] == ['first ship news','second ship news']
+    desk.expire_cache()
+    tr_news.targeted_search(raw, ['first ship','second ship','third ship'], NOW+timedelta(minutes=45), KEYS, desk, active=True)
+    assert raw.calls[-1][2]['params']['query'] == 'third ship news'
+
+
+def test_unattempted_social_queries_survive_runs_without_another_social_sweep(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk, raw = SearchDesk(), Fake(routes())
+    tr_news.targeted_search(raw, ['social first','social second','social third'], NOW, KEYS, desk, active=True)
+    queued = desk.list('search_queue')
+    assert {entry['value']['query'] for entry in queued} == {'social second','social third'}
+    assert {entry['expiresAt'] for entry in queued} == {'2026-12-04T18:00:00Z'}
+    for minutes in (15,30):
+        before = len(raw.calls)
+        desk.now = NOW + timedelta(minutes=minutes)
+        # There is no social sweep on the intervening fast runs.
+        tr_news.targeted_search(raw, [], desk.now, KEYS, desk, active=False)
+        assert len(raw.calls) == before + 1
+    assert [call[2]['params']['query'] for call in raw.calls] == ['social first news','social second news','social third news']
+    assert desk.list('search_queue') == []
+    # Drained queries preserve the original active-query 30-minute cache policy.
+    cache_expiries = {value for (ns,key),value in desk.expiries.items() if ns == 'cache'}
+    assert '2026-12-04T13:00:00Z' in cache_expiries
+
+
+def test_unattempted_social_queries_expire_after_six_hours(monkeypatch):
+    from datetime import timedelta
+    no_sleep(monkeypatch)
+    desk, raw = SearchDesk(), Fake(routes())
+    tr_news.targeted_search(raw, ['social first','stale social'], NOW, KEYS, desk, active=True)
+    assert len(desk.list('search_queue')) == 1
+    desk.now = NOW + timedelta(hours=6)
+    assert desk.list('search_queue') == []  # Same expiry filtering as the desk API.
+    before = len(raw.calls)
+    found, errors = tr_news.targeted_search(raw, [], desk.now, KEYS, desk, active=True)
+    assert found == [] and errors == [] and len(raw.calls) == before
+
+
+def test_queued_social_queries_remain_isolated_from_live_desk(monkeypatch):
+    from tr_desk import DeskClient
+    from tr_site import SiteClient
+    from test_tr_main import FakeSite
+    no_sleep(monkeypatch)
+    site_http = FakeSite()
+    site = SiteClient(site_http, 'https://site.test', 'fixture')
+    raw = Fake(routes())
+    tr_news.targeted_search(raw, ['social first','social second'], NOW, KEYS, DeskClient(site,dry=True), active=True)
+    assert any(ns == 'dry:search_queue' for ns,key in site_http.desk)
+    before = len(raw.calls)
+    tr_news.targeted_search(raw, [], NOW, KEYS, DeskClient(site), active=True)
+    assert len(raw.calls) == before
+    tr_news.targeted_search(raw, [], NOW, KEYS, DeskClient(site,dry=True), active=True)
+    assert len(raw.calls) == before + 1
+    assert not any(ns == 'search_queue' for ns,key in site_http.desk)

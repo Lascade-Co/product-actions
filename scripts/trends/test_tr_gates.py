@@ -298,7 +298,8 @@ def test_sources_gate_stale_published_date_fails_against_now():
 
 
 def test_sources_gate_stale_lead_date_fails_against_now():
-    f = fails(gate="sources", lead_dates=["2026-12-03", "2026-11-26"])
+    undated = [SOURCES[0], src("https://www.b.co.uk/world/2", TEXT_B, None)]
+    f = fails(gate="sources", sources=undated, lead_dates=["2026-12-03", "2026-11-26"])
     assert f and f[0].startswith("sources: stale source") and "2026-11-26" in f[0]
     assert not fails(gate="sources", lead_dates=["2026-11-27", None])
     assert not fails(gate="sources", lead_dates=[None, None])
@@ -351,3 +352,30 @@ def test_event_date_that_no_source_supports_fails():
     assert tr_gates._gate_event_date("2026-12-02", [s]) == "date: event date 2026-12-02 is not supported by any source"
     assert tr_gates._gate_event_date("2026-11-08", [s]), "Nov 28 must not match Nov 8"
     assert tr_gates._gate_event_date("2026-11-02", [s]), "Nov 28 must not match Nov 2"
+
+
+def test_declared_follow_up_requires_the_predecessor_link_in_story_text():
+    assert fails(draft(follow_up_of='old-story'), 'links', index=[REL]) == [
+        'links: follow-up must link to predecessor: old-story']
+    unrelated = {**REL, 'slug': 'another-story'}
+    d = linked(url=tr_gates.SITE_TREND + 'another-story')
+    d['follow_up_of'] = 'old-story'
+    assert fails(d, 'links', index=[REL, unrelated]) == [
+        'links: follow-up must link to predecessor: old-story']
+    d = linked()
+    d['follow_up_of'] = 'old-story'
+    assert not fails(d, 'links', index=[REL])
+
+
+@pytest.mark.parametrize('field', ['modified', 'development_date'])
+def test_fresh_source_modification_overrides_older_lead_date(field):
+    updated = src('https://b.com/correction', TEXT_B, '2026-11-20')
+    setattr(updated, field, '2026-12-04T11:00:00Z')
+    assert not fails(gate='sources', sources=[SOURCES[0], updated],
+                     lead_dates=['2026-12-03', '2026-11-20'])
+
+
+def test_fresh_lead_date_overrides_older_page_metadata_for_run_freshness():
+    old_page = src('https://b.com/news', TEXT_B, '2026-11-26')
+    assert not fails(gate='sources', sources=[SOURCES[0], old_page], event='2026-11-30',
+                     lead_dates=['2026-12-03', '2026-12-04'])

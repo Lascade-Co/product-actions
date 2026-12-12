@@ -107,6 +107,18 @@ class SiteClient:
             raise SiteError(f"media upload: site returned {resp.status_code}", resp.status_code)
         return self._json(resp, "url", "media upload")
 
+    def patch(self, slug: str, changes: dict, dry: bool = False) -> dict:
+        path = "/api/trends/stories/" + quote(slug, safe="") + ("?dry=1" if dry else "")
+        body = json.dumps(changes, ensure_ascii=False).encode("utf-8")
+        resp = self._send("PATCH", path, body, "application/json")
+        self._check(resp, "story patch")
+        if resp.status_code != 200:
+            raise SiteError(f"story patch: site returned {resp.status_code}", resp.status_code)
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise SiteError("story patch: malformed response", resp.status_code) from e
+
     def story_text(self, slug: str) -> str:
         """Visible text of the public story page; empty when the page does not exist."""
         resp = self._request("GET", f"{self.origin}/trends/{quote(slug, safe='')}", timeout=TIMEOUT)
@@ -119,3 +131,55 @@ class SiteClient:
         for tag in soup(["script", "style", "nav", "header", "footer"]):
             tag.decompose()
         return " ".join(soup.get_text(" ").split())
+
+    def corrections(self) -> list[dict] | None:
+        """Story corrections/takedowns in the public log; None means not measured.
+
+        Select explicit correction records, never arbitrary links. Chart and sitewide
+        fixes are outside the wrong-story measure. Missing/changed markup is unknown,
+        rather than a misleading zero. This page is public and receives no signature.
+        """
+        from datetime import date
+        from urllib.parse import urljoin, urlparse
+        try:
+            response = self._request("GET", f"{self.origin}/trends/corrections", timeout=TIMEOUT)
+        except SiteUnavailable:
+            return None
+        if response.status_code != 200:
+            return None
+        soup = BeautifulSoup(response.text, "html.parser")
+        heading = soup.find("h1")
+        if not heading or heading.get_text(" ", strip=True).lower() != "corrections log":
+            return None
+        if soup.select_one("article.cor .cor-empty"):
+            return []
+        listing = soup.select_one("article.cor ol.cor-list")
+        if listing is None:
+            return None
+        result = []
+        for item in listing.select("li.cor-item"):
+            time_tag = item.select_one("time[datetime]")
+            title = item.select_one(".cor-title")
+            body = item.select_one(".cor-text")
+            scope_tag = item.select_one(".cor-chip-story, .cor-chip-takedown, .cor-chip-chart, .cor-chip-sitewide")
+            if time_tag is None or title is None or body is None or scope_tag is None:
+                return None
+            try:
+                corrected_date = date.fromisoformat(time_tag["datetime"]).isoformat()
+            except ValueError:
+                return None
+            scope = next(name.removeprefix("cor-chip-") for name in scope_tag.get("class", [])
+                         if name in {"cor-chip-story", "cor-chip-takedown", "cor-chip-chart", "cor-chip-sitewide"})
+            if scope not in ("story", "takedown"):
+                continue
+            link = item.select_one(".cor-link a[href]")
+            slug = None
+            if link:
+                parsed = urlparse(urljoin(self.origin, link["href"]))
+                parts = parsed.path.strip("/").split("/")
+                if parsed.netloc == urlparse(self.origin).netloc and len(parts) == 2 and parts[0] == "trends":
+                    slug = parts[1]
+            result.append({"date": corrected_date, "title": title.get_text(" ", strip=True),
+                           "body": body.get_text(" ", strip=True), "scope": scope,
+                           "type": "takedown" if scope == "takedown" else "correction", "slug": slug})
+        return result
