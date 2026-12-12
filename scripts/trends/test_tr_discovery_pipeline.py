@@ -254,3 +254,38 @@ def test_daily_expansion_and_benchmark_limits_do_not_fail_discovery(monkeypatch)
     assert report.notices == ['Daily Claude limit reached for grouping; that work resumes after 00:00 UTC.',
                               'Daily Claude limit reached for expansion; that work resumes after 00:00 UTC.']
     assert desk.get('lastrun', 'expansion') is None  # retried after the attempt interval, not marked done
+
+
+def test_only_maritime_incident_headlines_become_paid_follow_up_queries(monkeypatch):
+    session, raw, desk, generate, _, _ = environment(monkeypatch)
+    titles = ['‘Fox in the box’ Keyrol Figueroa gets Port Vale boss purring with winning goal - Shropshire Star',
+              'PDO: The Anchor Held, But The Ship Is Rocking (NYSE:PDO) - Seeking Alpha',
+              'gulfnews.com',
+              'Tanker on fire off Fujairah, crew evacuated']
+    def feeds(session, config, desk, now, **kwargs):
+        return [{'url': f'https://publisher.test/{i}', 'title': t, 'outlet': 'Publisher',
+                 'date': now.date().isoformat(), 'provider': 'feed', 'official': False} for i, t in enumerate(titles)]
+    monkeypatch.setattr(tr_feeds, 'discover', feeds)
+    monkeypatch.setattr(tr_signals, 'discover', lambda *a, **kw: [])
+    asked = []
+    def targeted(session, queries, now, keys, desk, active=False):
+        asked.extend(queries)
+        return [], []
+    monkeypatch.setattr(tr_news, 'targeted_search', targeted)
+    trends_main.discover_leads(session, desk, ['seed'], KEYS, NOW, SIGNAL_ENV, [], generate, Report(False))
+    assert asked == ['Tanker on fire off Fujairah, crew evacuated']
+
+
+@pytest.mark.parametrize('title, wanted', [
+    ('Tanker on fire off Fujairah, crew evacuated', True),
+    ('Houthi missile strikes bulk carrier in the Red Sea', True),
+    ('Panama Canal halts transits after grounding', True),
+    ('Container ship collides with anchored tanker on the Danube', True),
+    ('‘Fox in the box’ Keyrol Figueroa gets Port Vale boss purring with winning goal', False),
+    ('PDO: The Anchor Held, But The Ship Is Rocking (NYSE:PDO) - Seeking Alpha', False),
+    ('What Punta Gorda Public Works does behind-the-scenes for storm maintenance', False),
+    ('gulfnews.com', False),
+    ('', False),
+])
+def test_worth_searching_needs_a_maritime_term_and_an_incident(title, wanted):
+    assert tr_news.worth_searching(title) is wanted

@@ -2,6 +2,10 @@
 
 Checked 2026-12-05. Feed reads are free HTTP requests. Failed sources are logged and reported in Telegram; they do not suppress working sources. Discovery never marks an item seen; the caller must persist its event first and then call `mark_seen`. Updated timestamps cause an item to re-enter while retaining its original `first_seen`.
 
+Every run prints its full report to the (sealed) job log, whether or not Telegram is configured. The report says what grouping made of the run's leads: how many leads and events, how many events reached importance 3, and up to ten example headlines for each rejection reason.
+
+A discovered headline becomes a paid follow-up (targeted) search only if it names something maritime (a ship type, port, strait, crew, navy and so on) and an incident (fire, seizure, attack, grounding, closure, delay and so on). The general sweep also returns sport, markets and local news that share words like "port" or "anchor"; those still go to grouping, which can reject them for free, but they no longer take the one paid targeted search a run gets. Signal, social and Developing-story queries are not filtered.
+
 ## Feed checks
 
 HTTP 200 with RSS/XML: gCaptain, Splash247, Hellenic Shipping News, Seatrade Maritime, Offshore Energy, Google News, Maritime Executive (`/articles.rss`), and IMB (`https://icc-ccs.org/feed/`).

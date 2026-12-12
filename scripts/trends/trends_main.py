@@ -566,6 +566,25 @@ def _remember_rejections(desk, rejected, now):
                               'reason': row['reason'], 'source_hash': getattr(lead, 'source_hash', None)}, expires_at=iso_z(now + timedelta(days=7)))
 
 
+GROUPING_EXAMPLES = 10  # rejected lead titles listed per run, so the log shows what discovery brought in
+
+
+def _grouping_summary(gated, events, rejected) -> list[str]:
+    """Report lines saying what grouping made of this run's leads."""
+    strong = sum(1 for ev in events if ev["importance"] >= 3)
+    lines = [f"Grouping: {len(gated)} leads, {len(events)} events ({strong} at importance 3+)."]
+    reasons = {}
+    for row in rejected:
+        lead = row["lead"]
+        title = lead.get("title") if isinstance(lead, dict) else getattr(lead, "title", "")
+        reasons.setdefault(row["reason"], []).append(str(title or "untitled")[:120])
+    for reason, titles in reasons.items():
+        shown = "; ".join(titles[:GROUPING_EXAMPLES])
+        more = f" (+{len(titles) - GROUPING_EXAMPLES} more)" if len(titles) > GROUPING_EXAMPLES else ""
+        lines.append(f"{len(titles)} leads rejected, {reason}: {shown}{more}")
+    return lines
+
+
 def _why(error) -> str:
     """A short, URL-free reason for a skipped Claude step."""
     if isinstance(error, ClaudeError):
@@ -586,7 +605,7 @@ def daily_limit_reached(desk, report, task, now):
 def discover_leads(session, desk, topics, keys, now, env, index, generate, report):
     from tr_feeds import discover as feeds
     from tr_signals import discover as signals
-    from tr_news import sweep_topics, targeted_search
+    from tr_news import sweep_topics, targeted_search, worth_searching
     from tr_social import discover as social
     from tr_topics import active_topics, expand
     from tr_budget import SOCIAL_INTERVAL_HOURS
@@ -640,7 +659,9 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     targeted = [q["query"] if isinstance(q, dict) else q for q in queries]
     targeted += [e["value"].get("title", "") for e in open_rows
                  if e["value"].get("status") == "developing"]
-    targeted += [l.get("title", "") for l in leads if not l.get("official")]
+    # Discovered headlines are follow-up queries only when they read like a maritime incident; the
+    # general sweep also returns sport, markets and local news that share words like "port".
+    targeted += [l.get("title", "") for l in leads if not l.get("official") and worth_searching(l.get("title", ""))]
     found, failed = targeted_search(session, targeted, now, keys, desk, active=True)
     leads.extend(vars(l) for l in found)
     report.providers_failed.extend(failed)
@@ -694,9 +715,11 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                  if not _processed_version(desk, lead, unfinished)]
         by_url = {lead.url: (lead, res) for lead, res in gated}
         rejected = []
+        grouped = False
         try:
             events = group_events([l for l, _ in gated], run.index, open_events, generate=generate, now=now,
                                   rejected=rejected)
+            grouped = True
         except DailyLimitError as error:
             # Ungrouped leads are not marked seen; they are grouped once the limit resets.
             daily_limit_reached(desk, report, error.task, now)
@@ -706,6 +729,8 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             report.notices.append(f"Grouping skipped this run ({_why(error)}).")
             events = []
         _remember_rejections(desk, rejected, now)
+        if grouped and gated:
+            report.notices.extend(_grouping_summary(gated, events, rejected))
         paused = False  # a daily Claude limit for per-event work was reached this run
         for ev in events:
             try:
@@ -714,6 +739,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                 if any(row['value']['event_id'] == ev['event_id'] for row in desk.list('pending')):
                     continue
                 if ev['importance'] < 3:
+                    report.skip(ev.get("title", "event"), f"importance {ev['importance']}, needs 3+")
                     continue
                 # Index identities survive desk expiry; re-fetch prior URLs as retained incident evidence.
                 if not ev.get("sources"):
@@ -891,6 +917,11 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
 
 
 def _deliver(report: Report, env, send) -> None:
+    # The job log always gets the full report (it is sealed), so a run that finds nothing says why
+    # even when Telegram is not configured.
+    print("[trends] report:")
+    for line in report.render_text().splitlines():
+        print(f"[trends]   {line}")
     token, chat = env.get("TELEGRAM_BOT_TOKEN") or "", env.get("TELEGRAM_CHAT_ID") or ""
     if not token or not chat:
         print("[trends] Telegram is not configured; report not sent")

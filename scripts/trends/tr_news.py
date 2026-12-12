@@ -203,6 +203,30 @@ def _routine_only(text: str) -> bool:
     return bool(ROUTINE.search(text)) and not NEWSWORTHY.search(text)
 
 
+# A headline earns a paid follow-up search only if it names something maritime AND an incident.
+# Either alone lets in noise: "Port Vale boss purring with winning goal", "The Anchor Held, But The
+# Ship Is Rocking" (markets), "Punta Gorda Public Works ... storm maintenance".
+MARITIME_TERM = re.compile(
+    r"\b(ships?|shipping|vessels?|tankers?|freighters?|carriers?|bulkers?|boxships?|container ?ships?|"
+    r"cargo ?ships?|ports?|harbou?rs?|anchorage|terminals?|straits?|canal|maritime|naval|navy|"
+    r"coast ?guard|crew|seafarers?|sailors?|ferr(?:y|ies)|cruise|yachts?|tugs?|barges?|trawlers?|"
+    r"fishing boats?|boats?|lng|lpg|vlcc|offshore|houthis?|ukmto|hormuz|suez|bab[- ]el[- ]mandeb|"
+    r"red sea|malacca|bosphorus|panama canal)\b", re.I)
+INCIDENT_TERM = re.compile(
+    r"\b(fires?|blaze|ablaze|burn\w*|collision|collid\w*|seiz\w*|attack\w*|struck|hit|explosions?|"
+    r"blasts?|explod\w*|sank|sinks?|sinking|sunk|capsiz\w*|aground|grounded|grounding|detain\w*|"
+    r"closures?|closed|shut|strikes?|spills?|leak\w*|hijack\w*|pirac\w*|pirates?|boarded|missing|"
+    r"rescued?|dead|deaths?|killed|injur\w*|disabled|adrift|drones?|missiles?|projectiles?|blockade\w*|"
+    r"congestion|delays?|disrupt\w*|halt\w*|suspend\w*|evacuat\w*|abandon\w*|distress|mayday|"
+    r"typhoon|cyclone|hurricane|storm|incident|accident|emergency|sanction\w*|diverts?|diverted)\b", re.I)
+
+
+def worth_searching(title: str) -> bool:
+    """True if a headline is specific enough to spend a paid follow-up search on."""
+    text = str(title or "")
+    return bool(MARITIME_TERM.search(text) and INCIDENT_TERM.search(text))
+
+
 def find_news(session, topics: list[str], now: datetime, keys: dict, *, providers=None) -> tuple[list[Lead], list[str]]:
     """Leads from every provider for every topic, plus the names of providers that failed."""
     if now.tzinfo is None:
