@@ -38,15 +38,9 @@
     "official": false
   },
   {
-    "name": "UKMTO Warnings",
-    "url": "https://www.ukmto.org/ukmto-products/warnings",
-    "kind": "page",
-    "item_selector": "a[href*='.pdf']",
-    "official": true
-  },
-  {
-    "name": "UKMTO Advisories",
-    "url": "https://www.ukmto.org/ukmto-products/advisories",
+    "name": "UKMTO Notices",
+    "url": "https://www.ukmto.org/ukmto-products/notices",
+    "date_format": "%d/%m/%Y",
     "kind": "page",
     "item_selector": "a[href*='.pdf']",
     "official": true
@@ -55,7 +49,9 @@
     "name": "MARAD",
     "url": "https://www.maritime.dot.gov/msci-advisories",
     "kind": "page",
-    "item_selector": "a[href*='/msci/']",
+    "item_selector": "tr a[href*='/msci/20']",
+    "date_column": "Effective Date",
+    "date_format": "%m/%d/%Y",
     "official": true
   },
   {
@@ -65,12 +61,15 @@
   },
   {
     "name": "US Coast Guard",
-    "url": "https://www.news.uscg.mil/DesktopModules/ArticleCS/RSS.ashx?ContentType=1&Site=1756&max=50",
+    "url": "https://content.govdelivery.com/accounts/USDHSCG/feed.rss",
+    "official_path": "/accounts/USDHSCG/bulletins/[0-9a-fA-F]+",
+    "allowed_hosts": ["news.uscg.mil"],
     "official": true
   },
   {
     "name": "JMIC",
-    "url": "https://www.ukmto.org/indian-ocean/jmic",
+    "url": "https://www.ukmto.org/partner-products/jmic-products",
+    "date_format": "%d/%m/%Y",
     "kind": "page",
     "item_selector": "a[href*='.pdf']",
     "official": true

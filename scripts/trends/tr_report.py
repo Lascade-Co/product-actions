@@ -1,4 +1,5 @@
 """The one Telegram message a Trends pipeline run sends (HTML parse mode)."""
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from statistics import median
@@ -18,6 +19,8 @@ class Report:
     failed: list[tuple[str, str]] = field(default_factory=list)
     providers_failed: list[str] = field(default_factory=list)
     fatal: str = ""
+    stalled: bool = False
+    limited: bool = False
     spent_micros: int | None = None
     daily: dict = field(default_factory=dict)
     notices: list[str] = field(default_factory=list)
@@ -65,7 +68,14 @@ class Report:
             # Sweep, social and targeted searches each report failures; name each provider once.
             lines.append("News providers failed: " + esc(", ".join(dict.fromkeys(self.providers_failed))))
         if not self.published and not self.fatal:
-            lines.append(NO_STORY)
+            if self.failed or self.providers_failed:
+                lines.append('No publication: processing or provider failures occurred.')
+            elif self.limited:
+                lines.append('No publication: daily processing limit reached.')
+            elif self.skipped:
+                lines.append('No publication: see skipped items above.')
+            else:
+                lines.append(NO_STORY)
         return lines
 
 
@@ -83,6 +93,33 @@ def _timestamp(raw):
         return value if value.tzinfo else None
     except ValueError:
         return None
+
+
+def publication_health(report, desk, index, now, lead_count, event_count):
+    """Use server publication times, not event dates, updates, or preview timestamps."""
+    if report.dry or report.published:
+        return
+    latest = max((dt for row in index if (dt := _timestamp(row.get('publishedAt'))) and dt <= now), default=None)
+    cutoff = now - timedelta(hours=24)
+    if (latest and latest > cutoff) or desk.get('alerts', 'publication-stall'):
+        return
+
+    # This particular half-hour can be quiet. Include recent desk decisions, counting each event once.
+    reasons = Counter()
+    for row in desk.list('event'):
+        event = row['value']
+        decision = event.get('rejected') or event.get('claude_attempts') or {}
+        when = _timestamp(decision.get('at') or event.get('updated_at'))
+        if decision.get('reason') and when and cutoff <= when <= now:
+            reasons[decision['reason'][:120]] += 1
+    summary = '; '.join(f'{count} × {reason}' for reason, count in reasons.most_common(5))
+    last = latest.isoformat() if latest else 'none in the 30-day index'
+    report.stalled = True
+    report.notices.insert(0, f'ALERT: No Trends publication in 24 hours. Last publication: {last}. '
+                             f'This run: {lead_count} link-checked leads, {event_count} events, '
+                             f'{len(report.failed)} failures, {len(report.skipped)} skips.'
+                             + (f' Recent blocked events: {summary}.' if summary else ''))
+    desk.put('alerts', 'publication-stall', True, expires_at=(now + timedelta(hours=24)).isoformat().replace('+00:00', 'Z'))
 
 
 def measures(index, leads, corrections, now, traffic=None):

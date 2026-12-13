@@ -22,6 +22,24 @@ def test_social_ports_four_search_shapes_without_followup_calls():
     assert raw.calls[3][2]['params'] == {'query': 'ship incident'}
 
 
+def test_shared_refusal_is_not_four_social_source_failures():
+    from tr_social import discover
+    raw = Fake({})
+    raw.refused = {'scrapecreators': 402}
+    assert discover(raw, ['ship incident'], NOW, 'test') == ([], ['scrapecreators'])
+    assert not raw.calls
+
+
+def test_social_reports_bad_payload_and_http_failure_without_untrusted_text(capsys):
+    from tr_social import discover
+    raw = Fake({'/reddit/search': Resp(payload={'success': False}),
+                '/tiktok/': Resp(429, payload={'message': 'SECRET'}),
+                '/instagram/': Resp(payload={'data': []}), '/youtube/': Resp(payload={'videos': []})})
+    assert discover(raw, ['SECRET'], NOW, 'test') == ([], ['reddit', 'tiktok'])
+    log = capsys.readouterr().out
+    assert 'HTTP 429' in log and 'SECRET' not in log
+
+
 def test_social_old_posts_and_duplicate_queries_do_not_trigger_news(monkeypatch):
     from tr_social import discover
     import tr_news

@@ -196,6 +196,8 @@ def world(monkeypatch, tmp_path):
                     event.setdefault('title', event.get('why','event'))
                 return result
             if task == 'agreement':
+                if state.get('agreement_errors'):
+                    raise state['agreement_errors'].pop(0)
                 if state.get('verdict'):
                     return state['verdict']
                 block = re.search(r'<sources>(.*?)</sources>', prompt, re.S).group(1)

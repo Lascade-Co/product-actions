@@ -68,11 +68,34 @@ def _xml_items(content):
                "summary": values.get("description") or values.get("summary", "")}
 
 
+def _printed_date(container, numeric_format):
+    # UK and US listings use opposite month/day orders. Require a single
+    # unambiguous date in this product or selected table cell.
+    dates = re.findall(r"\b\d{1,2}(?:/\d{1,2}/| [A-Za-z]{3,9} )\d{4}\b", container.get_text(" ", strip=True))
+    if len(dates) != 1:
+        return None
+    if "/" not in dates[0]:
+        return _date(dates[0])
+    try:
+        return datetime.strptime(dates[0], numeric_format).date().isoformat()
+    except ValueError:
+        return None
+
+
 def _page_items(content, feed):
     soup = BeautifulSoup(content, "html.parser")
     for anchor in soup.select(feed.get("item_selector", "article a[href], .views-row a[href], a[href*='.pdf']")):
         url = urljoin(feed["url"], anchor.get("href", ""))
         container = anchor.find_parent(["article", "li", "tr"]) or anchor.parent
+        if feed.get("date_column"):
+            # MARAD also lists an expiration date; never treat it as a new advisory.
+            table = anchor.find_parent("table")
+            headers = [th.get_text(" ", strip=True).lower() for th in table.select("th")] if table else []
+            cells = container.find_all("td", recursive=False)
+            column = feed["date_column"].lower()
+            if column not in headers or headers.index(column) >= len(cells):
+                continue
+            container = cells[headers.index(column)]
         date = container.find("time") if container else None
         published = (date.get("datetime") or date.get_text(" ", strip=True)) if date else None
         if not published and container:
@@ -80,9 +103,11 @@ def _page_items(content, feed):
             if meta:
                 published = meta.get("datetime") or meta.get("data-published") or meta.get_text(" ", strip=True)
         # Official PDF products encode their issue date in the filename.
-        if not timestamp(published):
-            match = re.search(r"/(20\d{2})(\d{2})(\d{2})[-_]", url)
+        if not timestamp(published) and not feed.get("date_column"):
+            match = re.search(r"/(20\d{2})(\d{2})(\d{2})[-_]", urlparse(url).path)
             published = "-".join(match.groups()) if match else None
+        if feed.get("date_format") and not timestamp(published):
+            published = _printed_date(container, feed["date_format"])
         yield {"item_id": url, "url": url, "title": anchor.get_text(" ", strip=True),
                "published_at": published, "updated": None, "summary": ""}
 
@@ -106,7 +131,13 @@ def is_official_url(url, feeds):
         if not feed.get("official"):
             continue
         authority = (urlparse(feed["url"]).hostname or "").lower().removeprefix("www.")
-        allowed = [authority] + [name.lower().removeprefix("www.") for name in feed.get("allowed_hosts", [])]
+        allowed = [name.lower().removeprefix("www.") for name in feed.get("allowed_hosts", [])]
+        if feed.get("official_path"):
+            # Shared bulletin hosts are not authorities outside this exact account.
+            if parsed.netloc.lower() == authority and not parsed.params and re.fullmatch(feed["official_path"], parsed.path):
+                return True
+        else:
+            allowed.append(authority)
         if any(domain and (host == domain or host.endswith("." + domain)) for domain in allowed):
             return True
     return False

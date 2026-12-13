@@ -138,21 +138,54 @@ def test_trade_press_feed_failure_also_reports_safe_notice():
     assert notices == ['Feed Trade press unavailable (HTTP 503).']
 
 
-def test_ukmto_configuration_fetches_warning_and_advisory_lists_not_category():
+def configured(name):
     import json
     from pathlib import Path
     feeds = json.loads((Path(__file__).resolve().parents[2] / 'data/trends_feeds.json').read_text())
-    ukmto = [feed for feed in feeds if feed['name'].startswith('UKMTO')]
-    assert {feed['url'] for feed in ukmto} == {
-        'https://www.ukmto.org/ukmto-products/warnings',
-        'https://www.ukmto.org/ukmto-products/advisories',
-    }
-    assert all(feed['official'] and feed['kind'] == 'page' and
-               feed['item_selector'] == "a[href*='.pdf']" for feed in ukmto)
+    return next(f for f in feeds if f['name'].startswith(name))
+
+
+def test_ukmto_combined_notices_include_warnings_and_advisories():
+    feed = configured('UKMTO')
+    assert feed['url'] == 'https://www.ukmto.org/ukmto-products/notices'
+    html = '''<a href="/-/media/ukmto/products/20261205-ukmto_warning_230-26.pdf?rev=abc">Warning</a>
+              <a href="/-/media/ukmto/products/20261205-ukmto_advisory_231-26.pdf">Advisory</a>'''
+    assert [lead['title'] for lead in tr_feeds.parse_feed(html, feed, NOW) if lead['official']] == ['Warning', 'Advisory']
     notices = []
-    assert tr_feeds.discover(Fake({'ukmto.org': Resp(403)}), ukmto, Desk(), NOW,
+    assert tr_feeds.discover(Fake({'ukmto.org': Resp(403)}), [feed], Desk(), NOW,
                              on_failure=notices.append) == []
-    assert len(notices) == 2 and all('HTTP 403' in message for message in notices)
+    assert notices == ['Official feed UKMTO Notices unavailable (HTTP 403).']
+
+
+def test_jmic_uses_day_first_issue_date_not_poll_date_or_guessed_year():
+    feed = configured('JMIC')
+    assert feed['url'] == 'https://www.ukmto.org/partner-products/jmic-products'
+    html = '''<li><a href="/products/jmic-advisory-update-121.pdf">JMIC_Advisory_Update_121_FINAL (Latest) 05 Dec 2026</a></li>
+              <li>05/12/2026 <a href="/products/jmic-update-05-dec.pdf">JMIC update</a></li>
+              <li>12/05/2026 <a href="/products/jmic-update-12-may.pdf">Stale</a></li>
+              <li><a href="/products/jmic-update-05-dec.pdf?rev=old">No year</a></li>'''
+    assert [(l['title'], l['published']) for l in tr_feeds.parse_feed(html, feed, NOW)] == [
+        ('JMIC_Advisory_Update_121_FINAL (Latest) 05 Dec 2026', '2026-12-05'), ('JMIC update', '2026-12-05')]
+
+
+def test_marad_uses_effective_date_not_expiration_or_another_row():
+    html = '''<table><tr><th>Advisory</th><th>Effective Date</th><th>Expire Date</th></tr>
+              <tr><td><a href="/msci/2026-015-update">New</a></td><td>12/05/2026</td><td>04/19/2027</td></tr>
+              <tr><td><a href="/msci/2026-009-old">Old</a></td><td>05/12/2026</td><td>12/05/2026</td></tr>
+              <tr><td><a href="/msci/2026-001-unknown">Unknown</a></td><td></td><td>12/05/2026</td></tr></table>'''
+    assert [l['title'] for l in tr_feeds.parse_feed(html, configured('MARAD'), NOW)] == ['New']
+
+
+def test_coast_guard_syndication_does_not_authorize_other_govdelivery_accounts():
+    feed = configured('US Coast Guard')
+    assert feed['url'] == 'https://content.govdelivery.com/accounts/USDHSCG/feed.rss'
+    url = 'https://content.govdelivery.com/accounts/USDHSCG/bulletins/4363a4a'
+    lead, = tr_feeds.parse_feed(RSS.replace('https://ukmto.org/a/1', url), feed, NOW)
+    assert lead['official'] and lead['url'] == url
+    assert tr_feeds.is_official_url('https://www.news.uscg.mil/Press-Releases/Article/1/', [feed])
+    for other in (url.replace('USDHSCG', 'OTHER'), url.replace('content.', 'fake.content.'),
+                  url.replace('USDHSCG', 'USDHSCGextra'), url + '/../../other', feed['url']):
+        assert not tr_feeds.is_official_url(other, [feed])
 
 
 def test_recorded_ukmto_empty_listings_are_reported_as_unavailable():

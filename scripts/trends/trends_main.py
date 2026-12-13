@@ -3,7 +3,8 @@
 Dry unless --live: a dry run uploads no media, calls the publish endpoint with ?dry=1 and writes each
 story's JSON and card to --out for the sealed preview. Exit 1 only for infrastructure failures (site or
 desk unreachable, spend ledger unavailable or at its cap) and 2 for a --max-stories that is not a
-positive integer. A Claude failure or unusable reply for one event skips that event; a grouping failure
+positive integer. Live --alert-on-stall runs exit 3 once per 24-hour publication gap.
+A Claude failure or unusable reply for one event skips that event; a grouping failure
 skips grouping for the run; a daily Claude limit pauses that work until the next UTC day. Each is reported
 and the run continues.
 """
@@ -27,7 +28,7 @@ from tr_card import fold, render_card
 from tr_gates import check_confirmation_sources, check_story
 from tr_links import WRAPPER_HOSTS, check_url
 from tr_news import find_news, strip_tracking
-from tr_report import Report, measures, summary_due
+from tr_report import Report, measures, publication_health, summary_due
 from tr_desk import DeskClient, DeskValueTooLarge
 from tr_events import (group_events, agreement, publication_rule, persist_event, source_snapshot,
                        recheck_sources, queue_correction, resume_pending, PublicationDeferred)
@@ -409,7 +410,7 @@ class Run:
             return None, None
         return {**ev, "event_date": when}, {**gate, "event_date": when, "development_date": development}
 
-    def draft(self, ev, sources, related, outlets, label, retry_note=None):
+    def draft(self, ev, sources, related, outlets, label, retry_note=None, feedback=None):
         """The writer's draft, or None after reporting the skip (bad shape or an unusable Claude reply)."""
         if getattr(self, "write_attempts", 0) >= 2:
             self.report.skip(label, "writer retry limit")
@@ -418,6 +419,7 @@ class Run:
         self.write_attempts = getattr(self, "write_attempts", 0) + 1
         try:
             draft = write(ev, sources, related, generate=self.generate, outlets=outlets, retry_note=retry_note,
+                          feedback=feedback,
                           agreement_verdict=ev.get("agreement_verdict"), published_claims=ev.get("published_claims"))
             from tr_writer import check_draft
             verdict = check_draft(draft, sources, ev.get("agreement_verdict", {}), generate=self.generate)
@@ -426,18 +428,18 @@ class Run:
                     self.report.skip(label, "draft has unsupported claims after rewrite")
                     self.rejection = "draft has unsupported claims after rewrite"
                     return None
-                return self.draft(ev, sources, related, outlets, label,
+                return self.draft(ev, sources, related, outlets, label, feedback=verdict.get('unsupported'),
                                   retry_note="The factual claim check failed. Use only supported source claims and their attributions.")
             return draft
         except ValueError as e:
-            self.report.skip(label, f"writer: {e}")
+            self.report.fail(label, f"writer: {e}")
             self.claude_failure = f"writer: {e}"
         except DailyLimitError:
             raise
         except ClaudeError as e:
             what = "Claude reply unusable" if e.reason.startswith(MALFORMED_REPLY) else "Claude error"
             print(f"[trends] skipped '{label}': {what} ({e.reason})")
-            self.report.skip(label, f"writer: {what} ({e.reason})")
+            self.report.fail(label, f"writer: {what} ({e.reason})")
             self.claude_failure = f"writer: {what} ({e.reason})"
         return None
 
@@ -596,6 +598,7 @@ def daily_limit_reached(desk, report, task, now):
     """A task's daily Claude calls are used up: that work stops quietly until the next UTC day, with one
     report notice per task per day."""
     day = now.astimezone(timezone.utc).date().isoformat()
+    report.limited = True
     key = f"daily:{day}:{task}"
     if not desk.get("alerts", key):
         report.notices.append(f"Daily Claude limit reached for {task}; that work resumes after 00:00 UTC.")
@@ -682,6 +685,19 @@ def discover_leads(session, desk, topics, keys, now, env, index, generate, repor
     return out
 
 
+def retry_checks(generate):
+    """One metered retry for malformed checks, never a refusal, transport error or extra writer call."""
+    def checked(prompt, **kwargs):
+        try:
+            return generate(prompt, **kwargs)
+        except ClaudeError as exc:
+            if (kwargs.get('task') not in ('grouping', 'agreement', 'draft') or
+                    exc.reason not in ('invalid-json', 'empty-response', 'incomplete-response:max_tokens')):
+                raise
+            return generate(prompt + '\nReturn concise JSON only. No markdown or explanation.', **kwargs)
+    return checked
+
+
 def _run(args, env, session, generate, now, report: Report, max_stories: int, budget_clock=None) -> None:
     secret = env.get("TRENDS_PUBLISH_SECRET") or ""
     if not secret:
@@ -692,7 +708,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
     budget = Budget(site, now, clock=budget_clock)
     rate = env.get("SCRAPECREATORS_CREDIT_MICROS", "")
     metered = MeteredSession(session, budget, scrape_credit_micros=(positive_int(rate) or 0) if rate else None)
-    generate = generate or ClaudeClient(metered, env.get("CLAUDE_API_KEY", ""), desk=desk).generate_json
+    generate = retry_checks(generate or ClaudeClient(metered, env.get("CLAUDE_API_KEY", ""), desk=desk).generate_json)
     run = Run(site, metered, generate, now, report.dry, Path(args.out), report, max_stories=max_stories)
     run.desk = desk
     run.load_index()
@@ -734,7 +750,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
             events = []
         except (ClaudeError, ValueError) as error:
             # Unusable grouping: the leads stay unseen and are grouped again next run.
-            report.notices.append(f"Grouping skipped this run ({_why(error)}).")
+            report.fail('Grouping skipped this run', _why(error))
             events = []
         _remember_rejections(desk, rejected, now)
         if grouped and gated:
@@ -825,7 +841,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                     continue
                 except (ClaudeError, ValueError) as error:
                     # The event stays queued and is checked again next run, up to CLAUDE_ATTEMPTS times.
-                    report.skip(ev.get("title", "event"), f"agreement: {_why(error)}")
+                    report.fail(ev.get("title", "event"), f"agreement: {_why(error)}")
                     _claude_failed(desk, report, ev, f"agreement: {_why(error)}", _judged(pairs), event_leads, now)
                     continue
                 ev["agreement_verdict"] = verdict
@@ -876,7 +892,7 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                     paused = True
                     continue
                 except ClaudeError as error:
-                    report.skip(ev.get("title", "event"), f"Claude: {_why(error)}")
+                    report.fail(ev.get("title", "event"), f"Claude: {_why(error)}")
                     _claude_failed(desk, report, ev, f"Claude: {_why(error)}", _judged(pairs), event_leads, now)
                     continue
                 except (BudgetError, SiteError):
@@ -914,7 +930,8 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
         raise
     finally:
         for provider, status in metered.refused.items():
-            report.notices.append(f"{provider} refused requests this run (HTTP {status}: key, credits or plan); "
+            detail = 'check team balance and key credit limit' if provider == 'scrapecreators' and status == 402 else 'key, credits or plan'
+            report.notices.append(f"{provider} refused requests this run (HTTP {status}: {detail}); "
                                   "not charged, later calls skipped.")
         report.spent_micros = budget.spent()
     day = now.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
@@ -922,6 +939,8 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
         benchmarks = [r["value"] for r in desk.list("benchmark")]
         report.daily = measures(run.index, benchmarks, site.corrections(), now)
         desk.put("lastrun", "daily-summary", day)
+    if args.alert_on_stall:
+        publication_health(report, desk, run.index, now, len(gated), len(events))
 
 
 def _deliver(report: Report, env, send) -> None:
@@ -944,6 +963,7 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--live", action="store_true", help="publish for real (default: dry run)")
     p.add_argument("--dry-run", action="store_true", help="force a dry run (wins over --live)")
+    p.add_argument('--alert-on-stall', action='store_true', help='exit 3 once per 24h without live publication')
     p.add_argument("--max-stories", default="6", help="safety cap, at most six stories per run")
     p.add_argument("--out", default="out")
     p.add_argument("--topics", default=str(TOPICS))
@@ -976,7 +996,7 @@ def main(argv=None, *, session=None, generate=None, send=None, now=None, environ
     if code:
         print(f"[trends] run failed: {report.fatal}")
     _deliver(report, env, send or telegram_send)
-    return code
+    return code or (3 if report.stalled else 0)
 
 
 if __name__ == "__main__":

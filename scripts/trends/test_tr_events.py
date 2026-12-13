@@ -111,6 +111,31 @@ def test_agreement_counts_shared_reuters_as_one_origin_and_detects_conflict():
     assert gen.requests[0][1]['task'] == 'agreement'
 
 
+def test_agreement_short_ids_restore_canonical_urls_and_outlets_without_echoing_long_urls():
+    import json
+    from tr_events import agreement
+    urls = [f'https://source{i}.com/' + 'x' * 1500 for i in range(1, 7)]
+    event = {'sources': [{'url': url, 'outlet': f'News {i}'} for i, url in enumerate(urls, 1)]}
+    gen = generation({'agrees': False, 'sources': [{'id': i, 'origin': 'Reuters'} for i in range(6, 0, -1)]})
+    result = agreement(event, [src(url) for url in urls], generate=gen)
+    prompt = gen.requests[0][0]
+    rows = json.loads(prompt.split('<sources>')[1].split('</sources>')[0])
+    assert [(r['id'], r['url']) for r in rows] == list(enumerate(urls, 1))
+    assert '"id":1' in prompt.split('<published>')[0] and '"url"' not in prompt.split('<published>')[0]
+    assert result['independent'] == 1
+    assert result['required_attributions'] == [f'News {i}' for i in range(6, 0, -1)]
+    assert result['sources'] == [{'url': urls[i-1], 'outlet': f'News {i}', 'origin': 'reuters'}
+                                 for i in range(6, 0, -1)]
+
+
+@pytest.mark.parametrize('row', [{'id': True}, {'id': 0}, {'id': 2}, {'id': 1, 'url': 'https://wrong.com'},
+                                 {'id': 1, 'origin': ''}])
+def test_agreement_rejects_bad_source_ids_or_missing_origin(row):
+    from tr_events import agreement
+    with pytest.raises(ValueError):
+        agreement({}, [src()], generate=generation({'agrees': True, 'sources': [{'origin': 'Reuters', **row}]}))
+
+
 def test_recheck_changed_text_retains_earlier_evidence_and_seen_change_date():
     from tr_events import recheck_sources
     event = {'event_id': 'evt_a', 'event_date': '2026-11-27', 'created_at': '2026-12-04T11:00:00Z',
