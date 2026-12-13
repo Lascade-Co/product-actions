@@ -7,7 +7,7 @@ transcripts, comments, pagination or profile enrichment from that engine runs.
 """
 from datetime import datetime, timedelta, timezone
 from tr_budget import SOCIAL_INTERVAL_HOURS, SOCIAL_TOPICS
-from tr_news import _post_json, _search_rows, ProviderError
+from tr_news import _post_json, _search_rows, ProviderError, WINDOW_HOURS, worth_searching
 
 SOURCES = (
     ('reddit', '/v1/reddit/search', {'sort': 'new', 'timeframe': 'month'}, ('posts', 'data')),
@@ -21,7 +21,8 @@ def _time(value):
     try:
         if isinstance(value, (int, float)):
             return datetime.fromtimestamp(value, timezone.utc)
-        return datetime.fromisoformat(str(value).replace('Z', '+00:00')).replace(tzinfo=timezone.utc)
+        parsed = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
     except (ValueError, TypeError, OverflowError):
         return None
 
@@ -54,9 +55,9 @@ def discover(session, topics, now, key, slot=None):
                     title = row.get('title') or row.get('desc') or caption
                     published = _time(row.get('created_at') or row.get('created_utc') or row.get('create_time') or
                                       row.get('taken_at') or row.get('publishedTime') or row.get('published_at'))
-                    if published and not now - timedelta(days=30) <= published <= now:
+                    if published and not now - timedelta(hours=WINDOW_HOURS) <= published <= now:
                         continue
-                    if isinstance(title, str) and title.strip():
+                    if isinstance(title, str) and worth_searching(title.strip()[:200]):
                         queries.append(title.strip()[:200])
             except (ProviderError, ValueError, TypeError, AttributeError) as e:
                 reason = str(e) if isinstance(e, ProviderError) else type(e).__name__

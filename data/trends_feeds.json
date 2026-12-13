@@ -33,16 +33,14 @@
     "official": false
   },
   {
-    "name": "Offshore Energy",
-    "url": "https://www.offshore-energy.biz/feed/",
+    "name": "Marine Insight",
+    "url": "https://www.marineinsight.com/category/shipping-news/feed/",
     "official": false
   },
   {
-    "name": "UKMTO Notices",
-    "url": "https://www.ukmto.org/ukmto-products/notices",
-    "date_format": "%d/%m/%Y",
-    "kind": "page",
-    "item_selector": "a[href*='.pdf']",
+    "name": "MAIB",
+    "url": "https://www.gov.uk/government/organisations/marine-accident-investigation-branch.atom",
+    "official_path": "/maib-reports/[a-z0-9-]+",
     "official": true
   },
   {
@@ -73,6 +71,12 @@
     "kind": "page",
     "item_selector": "a[href*='.pdf']",
     "official": true
+  },
+  {
+    "name": "Google News UKMTO and MARAD",
+    "url": "https://news.google.com/rss/search?q=%28UKMTO%20OR%20MARAD%29%20%28vessel%20OR%20tanker%20OR%20ship%20OR%20maritime%29%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+    "official": false,
+    "tips_only": true
   },
   {
     "name": "Google News marine incidents",
