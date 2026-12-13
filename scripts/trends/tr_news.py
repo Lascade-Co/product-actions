@@ -55,6 +55,29 @@ def _prompt(topic: str, now: datetime, bullet_dates: bool) -> str:
     return base + fmt + "If there is none, reply exactly NONE."
 
 
+def _credit_refusal(resp):
+    # https://docs.scrapecreators.com/response-codes.md — never echo response text.
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        if body.get('error') == 'api_key_credit_limit_exceeded':
+            return 'HTTP 402: key credit limit reached'
+        if str(body.get('message')).startswith("Looks like you're out of credits"):
+            return 'HTTP 402: team out of credits'
+    return 'HTTP 402: check team balance and key credit limit'
+
+
+def _search_rows(payload, fields):
+    """Only an explicit result array can represent a successful empty search."""
+    if isinstance(payload, dict) and payload.get('success') is not False:
+        for field in fields:
+            if isinstance(payload.get(field), list):
+                return payload[field]
+    raise ProviderError('unexpected search response')
+
+
 def _post_json(session, url, **kw):
     """POST/GET with retries on 5xx and network errors. Raises ProviderError without leaking the URL."""
     method = kw.pop("method", "post")
@@ -71,6 +94,8 @@ def _post_json(session, url, **kw):
             else:
                 resp = getattr(session, method)(url, timeout=TIMEOUT, **kw)
             if resp.status_code < 500:
+                if provider == 'scrapecreators' and resp.status_code == 402:
+                    raise ProviderError(_credit_refusal(resp))
                 if resp.status_code >= 400:
                     raise ProviderError(f"HTTP {resp.status_code}")
                 try:
@@ -167,7 +192,7 @@ def _scrapecreators(session, topic, now, keys):
         params={"query": f"{topic} news", "region": "US", "date_posted": "last-week"},
     )
     out = []
-    for r in (j.get("results") or [])[:8]:
+    for r in _search_rows(j, ('results',))[:8]:
         url = r.get("url")
         if not url:
             continue
@@ -252,8 +277,9 @@ def find_news(session, topics: list[str], now: datetime, keys: dict, *, provider
                 if name not in failed:
                     failed.append(name)
                 streak[name] += 1
-                print(f"[tr_news] {name} '{topic}': {type(e).__name__}")
-                if streak[name] >= GIVE_UP_AFTER:
+                reason = str(e) if isinstance(e, ProviderError) else type(e).__name__
+                print(f"[tr_news] {name}: {reason}")
+                if streak[name] >= GIVE_UP_AFTER or name in getattr(session, 'refused', {}):
                     del active[name]
                 continue
             for url, title, outlet, date, ctx in rows:
@@ -340,6 +366,10 @@ def targeted_search(session, queries, now, keys, desk, active=False):
     # state is saved before HTTP so failed/interrupted searches also rotate.
     pending.sort(key=lambda item: item[:3])
     for _, _, _, key, item in pending[:TARGETED_PER_RUN]:
+        # A prior refusal means no request can be sent. Keep the queued tip and its priority.
+        if 'scrapecreators' in getattr(session, 'refused', {}):
+            failed.append('scrapecreators')
+            break
         query = item['query']
         desk.put('lastrun', key, iso(now), expires_at=iso(now + timedelta(days=30)))
         found, errors = find_news(session, [query], now, keys, providers=[('scrapecreators', _scrapecreators)])
@@ -350,6 +380,7 @@ def targeted_search(session, queries, now, keys, desk, active=False):
                 desk.put('cache', key, [asdict(lead) for lead in found][:CACHE_LEADS], expires_at=iso(expiry))
             except DeskValueTooLarge:
                 pass  # an oversized result is used this run but not cached
-        desk.delete('search_queue', key)
+            desk.delete('search_queue', key)
+        # A failed attempt rotates behind untried tips but remains eligible until its original expiry.
         leads.extend(found)
     return leads, list(dict.fromkeys(failed))

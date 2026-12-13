@@ -187,6 +187,44 @@ def test_prompt_token_bound_and_daily_limit_prevent_paid_call():
     assert len(raw.calls) == calls
 
 
+class WritingPrompt(str):
+    def compact(self):
+        self.compactions = getattr(self, 'compactions', 0) + 1
+        return 'short'
+
+
+@pytest.mark.parametrize('first,expected', [(12000, ['full']), (12001, ['full', 'short'])])
+def test_writer_counts_exact_payload_and_only_pays_for_admitted_version(first, expected):
+    from tr_budget import ClaudeClient
+    _, metered, ledger, raw = setup()
+    client = ClaudeClient(metered, 'test')
+    raw.routes['count_tokens'] = [Resp(payload={'input_tokens': first}), Resp(payload={'input_tokens': 100})]
+    prompt = WritingPrompt('full')
+    assert client.generate_json(prompt) == {'ok': True}
+    counted = [kw['json'] for _, url, kw in raw.calls if url.endswith('/count_tokens')]
+    paid = [kw['json'] for _, url, kw in raw.calls if url.endswith('/messages')]
+    assert [c['messages'][0]['content'] for c in counted] == expected
+    assert getattr(prompt, 'compactions', 0) == len(expected) - 1
+    assert len(paid) == 1 and paid[0]['messages'] == counted[-1]['messages']
+    assert 'JSON' in paid[0]['system'] and all(c['system'] == paid[0]['system'] for c in counted)
+    assert json.loads(ledger.calls[0][2]['data'])['micros'] == (66400 if first == 12000 else 40220)
+    assert client.calls == {'2026-12-05:writing': 1}
+
+
+@pytest.mark.parametrize('second,reason', [(Resp(payload={'input_tokens': 12001}), 'token bound'),
+                                            (Resp(503), 'token-count-unavailable')])
+def test_rejected_writer_fallback_never_spends_or_consumes_quota(second, reason):
+    from tr_budget import ClaudeClient, ClaudeError
+    _, metered, ledger, raw = setup()
+    client = ClaudeClient(metered, 'test')
+    raw.routes['count_tokens'] = [Resp(payload={'input_tokens': 18000}), second]
+    prompt = WritingPrompt('full')
+    with pytest.raises(ClaudeError, match=reason):
+        client.generate_json(prompt)
+    assert len(raw.calls) == 2 and all(url.endswith('/count_tokens') for _, url, _ in raw.calls)
+    assert prompt.compactions == 1 and not ledger.calls and not client.calls
+
+
 def test_paid_redirect_is_not_followed_and_reservation_stays_spent():
     _, metered, ledger, raw = setup()
     raw.routes['scrapecreators'] = Resp(302, headers={'location': 'https://other.test'})
@@ -221,7 +259,8 @@ def test_scrapecreators_cached_zero_credit_response_refunds_reservation():
     assert json.loads(ledger.calls[-1][2]['data'])['actualMicros'] == 0
 
 
-def test_real_grouping_and_writer_paths_use_task_models_and_token_limits():
+@pytest.mark.parametrize('oversized', [False, True])
+def test_real_grouping_and_writer_paths_use_task_models_and_token_limits(oversized):
     from tr_budget import ClaudeClient
     from tr_events import group_events
     from tr_writer import write
@@ -239,6 +278,8 @@ def test_real_grouping_and_writer_paths_use_task_models_and_token_limits():
                         generate=client.generate_json, now=NOW) == []
     sources = [LinkResult(f'https://source{i}.test/news', f'https://source{i}.test/news', 200, True, '', 'x' * 7000, '2026-12-05')
                for i in range(7)]
+    if oversized:
+        raw.routes['count_tokens'] = [Resp(payload={'input_tokens': 15000}), Resp(payload={'input_tokens': 4500})]
     assert write({'event_date': '2026-12-05'}, sources, [], generate=client.generate_json)['title'] == 'Tanker fire'
     paid = [c for c in raw.calls if c[1].endswith('/messages')]
     assert [(c[2]['json']['model'], c[2]['json']['max_tokens']) for c in paid] == [
@@ -246,6 +287,9 @@ def test_real_grouping_and_writer_paths_use_task_models_and_token_limits():
     prompt = paid[1][2]['json']['messages'][0]['content']
     assert 'source5.test' in prompt and 'source6.test' not in prompt
     assert 'x' * 6001 not in prompt
+    if oversized:
+        full = raw.calls[-3][2]['json']['messages'][0]['content']
+        assert len(prompt) < len(full) and all(f'source{i}.test' in prompt for i in range(6))
     assert len([c for c in ledger.calls if '/reserve' in c[1]]) == 2
 
 

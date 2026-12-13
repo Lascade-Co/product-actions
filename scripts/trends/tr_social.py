@@ -7,7 +7,7 @@ transcripts, comments, pagination or profile enrichment from that engine runs.
 """
 from datetime import datetime, timedelta, timezone
 from tr_budget import SOCIAL_INTERVAL_HOURS, SOCIAL_TOPICS
-from tr_news import _post_json, ProviderError
+from tr_news import _post_json, _search_rows, ProviderError
 
 SOURCES = (
     ('reddit', '/v1/reddit/search', {'sort': 'new', 'timeframe': 'month'}, ('posts', 'data')),
@@ -35,13 +35,15 @@ def discover(session, topics, now, key, slot=None):
         return [], []
     offset = int((slot or now).timestamp()) // (SOCIAL_INTERVAL_HOURS * 3600) % len(topics)
     selected = [topics[(offset + i) % len(topics)][:200] for i in range(min(SOCIAL_TOPICS, len(topics)))]
+    if 'scrapecreators' in getattr(session, 'refused', {}):
+        return [], ['scrapecreators']
     queries, failed = [], []
     for topic in selected:
         for source, path, params, fields in SOURCES:
             try:
                 payload = _post_json(session, 'https://api.scrapecreators.com' + path, method='get',
                                      headers={'x-api-key': key}, params={'query': topic, **params})
-                rows = next((payload.get(field) for field in fields if isinstance(payload.get(field), list)), [])
+                rows = _search_rows(payload, fields)
                 for row in rows[:20]:
                     if not isinstance(row, dict):
                         continue
@@ -56,7 +58,11 @@ def discover(session, topics, now, key, slot=None):
                         continue
                     if isinstance(title, str) and title.strip():
                         queries.append(title.strip()[:200])
-            except (ProviderError, ValueError, TypeError, AttributeError):
+            except (ProviderError, ValueError, TypeError, AttributeError) as e:
+                reason = str(e) if isinstance(e, ProviderError) else type(e).__name__
+                print(f'[tr_social] {source}: {reason}')
+                if 'scrapecreators' in getattr(session, 'refused', {}):
+                    return list(dict.fromkeys(queries)), list(dict.fromkeys([*failed, 'scrapecreators']))
                 failed.append(source)
     # These are query strings, never Lead/source records, so cannot pass publish gates.
     return list(dict.fromkeys(queries)), list(dict.fromkeys(failed))

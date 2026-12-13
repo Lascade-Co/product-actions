@@ -102,7 +102,7 @@ jobs:
           MAX_STORIES: ${{ inputs.max_stories || '6' }}
         run: |
           ARGS=("--max-stories=$MAX_STORIES" --out out)
-          if [ "$LIVE" = "true" ]; then ARGS+=(--live); fi
+          if [ "$LIVE" = "true" ]; then ARGS+=(--live --alert-on-stall); fi
           python3 scripts/trends/trends_main.py "${ARGS[@]}"
 
       - name: Seal the dry-run preview

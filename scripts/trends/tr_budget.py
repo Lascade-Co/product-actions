@@ -280,9 +280,20 @@ class ClaudeClient:
             raise DailyLimitError(task)
         headers = {'x-api-key': self.key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json'}
         payload = {'model': model, 'max_tokens': output, 'thinking': dict(THINKING[model]),
+                   'system': ('Return only one compact, valid JSON object matching the requested fields. '
+                              'Escape quotes, backslashes and line breaks inside strings. '
+                              'No Markdown fences, commentary or trailing commas.'),
                    'messages': [{'role': 'user', 'content': prompt}]}
         try:
             tokens = self.session.count_tokens(payload, headers)
+            # Only the writer knows which source excerpts can be shortened safely. Recount once,
+            # before consuming a daily slot or reserving money; never retry a paid request here.
+            if tokens > max_input and task == 'writing' and callable(getattr(prompt, 'compact', None)):
+                compact = prompt.compact()
+                if not isinstance(compact, str) or not compact.strip():
+                    raise ClaudeError('invalid compact prompt')
+                payload['messages'] = [{'role': 'user', 'content': compact}]
+                tokens = self.session.count_tokens(payload, headers)
             if tokens > max_input:
                 raise ClaudeError('prompt exceeds task token bound')
             # Persist before sending; a crash can lose capacity but cannot overspend it.

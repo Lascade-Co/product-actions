@@ -65,6 +65,45 @@ def test_provider_503_is_reported_and_others_still_return(monkeypatch):
     assert sum(1 for c in f.calls if "generativelanguage" in c[1]) == 3  # 1 try + 2 retries
 
 
+def test_credit_refusal_logs_only_known_reasons(capsys):
+    for body, expected in [
+        ({'error': 'api_key_credit_limit_exceeded', 'message': 'SECRET'}, 'key credit limit'),
+        ({'message': "Looks like you're out of credits :( SECRET"}, 'team out of credits'),
+        ({'message': 'SECRET'}, 'HTTP 402'),
+    ]:
+        raw = Fake(routes(s=Resp(402, payload=body)))
+        leads, failed = tr_news.find_news(raw, ['SECRET headline'], NOW, KEYS)
+        assert leads and failed == ['scrapecreators']
+        log = capsys.readouterr().out
+        assert expected in log and 'HTTP 402' in log and 'SECRET' not in log
+
+
+def test_refused_sweep_does_not_consume_unsent_targeted_query():
+    desk = SearchDesk()
+    raw = Fake(routes())
+    raw.refused = {'scrapecreators': 402}
+    assert tr_news.targeted_search(raw, ['ship fire'], NOW, KEYS, desk) == ([], ['scrapecreators'])
+    assert not raw.calls and not desk.list('lastrun')
+    raw.refused.clear()
+    leads, failed = tr_news.targeted_search(raw, [], NOW, KEYS, desk)
+    assert leads and not failed and len(raw.calls) == 1
+
+
+def test_targeted_credit_refusal_retains_tip_until_success_or_expiry():
+    desk = SearchDesk()
+    raw = Fake(routes(s=Resp(402)))
+    assert tr_news.targeted_search(raw, ['ship fire'], NOW, KEYS, desk) == ([], ['scrapecreators'])
+    leads, errors = tr_news.targeted_search(Fake(routes()), [], NOW, KEYS, desk)
+    assert leads and not errors and not desk.list('search_queue')
+
+
+def test_missing_results_not_cached_as_empty_search():
+    desk = SearchDesk()
+    raw = Fake(routes(s=Resp(payload={'success': False})))
+    assert tr_news.targeted_search(raw, ['ship fire'], NOW, KEYS, desk) == ([], ['scrapecreators'])
+    assert not desk.list('cache')
+
+
 def test_network_error_is_reported(monkeypatch):
     no_sleep(monkeypatch)
     f = Fake(routes(s=requests.Timeout("boom")))
