@@ -145,16 +145,25 @@ def configured(name):
     return next(f for f in feeds if f['name'].startswith(name))
 
 
-def test_ukmto_combined_notices_include_warnings_and_advisories():
-    feed = configured('UKMTO')
-    assert feed['url'] == 'https://www.ukmto.org/ukmto-products/notices'
-    html = '''<a href="/-/media/ukmto/products/20261205-ukmto_warning_230-26.pdf?rev=abc">Warning</a>
-              <a href="/-/media/ukmto/products/20261205-ukmto_advisory_231-26.pdf">Advisory</a>'''
-    assert [lead['title'] for lead in tr_feeds.parse_feed(html, feed, NOW) if lead['official']] == ['Warning', 'Advisory']
-    notices = []
-    assert tr_feeds.discover(Fake({'ukmto.org': Resp(403)}), [feed], Desk(), NOW,
-                             on_failure=notices.append) == []
-    assert notices == ['Official feed UKMTO Notices unavailable (HTTP 403).']
+def test_maib_atom_trust_is_limited_to_direct_report_pages():
+    feed = configured('MAIB')
+    assert feed['url'] == 'https://www.gov.uk/government/organisations/marine-accident-investigation-branch.atom'
+    report = 'https://www.gov.uk/maib-reports/grounding-and-subsequent-loss-of-the-guard-vessel-resolute'
+    atom = ATOM.replace('https://ukmto.org/a/1', report)
+    lead, = tr_feeds.parse_feed(atom, feed, NOW)
+    assert lead['official'] and not lead['tip'] and lead['url'] == report
+    assert not tr_feeds.parse_feed(atom.replace('11:00:00', '05:59:59'), feed, NOW)
+    for other in (report.replace('www.', 'other.'), report.replace('www.', ''),
+                  report.replace('maib-reports', 'government/news'), report + '/../other', feed['url']):
+        assert not tr_feeds.is_official_url(other, [feed])
+
+
+def test_marine_insight_incident_is_direct_trade_press_not_an_official_source():
+    feed = configured('Marine Insight')
+    assert feed['url'] == 'https://www.marineinsight.com/category/shipping-news/feed/'
+    url = 'https://www.marineinsight.com/ro-ro-ship-filipinas-jagna-aground-leyte/'
+    lead, = tr_feeds.parse_feed(RSS.replace('https://ukmto.org/a/1', url), feed, NOW)
+    assert lead['url'] == url and not lead['official'] and not lead['tip']
 
 
 def test_jmic_uses_day_first_issue_date_not_poll_date_or_guessed_year():
@@ -212,4 +221,9 @@ def test_only_google_news_is_configured_as_tips_only():
     import json
     from pathlib import Path
     feeds = json.loads((Path(__file__).resolve().parents[2] / "data/trends_feeds.json").read_text())
-    assert [f["name"] for f in feeds if f.get("tips_only")] == ["Google News marine incidents"]
+    tips = [f for f in feeds if f.get('tips_only')]
+    assert {f['name'] for f in tips} == {'Google News marine incidents', 'Google News UKMTO and MARAD'}
+    for feed in tips:
+        assert feed['url'].startswith('https://news.google.com/rss/search?') and not feed['official']
+        lead, = tr_feeds.parse_feed(RSS, feed, NOW)
+        assert lead['tip'] and not lead['official']

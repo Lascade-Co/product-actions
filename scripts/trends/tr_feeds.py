@@ -130,14 +130,14 @@ def is_official_url(url, feeds):
     for feed in feeds:
         if not feed.get("official"):
             continue
-        authority = (urlparse(feed["url"]).hostname or "").lower().removeprefix("www.")
+        authority = (urlparse(feed["url"]).hostname or "").lower()
         allowed = [name.lower().removeprefix("www.") for name in feed.get("allowed_hosts", [])]
         if feed.get("official_path"):
-            # Shared bulletin hosts are not authorities outside this exact account.
+            # Shared hosts require the exact configured host and agency path.
             if parsed.netloc.lower() == authority and not parsed.params and re.fullmatch(feed["official_path"], parsed.path):
                 return True
         else:
-            allowed.append(authority)
+            allowed.append(authority.removeprefix("www."))
         if any(domain and (host == domain or host.endswith("." + domain)) for domain in allowed):
             return True
     return False

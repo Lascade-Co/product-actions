@@ -154,7 +154,7 @@ def test_a_lead_dated_three_days_ago_is_dropped(monkeypatch):
     no_sleep(monkeypatch)
     f = Fake(routes(g=gemini(text="2026-12-01 Tanker seized off Oman"), o=openai(date="2026-12-02"),
                     s=sc([{"url": "https://a.com/b/c", "title": "Old seizure", "date": "2026-11-30"},
-                          {"url": "https://a.com/b/d", "title": "Undated seizure"},
+                          {"url": "https://a.com/b/d", "title": "Undated vessel seizure"},
                           {"url": "https://gcaptain.com/ship-fire-at-port/", "title": "Fire", "date": "2026-12-02"}])))
     leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
     assert {l.url for l in leads} == {"https://gcaptain.com/ship-fire-at-port/", "https://a.com/b/d"}
@@ -167,7 +167,7 @@ def test_routine_only_leads_dropped_unless_newsworthy(monkeypatch):
     f = Fake(routes(g=gemini(chunks=[]), o=openai(url="https://x.com/a/b"), s=sc([
         {"url": "https://a.com/1/1", "title": "MV Star departed Fujairah, ETA Dubai", "date": "2026-12-04"},
         {"url": "https://a.com/2/2", "title": "MV Star departed after fire on board", "date": "2026-12-04"},
-        {"url": "https://a.com/3/3", "title": "Port opens", "date": "2026-12-04"}])))
+        {"url": "https://a.com/3/3", "title": "Port reopens", "date": "2026-12-04"}])))
     leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
     urls = {l.url for l in leads if l.provider == "scrapecreators"}
     assert urls == {"https://a.com/2/2", "https://a.com/3/3"}
@@ -202,8 +202,8 @@ def test_good_copy_survives_a_stale_duplicate_of_the_same_url(monkeypatch):
     no_sleep(monkeypatch)
     url = "https://a.com/b/c"
     f = Fake(routes(g=gemini(chunks=[]), o=Resp(payload={"output": []}), s=sc([
-        {"url": url, "title": "Seizure", "date": "2026-12-04"},
-        {"url": url, "title": "Seizure", "date": "2026-11-20"}])))
+        {"url": url, "title": "Tanker seizure", "date": "2026-12-04"},
+        {"url": url, "title": "Tanker seizure", "date": "2026-11-20"}])))
     leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
     assert [l.date for l in leads] == ["2026-12-04"]
 
@@ -212,8 +212,8 @@ def test_undated_first_copy_does_not_hide_dated_old_duplicate(monkeypatch):
     no_sleep(monkeypatch)
     url = "https://a.com/b/c"
     f = Fake(routes(g=gemini(chunks=[]), o=Resp(payload={"output": []}), s=sc([
-        {"url": url, "title": "Seizure"},
-        {"url": url, "title": "Seizure", "date": "2026-11-20"}])))
+        {"url": url, "title": "Tanker seizure"},
+        {"url": url, "title": "Tanker seizure", "date": "2026-11-20"}])))
     leads, _ = tr_news.find_news(f, ["a"], NOW, KEYS)
     assert leads == []
 
@@ -329,7 +329,7 @@ def test_targeted_search_rotates_unseen_then_oldest_even_after_failures(monkeypa
     no_sleep(monkeypatch)
     desk = SearchDesk()
     raw = Fake(routes(s=Resp(503)))
-    queries = ['first ship', 'second ship', 'third ship']
+    queries = ['first ship fire', 'second ship fire', 'third ship fire']
     searched = []
     for run in range(4):
         start = len(raw.calls)
@@ -337,7 +337,7 @@ def test_targeted_search_rotates_unseen_then_oldest_even_after_failures(monkeypa
         attempted = {call[2]['params']['query'] for call in raw.calls[start:]}
         assert len(attempted) == 1
         searched.append(attempted.pop())
-    assert searched == ['first ship news', 'second ship news', 'third ship news', 'first ship news']
+    assert searched == ['first ship fire news', 'second ship fire news', 'third ship fire news', 'first ship fire news']
 
 
 def test_targeted_search_cache_does_not_hide_unsearched_queries_or_later_cached_results(monkeypatch):
@@ -345,24 +345,24 @@ def test_targeted_search_cache_does_not_hide_unsearched_queries_or_later_cached_
     no_sleep(monkeypatch)
     desk = SearchDesk()
     raw = Fake(routes())
-    first, _ = tr_news.targeted_search(raw, ['first ship'], NOW, KEYS, desk, active=True)
-    # Cached first ship is behind more uncached work than the call cap.
-    found, _ = tr_news.targeted_search(raw, ['second ship','third ship','first ship'], NOW+timedelta(minutes=15), KEYS, desk, active=True)
+    first, _ = tr_news.targeted_search(raw, ['first ship fire'], NOW, KEYS, desk, active=True)
+    # Cached first ship fire is behind more uncached work than the call cap.
+    found, _ = tr_news.targeted_search(raw, ['second ship fire','third ship fire','first ship fire'], NOW+timedelta(minutes=15), KEYS, desk, active=True)
     assert len(raw.calls) == 2
     assert first[0] in found
-    assert [call[2]['params']['query'] for call in raw.calls] == ['first ship news','second ship news']
+    assert [call[2]['params']['query'] for call in raw.calls] == ['first ship fire news','second ship fire news']
     desk.expire_cache()
-    tr_news.targeted_search(raw, ['first ship','second ship','third ship'], NOW+timedelta(minutes=45), KEYS, desk, active=True)
-    assert raw.calls[-1][2]['params']['query'] == 'third ship news'
+    tr_news.targeted_search(raw, ['first ship fire','second ship fire','third ship fire'], NOW+timedelta(minutes=45), KEYS, desk, active=True)
+    assert raw.calls[-1][2]['params']['query'] == 'third ship fire news'
 
 
 def test_unattempted_social_queries_survive_runs_without_another_social_sweep(monkeypatch):
     from datetime import timedelta
     no_sleep(monkeypatch)
     desk, raw = SearchDesk(), Fake(routes())
-    tr_news.targeted_search(raw, ['social first','social second','social third'], NOW, KEYS, desk, active=True)
+    tr_news.targeted_search(raw, ['tanker fire in Dover','tanker fire in Genoa','tanker fire in Malta'], NOW, KEYS, desk, active=True)
     queued = desk.list('search_queue')
-    assert {entry['value']['query'] for entry in queued} == {'social second','social third'}
+    assert {entry['value']['query'] for entry in queued} == {'tanker fire in Genoa','tanker fire in Malta'}
     assert {entry['expiresAt'] for entry in queued} == {'2026-12-04T18:00:00Z'}
     for minutes in (15,30):
         before = len(raw.calls)
@@ -370,7 +370,7 @@ def test_unattempted_social_queries_survive_runs_without_another_social_sweep(mo
         # There is no social sweep on the intervening fast runs.
         tr_news.targeted_search(raw, [], desk.now, KEYS, desk, active=False)
         assert len(raw.calls) == before + 1
-    assert [call[2]['params']['query'] for call in raw.calls] == ['social first news','social second news','social third news']
+    assert [call[2]['params']['query'] for call in raw.calls] == ['tanker fire in Dover news','tanker fire in Genoa news','tanker fire in Malta news']
     assert desk.list('search_queue') == []
     # Drained queries preserve the original active-query 30-minute cache policy.
     cache_expiries = {value for (ns,key),value in desk.expiries.items() if ns == 'cache'}
@@ -381,7 +381,7 @@ def test_unattempted_social_queries_expire_after_six_hours(monkeypatch):
     from datetime import timedelta
     no_sleep(monkeypatch)
     desk, raw = SearchDesk(), Fake(routes())
-    tr_news.targeted_search(raw, ['social first','stale social'], NOW, KEYS, desk, active=True)
+    tr_news.targeted_search(raw, ['tanker fire in Dover','stale port shutdown'], NOW, KEYS, desk, active=True)
     assert len(desk.list('search_queue')) == 1
     desk.now = NOW + timedelta(hours=6)
     assert desk.list('search_queue') == []  # Same expiry filtering as the desk API.
@@ -398,7 +398,7 @@ def test_queued_social_queries_remain_isolated_from_live_desk(monkeypatch):
     site_http = FakeSite()
     site = SiteClient(site_http, 'https://site.test', 'fixture')
     raw = Fake(routes())
-    tr_news.targeted_search(raw, ['social first','social second'], NOW, KEYS, DeskClient(site,dry=True), active=True)
+    tr_news.targeted_search(raw, ['tanker fire in Dover','tanker fire in Genoa'], NOW, KEYS, DeskClient(site,dry=True), active=True)
     assert any(ns == 'dry:search_queue' for ns,key in site_http.desk)
     before = len(raw.calls)
     tr_news.targeted_search(raw, [], NOW, KEYS, DeskClient(site), active=True)

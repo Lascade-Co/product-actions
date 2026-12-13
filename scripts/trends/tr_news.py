@@ -181,7 +181,12 @@ def _gemini(session, topic, now, keys):
         lines = [ln for ln in lines_for.get(ci, []) if ln]
         date = next((d for d in map(_line_date, lines) if d), None)
         title = (web.get("title") or "").strip()
-        out.append((web["uri"], title, _outlet(web["uri"], title), date, " ".join(lines)))
+        # Grounding often labels a citation with only its domain. Use only a line actually
+        # mapped to this citation, never the query or the whole multi-incident answer.
+        headline = title
+        if not title or DOMAIN_LIKE.fullmatch(title):
+            headline = next((DATE_LINE.sub('', line).strip()[:300] for line in lines if worth_searching(line)), title)
+        out.append((web["uri"], headline, _outlet(web["uri"], title), date, " ".join(lines)))
     return out
 
 
@@ -189,7 +194,7 @@ def _scrapecreators(session, topic, now, keys):
     j = _post_json(
         session, "https://api.scrapecreators.com/v1/google/search", method="get",
         headers={"x-api-key": keys["scrapecreators"]},
-        params={"query": f"{topic} news", "region": "US", "date_posted": "last-week"},
+        params={"query": f"{topic} news", "region": "US", "date_posted": "last-day"},
     )
     out = []
     for r in _search_rows(j, ('results',))[:8]:
@@ -234,22 +239,43 @@ def _routine_only(text: str) -> bool:
 MARITIME_TERM = re.compile(
     r"\b(ships?|shipping|vessels?|tankers?|freighters?|carriers?|bulkers?|boxships?|container ?ships?|"
     r"cargo ?ships?|ports?|harbou?rs?|anchorage|terminals?|straits?|canal|maritime|naval|navy|"
-    r"coast ?guard|crew|seafarers?|sailors?|ferr(?:y|ies)|cruise|yachts?|tugs?|barges?|trawlers?|"
-    r"fishing boats?|boats?|lng|lpg|vlcc|offshore|houthis?|ukmto|hormuz|suez|bab[- ]el[- ]mandeb|"
+    r"coast ?guard|at sea|on board|m/?v|m/?t|seafarers?|sailors?|ferr(?:y|ies)|cruise|yachts?|tugs?|barges?|trawlers?|"
+    r"fishing boats?|boats?|lng|lpg|vlcc|offshore|ukmto|hormuz|suez|bab[- ]el[- ]mandeb|"
     r"red sea|malacca|bosphorus|panama canal)\b", re.I)
 INCIDENT_TERM = re.compile(
     r"\b(fires?|blaze|ablaze|burn\w*|collision|collid\w*|seiz\w*|attack\w*|struck|hit|explosions?|"
     r"blasts?|explod\w*|sank|sinks?|sinking|sunk|capsiz\w*|aground|grounded|grounding|detain\w*|"
-    r"closures?|closed|shut|strikes?|spills?|leak\w*|hijack\w*|pirac\w*|pirates?|boarded|missing|"
+    r"closures?|closed|closes?|reopen\w*|shutdowns?|shut|strikes?|spills?|leak\w*|hijack\w*|pirac\w*|pirates?|boarded|missing|"
     r"rescued?|dead|deaths?|killed|injur\w*|disabled|adrift|drones?|missiles?|projectiles?|blockade\w*|"
     r"congestion|delays?|disrupt\w*|halt\w*|suspend\w*|evacuat\w*|abandon\w*|distress|mayday|"
     r"typhoon|cyclone|hurricane|storm|incident|accident|emergency|sanction\w*|diverts?|diverted)\b", re.I)
 
 
+RETROSPECTIVE = re.compile(
+    r'\b(anniversary|on this day|years? ago|naval history|history of|remembering|throwback|'
+    r'(?:sank|sunk|sinking|wrecked|lost) (?:in|during) (?:wwii|world war (?:ii|two)|(?:18|19)\d\d)|'
+    r'(?:18|19)\d\d (?:ship|vessel|tanker|ferry) (?:collision|fire|disaster|sinking))\b', re.I)
+# Strip ambiguous uses instead of rejecting the whole article: e.g. rates can rise after a real attack.
+AMBIGUOUS = re.compile(
+    r'\b(?:port vale|ports? in a storm|port [\w-]+ (?:senior|resident|driver|man|woman)|'
+    r'cruise (?:company|operator|business)|(?:air|wireless|mobile|insurance) carriers?|port of [\w -]{1,40} airport|'
+    r'(?:rates?|prices?|shares?|profits?|stocks?|earnings) (?:hit|strike|struck))\b', re.I)
+
+
 def worth_searching(title: str) -> bool:
-    """True if a headline is specific enough to spend a paid follow-up search on."""
-    text = str(title or "")
-    return bool(MARITIME_TERM.search(text) and INCIDENT_TERM.search(text))
+    """Require both maritime context and a current disruption before spending a search slot."""
+    text = AMBIGUOUS.sub(' ', str(title or ''))
+    return bool(MARITIME_TERM.search(text) and INCIDENT_TERM.search(text) and not RETROSPECTIVE.search(text))
+
+
+def _news_result(lead, context):
+    host = (urlparse(lead.url).hostname or '').lower().rstrip('.')
+    if not host or host == 'wikipedia.org' or host.endswith('.wikipedia.org'):
+        return False
+    # A search phrase is not evidence of relevance. A short headline can still be supported
+    # by its own snippet or article slug. Never test the query string or publisher hostname.
+    slug = re.sub(r'[-_/]+', ' ', urlparse(lead.url).path)
+    return worth_searching(context) or (not RETROSPECTIVE.search(lead.title) and worth_searching(f'{lead.title} {slug}'))
 
 
 def find_news(session, topics: list[str], now: datetime, keys: dict, *, providers=None) -> tuple[list[Lead], list[str]]:
@@ -302,7 +328,7 @@ def find_news(session, topics: list[str], now: datetime, keys: dict, *, provider
 
     def keep(items):
         return [(l, c) for l, c in items
-                if not (l.date and l.date < cutoff) and not _routine_only(c)]
+                if not (l.date and l.date < cutoff) and not _routine_only(c) and _news_result(l, c)]
 
     survivors = keep(merge(raw))
     for lead, _ctx in survivors:  # resolve wrappers only for leads that passed the filters
@@ -336,7 +362,7 @@ def targeted_search(session, queries, now, keys, desk, active=False):
     cache_values = {}
     for order, query in enumerate(queries):
         query = str(query).strip()[:200]
-        if not query:
+        if not worth_searching(query):
             continue
         key = 'search:' + hashlib.sha256(query.casefold().strip().encode()).hexdigest()
         if key in seen:
@@ -349,13 +375,22 @@ def targeted_search(session, queries, now, keys, desk, active=False):
                 desk.delete('search_queue', key)
                 del queued[key]
             continue
-        item = queued.get(key) or {'query': query, 'active': active, 'queued_at': iso(now), 'order': order}
-        item['active'] = item['active'] or active
+        item = queued.get(key)
+        if item and (item['active'] or not active):
+            continue  # Repeated tips keep their original six-hour deadline and queue position.
+        if not item:
+            item = {'query': query, 'queued_at': iso(now), 'order': order}
+        item['active'] = active
         queued[key] = item
-        desk.put('search_queue', key, item, expires_at=iso(now + timedelta(hours=6)))
+        queued_at = datetime.fromisoformat(item['queued_at'].replace('Z', '+00:00'))
+        desk.put('search_queue', key, item, expires_at=iso(queued_at + timedelta(hours=6)))
     # A social sweep runs at most once per interval, not on every run. Its remaining work therefore
     # comes from the desk even when this run supplies no fresh queries.
     for key, item in queued.items():
+        # The queue survives deploys. Old social captions must not occupy the only paid slot.
+        if not worth_searching(item.get('query')):
+            desk.delete('search_queue', key)
+            continue
         cached = cache_values[key] if key in cache_values else desk.get('cache', key)
         if cached is not None:
             leads.extend(Lead(**lead) for lead in cached)
