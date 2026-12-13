@@ -11,6 +11,11 @@ in the last 24 hours, the job exits 3 after processing and reporting. The desk s
 alerts for 24 hours. Check the sealed report for recent rejection reasons and failed stages. Dry runs
 neither trigger nor silence alerts. Enable GitHub Actions failure notifications if Telegram is unset.
 
+For a failed draft check, search the sealed job log for `claim_rejection`. Each line records the
+attempt, up to three issues and short source excerpts matched by word overlap. These are diagnostic
+hints, not proof: check the original article before drawing conclusions. Attempt 1 can still lead to
+a successful rewrite. Neither the excerpts nor the rejected copy go into the Telegram report.
+
 A ScrapeCreators HTTP 402 stops subsequent calls to that provider for the run. Check both the team
 balance and the API key's credit limit. Unsuccessful searches remain queued until expiry. Ship signals
 are optional and require `INGEST_QUERY_SECRET`, `SHIP_API_KEY`, and `SHIP_API_ORIGIN` together in the

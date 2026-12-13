@@ -35,7 +35,8 @@ from tr_events import (group_events, agreement, publication_rule, persist_event,
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 from tr_site import SiteClient, SiteError
-from tr_writer import LINK, SITE_TREND, to_html, write
+from tr_writer import LINK, SITE_TREND, check_draft, to_html, write
+from tr_claim_log import log_rejection
 
 ROOT = Path(__file__).resolve().parents[2]
 TOPICS = ROOT / "data" / "trends_topics.json"
@@ -410,7 +411,7 @@ class Run:
             return None, None
         return {**ev, "event_date": when}, {**gate, "event_date": when, "development_date": development}
 
-    def draft(self, ev, sources, related, outlets, label, retry_note=None, feedback=None):
+    def draft(self, ev, sources, related, outlets, label, retry_note=None, feedback=None, previous_draft=None):
         """The writer's draft, or None after reporting the skip (bad shape or an unusable Claude reply)."""
         if getattr(self, "write_attempts", 0) >= 2:
             self.report.skip(label, "writer retry limit")
@@ -419,16 +420,17 @@ class Run:
         self.write_attempts = getattr(self, "write_attempts", 0) + 1
         try:
             draft = write(ev, sources, related, generate=self.generate, outlets=outlets, retry_note=retry_note,
-                          feedback=feedback,
+                          feedback=feedback, previous_draft=previous_draft,
                           agreement_verdict=ev.get("agreement_verdict"), published_claims=ev.get("published_claims"))
-            from tr_writer import check_draft
-            verdict = check_draft(draft, sources, ev.get("agreement_verdict", {}), generate=self.generate)
+            verdict = check_draft(draft, sources, ev.get("agreement_verdict", {}), generate=self.generate, outlets=outlets)
             if not verdict["supported"]:
+                log_rejection(draft, sources, verdict, self.write_attempts)
                 if retry_note:
                     self.report.skip(label, "draft has unsupported claims after rewrite")
                     self.rejection = "draft has unsupported claims after rewrite"
                     return None
-                return self.draft(ev, sources, related, outlets, label, feedback=verdict.get('unsupported'),
+                return self.draft(ev, sources, related, outlets, label, previous_draft=draft,
+                                  feedback=verdict.get('unsupported'),
                                   retry_note="The factual claim check failed. Use only supported source claims and their attributions.")
             return draft
         except ValueError as e:
