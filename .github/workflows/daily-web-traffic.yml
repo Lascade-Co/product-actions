@@ -154,10 +154,10 @@ jobs:
         id: build_marine
         working-directory: scripts/webtraffic
         env:
-          WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_QUERY_API_KEY }}
-          GSC_OAUTH_CLIENT_ID: ${{ secrets.WEBTRAFFIC_GSC_OAUTH_CLIENT_ID }}
-          GSC_OAUTH_CLIENT_SECRET: ${{ secrets.WEBTRAFFIC_GSC_OAUTH_CLIENT_SECRET }}
-          GSC_OAUTH_REFRESH_TOKEN: ${{ secrets.WEBTRAFFIC_GSC_OAUTH_REFRESH_TOKEN }}
+          WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_API_KEY }}
+          WEBTRAFFIC_GSC_CLIENT_ID: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_ID }}
+          WEBTRAFFIC_GSC_CLIENT_SECRET: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_SECRET }}
+          WEBTRAFFIC_GSC_REFRESH_TOKEN: ${{ secrets.WEBTRAFFIC_GSC_REFRESH_TOKEN }}
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
           REPORT_DATE: ${{ steps.dates.outputs.report_date }}
           WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
@@ -174,10 +174,10 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: scripts/webtraffic
         env:
-          WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_QUERY_API_KEY }}
-          GSC_OAUTH_CLIENT_ID: ${{ secrets.WEBTRAFFIC_GSC_OAUTH_CLIENT_ID }}
-          GSC_OAUTH_CLIENT_SECRET: ${{ secrets.WEBTRAFFIC_GSC_OAUTH_CLIENT_SECRET }}
-          GSC_OAUTH_REFRESH_TOKEN: ${{ secrets.WEBTRAFFIC_GSC_OAUTH_REFRESH_TOKEN }}
+          WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_API_KEY }}
+          WEBTRAFFIC_GSC_CLIENT_ID: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_ID }}
+          WEBTRAFFIC_GSC_CLIENT_SECRET: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_SECRET }}
+          WEBTRAFFIC_GSC_REFRESH_TOKEN: ${{ secrets.WEBTRAFFIC_GSC_REFRESH_TOKEN }}
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
           REPORT_DATE: ${{ steps.dates.outputs.report_date }}
           WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
