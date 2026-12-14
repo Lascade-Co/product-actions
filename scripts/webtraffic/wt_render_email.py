@@ -81,19 +81,26 @@ TRACK = E.BG         # the page colour: empty space should read as empty
 
 
 def _segment(kind: str, pixels: int) -> str:
+    """One horizontal slice of a column.
+
+    Written tersely on purpose: a chart is a few hundred of these, and Gmail
+    clips the message around 102 KB and hides everything past the cut. Both the
+    bgcolor attribute and the CSS colour stay — Outlook reads the first, newer
+    clients the second — but every space the HTML does not need is gone.
+    """
     colour = {"bar": BAR, "mark": MARK, "part": PART, "gap": TRACK}[kind]
     track = ' class="bar-track-dm"' if kind == "gap" else ""
-    return (f'<tr><td height="{pixels}" bgcolor="{colour}"{track} '
-            f'style="height:{pixels}px; background-color:{colour}; font-size:1px; '
-            f'line-height:{pixels}px; mso-line-height-rule:exactly;">&nbsp;</td></tr>')
+    return (f'<tr><td height="{pixels}" bgcolor="{colour}"{track}'
+            f' style="height:{pixels}px;background:{colour};font-size:1px;'
+            f'line-height:{pixels}px;mso-line-height-rule:exactly">&nbsp;</td></tr>')
 
 
 def _column(segments) -> str:
     width = f"{100 / K.DAYS:.4g}%"
     inner = "".join(_segment(kind, pixels) for kind, pixels in segments)
-    return (f'<td width="{width}" valign="bottom" style="padding:0 1px;">'
-            '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-            f'width="100%" style="table-layout:fixed;">{inner}</table></td>')
+    return (f'<td width="{width}" valign="bottom" style="padding:0 1px">'
+            '<table role="presentation" cellspacing="0" cellpadding="0" border="0"'
+            f' width="100%" style="table-layout:fixed">{inner}</table></td>')
 
 
 def _axis_row(left: str, right: str, right_colour: str, pad_top: int) -> str:
@@ -125,41 +132,73 @@ def _value_row(index: int, total: int, text: str) -> str:
             '</tr></table>')
 
 
+def _line_cell(span) -> str:
+    """One column of the line panel: a single cell holding one block.
+
+    The bar columns need a nested table because Outlook shares a row's height
+    across its cells, so each stacked slice must be its own row. The line panel
+    has nothing stacked — just one stroke at one height — so it is a cell with
+    top padding and a block inside, about a quarter of the bytes. That matters:
+    the charts are more than half this email, and Gmail hides everything past
+    roughly 102 KB.
+    """
+    width = f"{100 / K.DAYS:.4g}%"
+    inner = ""
+    if span is not None:
+        lo, hi = span
+        tall = max(K.MARK, hi - lo)
+        inner = (f'<div style="height:{tall}px;background:{MARK};font-size:1px;'
+                 f'line-height:{tall}px;mso-line-height-rule:exactly">&nbsp;</div>')
+        pad = f"{lo}px 1px 0 1px"
+    else:
+        pad = "0 1px"
+    return (f'<td width="{width}" valign="top" height="{K.LINE}"'
+            f' style="height:{K.LINE}px;padding:{pad}">{inner}</td>')
+
+
+def _panel(cells) -> str:
+    return ('<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+            'width="100%" style="width:100%; table-layout:fixed;"><tr>'
+            + "".join(cells) + '</tr></table>')
+
+
 def chart(series, days, label_left: str, label_right: str,
           partial=None) -> str:
-    """One chart: the two scales, the latest day's number, the columns, the dates.
+    """One chart: the line's own panel on top, then the columns, then the dates.
 
-    Both scales are named at the top and anchored at zero below, as the
-    reference has them, because the green line is counted in listings and the
-    columns in people: without its own number on its own side, a reader would
-    take one as a share of the other.
+    The line is a panel of its own rather than a stroke over the columns. Drawn
+    across them it read as a stacked segment of each bar — a different chart
+    saying something that is not true, since listings and people do not add up.
+    Separated, it is a line graph above a bar chart, each with its own scale
+    and its own zero, sharing only the days underneath.
     """
-    columns = "".join(
-        _column(K.column(value, mark, series["top"], series["marks_top"],
-                         partial=(day == partial)))
-        for day, value, mark in zip(days, series["values"], series["marks"]))
     marks = series["marks_end"] is not None
-    top = _axis_row(num(series["top"]),
-                    f'{num(series["marks_top"])} in Google' if marks else "",
-                    E.GREEN if marks else "#777777", 0)
+    out = ""
+    if marks:
+        spans = K.line_spans(series["marks"], series["marks_top"], K.LINE)
+        out += _axis_row("", f'{num(series["marks_top"])} in Google', E.GREEN, 0)
+        out += _panel(_line_cell(None if day == partial else span)
+                      for day, span in zip(days, spans))
+        out += _axis_row("", "0", E.GREEN, 1)
+
+    out += _axis_row(num(series["top"]), "", "#777777", 10 if marks else 0)
 
     # The last complete day, called out over its own column: it is the figure
     # the reader is looking for, and a bar alone cannot carry a number.
-    latest = ""
     complete = [i for i, day in enumerate(days) if day != partial]
     if complete:
         i = complete[-1]
         value = series["values"][i]
         if value is not None:
-            latest = _value_row(i, len(days),
-                                f"{_day_label(days[i])}: {num(value)}")
+            out += _value_row(i, len(days),
+                              f"{_day_label(days[i])}: {num(value)}")
 
-    base = _axis_row("0", "0" if marks else "", E.GREEN if marks else "#777777", 3)
-    dates = _axis_row(label_left, label_right, "#777777", 1)
-    return (top + latest +
-            '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-            'width="100%" style="width:100%; table-layout:fixed;"><tr>'
-            + columns + '</tr></table>' + base + dates)
+    out += _panel(_column(K.column(value, None, series["top"],
+                                   partial=(day == partial)))
+                  for day, value in zip(days, series["values"]))
+    out += _axis_row("0", "", "#777777", 3)
+    out += _axis_row(label_left, label_right, "#777777", 1)
+    return out
 
 
 def _day_label(day: dt.date) -> str:
@@ -230,7 +269,7 @@ def _chart_caption(model) -> str:
             totals = (f', {gsc["impressions"]["now"]:,.0f} in the 7 days to '
                       f'{_day_label(gsc["end"])} against '
                       f'{gsc["impressions"]["before"]:,.0f} the 7 days before')
-        line += (f" Green marks: how often the pages were listed in Google{totals}. "
+        line += (f" The green line above the columns: how often the pages were listed in Google{totals}. "
                  f"They stop at {_day_label(marks_end)} because Google finalises "
                  "late — that is the lag, not a fall. Google counts Pacific days "
                  "across the whole domain and the columns count UTC days on this "

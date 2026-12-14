@@ -15,7 +15,11 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 HEIGHT = 96          # px, the plot area of the columns
-MARK = 3             # px, the height of one Search Console mark
+MARK = 2             # px, the thickness of the line's stroke
+LINE = 30            # px, the line panel above the columns. Short on purpose:
+                     # anchored at zero, a series that sits near its own maximum
+                     # uses only the top of whatever panel it is given, so the
+                     # rest is dead space between the line and the bars.
 MIN_BAR = 2          # px, so a small non-zero day is still visible
 DAYS = 30
 
@@ -59,6 +63,37 @@ def mark_offset(value, top: int, band: int = HEIGHT):
     return max(0, min(band - MARK, y))
 
 
+def line_spans(marks, top: int, band: int = HEIGHT, thickness: int = MARK):
+    """Each column's stroke of the joined line, as (start, end) pixels from the top.
+
+    A column's stroke runs from the midpoint it shares with the column before
+    it to the midpoint it shares with the one after, passing through its own
+    value. Because neighbours share those midpoints exactly, the strokes meet
+    and read as one line rather than as floating dashes — a real line graph,
+    still built from table cells, so it survives a mail client that blocks
+    images.
+
+    A day with no value breaks the line instead of being interpolated across:
+    Search Console simply has not finalised it, and a line drawn through the
+    gap would invent a reading for a day nobody measured.
+    """
+    ys = [mark_offset(m, top, band) for m in marks]
+    spans = []
+    for i, y in enumerate(ys):
+        if y is None:
+            spans.append(None)
+            continue
+        edges = [y]
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(ys) and ys[j] is not None:
+                edges.append((y + ys[j]) // 2)
+        lo, hi = min(edges), max(edges) + thickness
+        hi = min(hi, band)
+        lo = max(0, min(lo, hi - thickness))
+        spans.append((lo, hi))
+    return spans
+
+
 def _run(pixels: int, kind: str, segments: list):
     """Append `pixels` of one kind, merging into the previous run of the same kind."""
     if pixels <= 0:
@@ -69,29 +104,30 @@ def _run(pixels: int, kind: str, segments: list):
         segments.append((kind, pixels))
 
 
-def column(value, mark, bar_top: int, mark_top: int,
-           partial: bool = False) -> list[tuple[str, int]]:
+def column(value, span, bar_top: int, partial: bool = False) -> list[tuple[str, int]]:
     """One column, top to bottom, as (kind, pixels) segments summing to HEIGHT.
 
     kinds: 'gap' empty, 'bar' the fill, 'part' a fill for a day still being
-    counted, 'mark' the Search Console mark drawn over whatever is beneath it.
+    counted, 'mark' the line's stroke, drawn over whatever is beneath it.
 
-    The mark sits in the plot area, on the column's own scale, so the two
-    series can be read against the same baseline. That only works because the
-    bars are near-black: an earlier blue drew 22 of 29 marks invisible inside a
-    bar, the two colours being almost equally light. Black against the green
-    clears 4:1, so a mark reads whether it falls on a bar or above one.
+    ``span`` is this column's stroke from line_spans, or None where the line
+    breaks. The stroke sits in the plot area, on its own scale, so both series
+    can be read against the same baseline. That only works because the bars are
+    near-black: an earlier blue drew 22 of 29 strokes invisible inside a bar,
+    the two colours being almost equally light. Black against the green clears
+    4:1, so the line reads whether it crosses a bar or the space above one.
     """
     bar = bar_height(value, bar_top)
     bar_start = HEIGHT - bar
-    # A day still being counted carries no mark. Google has not finalised it, so
-    # there is nothing truthful to draw; and the grey of an unfinished column is
-    # too close to the green to hold one legibly if there ever were.
-    top = None if partial else mark_offset(mark, mark_top, HEIGHT)
+    # A day still being counted carries no stroke. Google has not finalised it,
+    # so there is nothing truthful to draw; and the grey of an unfinished column
+    # is too close to the green to hold one legibly if there ever were.
+    if partial:
+        span = None
     fill = "part" if partial else "bar"
     segments: list[tuple[str, int]] = []
     for y in range(HEIGHT):
-        if top is not None and top <= y < top + MARK:
+        if span is not None and span[0] <= y < span[1]:
             kind = "mark"
         elif y >= bar_start:
             kind = fill

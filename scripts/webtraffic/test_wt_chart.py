@@ -10,38 +10,52 @@ class Geometry(unittest.TestCase):
     def test_every_column_sums_to_the_plot_height(self):
         # If it does not, one column is taller than the others and the whole
         # chart reads as a different shape than the data.
-        for band in (0,):
-            for value in (0, 1, 37, 500, 1000):
-                for mark in (None, 0, 1, 900, 1000):
-                    segments = K.column(value, mark, 1000, 1000, band)
-                    self.assertEqual(sum(n for _, n in segments), K.HEIGHT + band,
-                                     f"value={value} mark={mark} band={band}")
+        for value in (0, 1, 37, 500, 1000):
+            for mark in (None, 0, 1, 900, 1000):
+                span = K.line_spans([mark], 1000)[0]
+                segments = K.column(value, span, 1000)
+                self.assertEqual(sum(n for _, n in segments), K.HEIGHT,
+                                 f"value={value} mark={mark}")
 
     def test_a_mark_is_drawn_over_the_bar_not_beside_it(self):
         # The reference draws the line across the plot area, and so do we: a
         # mark inside a full-height bar must still be a mark, which is only
         # legible because the bar is near-black. test_wt_render checks that
         # contrast; here we check the geometry puts it there at all.
-        segments = K.column(1000, 500, 1000, 1000)      # a full-height bar
+        segments = K.column(1000, (40, 43), 1000)       # a full-height bar
         kinds = [k for k, _ in segments]
         self.assertEqual(kinds, ["bar", "mark", "bar"])
         self.assertEqual(sum(px for _, px in segments), K.HEIGHT)
 
     def test_a_day_still_being_counted_is_drawn_apart(self):
-        kinds = [k for k, _ in K.column(500, None, 1000, 1000, partial=True)]
+        kinds = [k for k, _ in K.column(500, None, 1000, partial=True)]
         self.assertIn("part", kinds)
         self.assertNotIn("bar", kinds)
 
     def test_a_day_still_being_counted_carries_no_mark(self):
         # Its grey is only 1.5:1 against the green, so a mark there would be
         # invisible; and Google has not finalised today in any case.
-        kinds = [k for k, _ in K.column(500, 900, 1000, 1000, partial=True)]
+        kinds = [k for k, _ in K.column(500, (10, 13), 1000, partial=True)]
         self.assertNotIn("mark", kinds)
+
+    def test_the_line_joins_up_across_the_columns(self):
+        # The whole point of a line rather than dashes: each column's stroke
+        # must meet its neighbour's, so the two read as one line.
+        spans = K.line_spans([100, 300, 200, 50, 500], 500)
+        for a, b in zip(spans, spans[1:]):
+            self.assertTrue(a[0] <= b[1] and b[0] <= a[1],
+                            f"the line breaks between {a} and {b}")
+
+    def test_a_day_google_has_not_finalised_breaks_the_line(self):
+        # Drawing through the gap would invent a reading for an unmeasured day.
+        spans = K.line_spans([100, None, 300], 500)
+        self.assertIsNone(spans[1])
+        self.assertIsNotNone(spans[0])
+        self.assertIsNotNone(spans[2])
 
     def test_an_all_zero_series_does_not_divide_by_zero(self):
         self.assertEqual(K.scale([0, 0, None]), 1)
-        self.assertEqual(K.column(0, None, K.scale([0]), 1), [("gap", K.HEIGHT)])
-        self.assertEqual(K.column(0, None, 1, 1), [("gap", K.HEIGHT)])
+        self.assertEqual(K.column(0, None, 1), [("gap", K.HEIGHT)])
 
     def test_a_mark_at_either_extreme_stays_inside_the_chart(self):
         self.assertEqual(K.mark_offset(1000, 1000, K.HEIGHT), 0)
