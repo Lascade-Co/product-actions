@@ -306,7 +306,8 @@ class Run:
 
         related, texts = self.related_for(sources, ev.get("follow_up_of"))
         follow_up = ev.get("follow_up_of") if ev.get("follow_up_of") in texts else None
-        ev = {**ev, "follow_up_of": follow_up}
+        # Keep fetched pages local to this draft and its rewrite; never persist them as current sources.
+        ev = {**ev, "follow_up_of": follow_up, "related_texts": texts}
         verdict = ev.get("agreement_verdict", {})
         gate = dict(sources=sources, index=self.index, related_texts=texts, event_date=ev["event_date"],
                     now=self.now, lead_dates=[lead.date for lead, _ in pairs],
@@ -422,7 +423,13 @@ class Run:
             draft = write(ev, sources, related, generate=self.generate, outlets=outlets, retry_note=retry_note,
                           feedback=feedback, previous_draft=previous_draft,
                           agreement_verdict=ev.get("agreement_verdict"), published_claims=ev.get("published_claims"))
-            verdict = check_draft(draft, sources, ev.get("agreement_verdict", {}), generate=self.generate, outlets=outlets)
+            links = _linked_slugs(draft['paragraphs'])
+            linked = [r for r in related if r['slug'] in links and r['slug'] in ev['related_texts']]
+            # Bound the total history separately. Never follow a URL supplied by the model.
+            limit = min(6000, 12000 // max(1, len(linked)))
+            history = [{**r, 'text': ev['related_texts'][r['slug']][:limit]} for r in linked]
+            verdict = check_draft(draft, sources, ev.get('agreement_verdict', {}), generate=self.generate,
+                                  outlets=outlets, history=history)
             if not verdict["supported"]:
                 log_rejection(draft, sources, verdict, self.write_attempts)
                 if retry_note:

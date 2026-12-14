@@ -20,7 +20,8 @@ def test_writer_and_verifier_share_outlet_and_publication_date_not_modified_date
     source.outlet = 'Ship & Port'
     writer = generation(DRAFT_A)
     write({}, [source], [], generate=writer, outlets={source.url: source.outlet})
-    checker = generation({'supported': True, 'unsupported': []})
+    from tr_testkit import claim_checker
+    checker = claim_checker()
     check_draft(DRAFT_A, [source], {}, generate=checker)
     row, = json.loads(block(checker.requests[0][0], 'sources'))
     assert row['published'] == '2026-12-05' and row['outlet'] == 'Ship & Port'
@@ -54,14 +55,14 @@ def test_rewrite_can_edit_rejected_draft_but_only_rechecked_copy_publishes(world
 
 @pytest.mark.parametrize('bad', [False, None, '', {}, [None], ['  ']])
 def test_malformed_issue_list_cannot_approve_a_story(bad):
-    with pytest.raises(ValueError, match='unsupported'):
-        check_draft(DRAFT_A, [src()], {}, generate=generation({'supported': True, 'unsupported': bad}))
+    with pytest.raises(ValueError, match='claim'):
+        check_draft(DRAFT_A, [src()], {}, generate=generation({'claims': bad}))
 
 
-def test_issues_override_contradictory_approval():
-    result = check_draft(DRAFT_A, [src()], {}, generate=generation({
-        'supported': True, 'unsupported': ['summary: wrong vessel']}))
-    assert result['supported'] is False
+def test_legacy_approval_cannot_bypass_structured_checks():
+    with pytest.raises(ValueError, match='claim'):
+        check_draft(DRAFT_A, [src()], {}, generate=generation({
+            'supported': True, 'unsupported': ['summary: wrong vessel']}))
 
 
 def test_failed_rewrite_logs_both_attempts_without_publishing_or_sending_evidence(world, capsys):

@@ -1,4 +1,23 @@
-"""Shared fake HTTP session for Trends tests."""
+"""Shared fake HTTP session and model responses for Trends tests."""
+import html
+import json
+import re
+
+
+def claim_response(prompt, issues=()):
+    fields = json.loads(html.unescape(re.search(r'<draft>(.*?)</draft>', prompt, re.S)[1]))
+    claims = [{'field': key, 'status': 'supported'} for key in fields]
+    if issues:
+        claims.extend({'field': 'paragraphs[0]', 'status': 'unsupported', 'reason': issue} for issue in issues)
+    return {'claims': claims}
+
+
+def claim_checker(*issues):
+    def check(prompt, **kw):
+        check.requests.append((prompt, kw))
+        return claim_response(prompt, issues)
+    check.requests = []
+    return check
 
 
 class Resp:

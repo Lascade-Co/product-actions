@@ -206,9 +206,11 @@ def world(monkeypatch, tmp_path):
                     {'url':r['url'],'outlet':r.get('outlet') or r['url'].split('/')[2],
                      'origin':r['url'].split('/')[2]} for r in rows]}
             if task == 'draft':
-                if state.get('draft_checks'):
-                    return state['draft_checks'].pop(0)
-                return {'supported':True}
+                from tr_testkit import claim_response
+                state.setdefault('check_prompts', []).append(prompt)
+                check = state['draft_checks'].pop(0) if state.get('draft_checks') else {'supported': True}
+                issues = check.get('unsupported') or ([] if check['supported'] else ['unsupported detail'])
+                return claim_response(prompt, issues)
             return generate(prompt)
         return trends_main.main(["--out", str(tmp_path / "out"), *argv], session=site, generate=model,
                                 send=send or default_send, now=NOW, environ=env or ENV)

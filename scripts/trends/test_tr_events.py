@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from tr_links import LinkResult
+from tr_testkit import claim_checker
 
 NOW = datetime(2026, 12, 5, 12, tzinfo=timezone.utc)
 
@@ -211,7 +212,7 @@ def test_writer_receives_verdict_and_draft_checker_rejects_casualty_swap():
                    generate=gen, agreement_verdict=verdict, published_claims='Aurora grounded.')
     assert gen.requests[0][1]['task'] == 'writing'
     assert '2 dead versus 10 missing' in gen.requests[0][0] and 'Aurora grounded.' in gen.requests[0][0]
-    check = generation({'supported': False, 'unsupported': ['10 dead: source says 2 dead and 10 missing']})
+    check = claim_checker('10 dead: source says 2 dead and 10 missing')
     assessed = check_draft(result, [src(text='Aurora: 2 dead and 10 missing.')], verdict, generate=check)
     assert assessed['supported'] is False and check.requests[0][1]['task'] == 'draft'
 
@@ -229,7 +230,7 @@ def test_recheck_change_remains_replayable_after_snapshot_write():
 
 def test_group_from_index_preserves_source_urls_and_original_incident_date():
     from tr_events import group_events
-    index = [{'slug': 'old', 'eventId': 'evt_old', 'eventDate': '2026-11-25',
+    index = [{'slug': 'old', 'eventId': 'evt_old', 'eventDate': '2026-11-25', 'title': 'Aurora grounded',
               'sourceUrls': ['https://a.com/old'], 'publishedAt': '2026-11-25T10:00:00Z'}]
     gen = generation({'events': [{'lead_ids': [1], 'event_id': 'evt_old', 'event_date': '2026-12-05',
                                  'development_date': '2026-12-05', 'importance': 3, 'new_development': 'refloated'}]})
@@ -241,7 +242,7 @@ def test_group_from_index_preserves_source_urls_and_original_incident_date():
 def test_draft_check_reads_last_claim_in_long_draft():
     from tr_writer import check_draft
     draft = {'paragraphs': ['Aurora remains afloat. ' * 350, 'A reports 999 crew dead.']}
-    gen = generation({'supported': False, 'unsupported': ['999 crew dead']})
+    gen = claim_checker('999 crew dead')
     result = check_draft(draft, [src()], {'agrees': True}, generate=gen)
     assert result['supported'] is False
     assert '999 crew dead' in gen.requests[0][0]
@@ -311,7 +312,7 @@ def test_writer_and_draft_check_do_not_truncate_last_conflict_or_earlier_evidenc
     writer = generation(draft)
     write({'event_date': '2026-12-04'}, [src()], [], generate=writer, agreement_verdict=verdict)
     assert 'Last Outlet reports Aurora 2 dead.' in writer.requests[0][0]
-    checker = generation({'supported': True})
+    checker = claim_checker()
     check_draft(draft, [src()], verdict, generate=checker)
     assert checker.requests[0][0].count('Last Outlet reports Aurora 2 dead.') == 2
 
