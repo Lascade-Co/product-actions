@@ -121,31 +121,40 @@ def _day_label(day: dt.date) -> str:
 
 
 def chart_block(model) -> str:
-    """Both charts, each under its own sentence, with one caption for the pair."""
+    """Both charts, each under its own sentence, with one caption for the pair.
+
+    Everything goes through E.cell: h3() and p() return bare elements, not table
+    rows, so emitted straight into a section table a browser hoists them out and
+    both sentences land above both charts.
+    """
     charts, organic, h = model["charts"], model["organic"], model["headline"]
     days = charts["days"]
     left, right = _day_label(days[0]), _day_label(days[-1])
+
+    # The sentence IS the headline, as in the reference: the number and its
+    # direction are the first thing read, not a label above them.
     parts = [
-        E.h3("Search visitors"),
-        E.p(M.sentence("Search visitors", organic["visitors"], organic["change"],
-                       organic["verdict"])),
-        E.cell(chart(charts["search"], days, left, right), pad="4px 40px 0 40px"),
+        E.cell(E.h2(M.sentence("Search visitors", organic["visitors"],
+                               organic["change"], organic["verdict"])),
+               pad="20px 40px 0 40px"),
     ]
     if model.get("yesterday"):
         day = _day_label(model["yesterday"]["day"])
         split = " · ".join(f"{label} {value:,}"
                            for label, value in model["yesterday"]["parts"])
-        parts.append(E.cell(E.small(f"{day}, by where people came from: {split}. "
-                                    "A few named sources, not a total: someone can "
-                                    "arrive two ways in a day.")))
+        parts.append(E.cell(E.small(f"{day}: {split}. A few named sources, not a "
+                                    "total — someone can arrive two ways in a day."),
+                            pad="6px 40px 0 40px"))
     parts += [
-        E.spacer(),
-        E.h3("Everyone"),
-        E.p(M.sentence("All visitors", h["visitors"]["now"], h["visitors"]["change"])),
-        E.cell(chart(charts["everyone"], days, left, right), pad="4px 40px 0 40px"),
-        E.cell(E.small(_chart_caption(model))),
+        E.cell(chart(charts["search"], days, left, right), pad="10px 40px 0 40px"),
+        E.cell(E.h2(M.sentence("All visitors", h["visitors"]["now"],
+                               h["visitors"]["change"])),
+               pad="28px 40px 0 40px"),
+        E.cell(chart(charts["everyone"], days, left, right), pad="10px 40px 0 40px"),
+        E.cell(E.small(_chart_caption(model)), pad="10px 40px 0 40px"),
     ]
     return "".join(parts)
+
 
 
 def _chart_caption(model) -> str:
@@ -155,11 +164,19 @@ def _chart_caption(model) -> str:
             "comes back on another day is counted on each of them, so the columns "
             "do not add up to the 7-day figures above, which count each person once.")
     if marks_end:
-        line += (f" Green marks: how often the site's pages were listed in Google, "
-                 f"up to {_day_label(marks_end)} — Google finalises a few days late, "
-                 "so the marks stop before the columns do. Google counts its own "
-                 "days in Pacific time and covers the whole domain, so the two "
-                 "series are near neighbours rather than the same measurement.")
+        gsc = model["gsc"]
+        totals = ""
+        if gsc.get("state") == "ready" and gsc["impressions"]["now"] is not None:
+            totals = (f', {gsc["impressions"]["now"]:,.0f} in the 7 days to '
+                      f'{_day_label(gsc["end"])} against '
+                      f'{gsc["impressions"]["before"]:,.0f} the 7 days before')
+        line += (f" Green marks: how often the site's pages were listed in Google"
+                 f"{totals}. They stop at {_day_label(marks_end)}, because Google "
+                 "finalises a few days late — that is the lag, not a fall. Google "
+                 "counts its days in Pacific time and covers the whole domain, "
+                 "while the columns are UTC days on this host and count every "
+                 "search engine, so the two are near neighbours, not the same "
+                 "measurement.")
     return line
 
 
@@ -284,15 +301,15 @@ def render_html(model, summary: str) -> str:
     last = model["last_day"].strftime("%A %-d %B")
     body = [
         E.masthead(model["site_name"].upper(), "Daily website traffic",
-                   summary,
+                   "",
                    f"Last complete day {last} · UTC days · {model['host']}"),
-        E.section_open(), E.cell(""), E.section_close(),
         # The two charts come first: at 6 am the picture answers "growing or
         # not" before any table is read. The AI read and the verdict follow it.
         E.section_open(),
         chart_block(model),
         E.section_close(),
         E.section_open(),
+        E.cell(E.lead(summary)) if summary else "",
         E.cell(verdict_block(model)),
         E.cell(E.small("Last 7 days against the 7 before, "
                        + _range(model["window_start"], model["window_end"]) + ".")),
