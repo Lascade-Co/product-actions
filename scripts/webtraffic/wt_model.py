@@ -23,6 +23,8 @@ from datetime import date, timedelta
 import re
 from statistics import stdev
 
+import wt_chart as K
+
 WINDOW = 7
 
 # --- frozen thresholds --------------------------------------------------------
@@ -309,13 +311,21 @@ def approved_statements(model):
              "unknown": "There is not enough history to call organic search yet."}
     fact(f'organic_{organic["verdict"]}', words[organic["verdict"]],
          "act_seo" if organic["verdict"] == "falling" else "act_none")
-    if model["guard"]["fired"]:
-        # States only what was observed. An earlier draft said counting "changed"
-        # and told Cherian to ask Rohit about tracking: on 22-23 Nov 2026 the same
-        # legs fired on the tail of a real visitor spike, where that would have
-        # been false.
-        fact("guard", "Pageviews and visitors moved in different directions, so "
-                      "pageviews are not a safe read today.", "act_none")
+    # Each leg says only what that leg observed. The two are not the same
+    # observation: the range leg fires on pages per session alone and says
+    # nothing about direction, so the old single sentence claimed pageviews and
+    # visitors had diverged on days when they had both risen together.
+    # They also state no cause: an earlier draft said counting "changed" and told
+    # Cherian to ask Rohit about tracking, which on 22-23 Nov 2026 would have
+    # been false, where the same legs fired on the tail of a real visitor spike.
+    if model["guard"]["divergence"]["fired"]:
+        fact("guard_divergence",
+             "Pageviews and visitors moved in opposite directions, so pageviews "
+             "are not a safe read today.", "act_none")
+    elif model["guard"]["range"]["fired"]:
+        fact("guard_range",
+             "Pages per visit is outside its usual range for this weekday, so "
+             "pageviews are not a safe read today.", "act_none")
     if model["movers"]["fallers"]:
         fact("pages_fell", "Some pages lost a lot of visitors this week.", "act_pages")
     if model["movers"]["risers"]:
@@ -336,18 +346,69 @@ def approved_statements(model):
     return statements
 
 
+# How the one organic number is said, everywhere it is said. The subject, the
+# headline sentence and the verdict all read these same fields, so they cannot
+# disagree.
+SEARCH = "search visitors"
+
+
 def subject(site_name, organic, guard, test_number=None):
-    """One organic metric drives the subject: unique organic-search visitors a day."""
+    """The subject states the figure the verdict is computed from, unaltered.
+
+    It used to divide the 7-day unique count by seven and call it a daily rate.
+    That number is neither a day's visitors nor the average of the days: weekly
+    uniques count a returning person once, so it sits well below every column
+    the chart now draws. Reporting it beside those columns would have read as a
+    bug in one of the two.
+    """
     prefix = f"[Test {test_number}] " if test_number is not None else ""
     warning = "⚠ " if guard["fired"] else ""
-    daily = organic["visitors_per_day"]
     change = organic["change"]
+    way = _direction(change, organic.get("verdict"))
+    move = {"none": "no base", "flat": "flat"}.get(way)
+    if move is None:
+        pct = f'{"+" if change > 0 else "−"}{abs(change) * 100:.0f}% in 7 days'
+        move = pct + (" so far" if way == "early" else "")
+    return (f'{prefix}{warning}{site_name} · {organic["visitors"]:,} '
+            f'{SEARCH} · {move}')
+
+
+def _direction(change, verdict_word):
+    """How a change is described. One function, so nothing can disagree.
+
+    Direction is never read off the rounded percentage. A +2.6% change inside a
+    +/-3% flat band is flat, and rounding it to "+3%" in the subject while the
+    sentence below says "about the same" would read as a contradiction in the
+    same email.
+    """
     if change is None:
-        move = "no base"
+        return "none"
+    if verdict_word == "flat":
+        return "flat"
+    if verdict_word == "unknown":
+        return "early"
+    return "up" if change > 0 else "down"
+
+
+def sentence(label, now, change, verdict_word=None):
+    """One chart's heading, in the reference's shape: number, then the change.
+
+    Takes the figures already computed, never recomputes them, and never reads
+    direction off a rounded percentage: a small positive change inside the flat
+    band is flat, and the wording has to say so.
+    """
+    way = _direction(change, verdict_word)
+    if way == "none":
+        return f"{label}: {now:,} in the last 7 days. No earlier week to compare."
+    pct = abs(change) * 100
+    if way == "flat" or (verdict_word is None and pct < 1):
+        move = "about the same as the 7 days before"
+    elif way == "early":
+        move = (f'{"up" if change > 0 else "down"} {pct:.0f}% on the 7 days before, '
+                f'though there is not enough history to call it yet')
     else:
-        move = f'{"+" if change > 0 else ""}{round(change * 100):.0f}% w/w'
-    return (f'{prefix}{warning}{site_name} · organic visitors '
-            f'{daily:,.0f}/day · {move}')
+        move = f"{way} {pct:.0f}% on the 7 days before"
+    return f"{label}: {now:,} in the last 7 days, {move}."
 
 
 # --- assembly ------------------------------------------------------------------
@@ -359,7 +420,7 @@ def _organic(facts, daily, last_day):
     change = _change(now, before)
     band = flat_band(facts.get("weekly_organic_changes") or [])
     return {"visitors": now, "previous": before, "change": change,
-            "visitors_per_day": now / WINDOW, "band": band,
+            "band": band,
             "verdict": verdict(change, band),
             "sessions": _sum_window(daily, last_day)["organic_sessions"]}
 
@@ -422,6 +483,58 @@ def _gsc(raw):
     return block
 
 
+CHART_CHANNELS = [("organic_visitors", "Search"), ("direct_visitors", "Direct"),
+                  ("referral_visitors", "Other sites"), ("ai_visitors", "AI")]
+
+
+def _yesterday(daily, last_day):
+    """The last complete day, split across a few named channels.
+
+    Named channels, not a total: a person who arrives from a search and comes
+    back later with no referrer is counted in both, and these four leave out
+    social, paid and email. The email must not present it as a breakdown that
+    adds up.
+    """
+    row = _day(daily, last_day)
+    if not row:
+        return None
+    return {"day": last_day,
+            "parts": [(label, int(row.get(key) or 0)) for key, label in CHART_CHANNELS]}
+
+
+def charts(daily, last_day, gsc):
+    """The two charts' columns, each on its own scale.
+
+    Built from a run of dates ending at the last complete day, not from the rows
+    that came back, so a day the source never reported leaves a gap in its own
+    place instead of sliding every later column one to the left.
+    """
+    days = K.window(last_day)
+    rows = {row["day"]: row for row in daily}
+    search = K.series(days, rows, "organic_visitors")
+    everyone = K.series(days, rows, "visitors")
+
+    # Google's own count, joined by calendar date, and only where Google has
+    # finalised the day. It runs out before the columns do, which is Search
+    # Console's lag, not a fall.
+    impressions, marks_end = [None] * len(days), None
+    by_date = {d["day"]: d for d in ((gsc or {}).get("daily") or [])}
+    if by_date:
+        impressions = [(by_date.get(d) or {}).get("impressions") for d in days]
+        seen = [d for d in days if d in by_date]
+        marks_end = max(seen) if seen else None
+
+    top_marks = K.scale(impressions)
+    return {
+        "days": days,
+        "search": {"values": search, "top": K.scale(search),
+                   "marks": impressions, "marks_top": top_marks,
+                   "marks_end": marks_end},
+        "everyone": {"values": everyone, "top": K.scale(everyone),
+                     "marks": [None] * len(days), "marks_top": 1, "marks_end": None},
+    }
+
+
 def build_model(report_date, *, site, facts, test_number=None):
     """Assemble the brief. Pure: no clock, no network, no logging, no figures logged.
 
@@ -451,6 +564,8 @@ def build_model(report_date, *, site, facts, test_number=None):
                          skip=lambda p: is_entity_detail(p, site.get("entity_roots"))),
         "gsc": _gsc(facts.get("gsc")),
     }
+    model["charts"] = charts(daily, last_day, facts.get("gsc"))
+    model["yesterday"] = _yesterday(daily, last_day)
     model["statements"] = approved_statements(model)
     model["subject"] = subject(site["name"], organic, guard, test_number)
     return model

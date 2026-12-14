@@ -167,17 +167,23 @@ def _utc(day: dt.date) -> str:
     return f"toDateTime('{day.isoformat()} 00:00:00', 'UTC')"
 
 
-def bounds(report_date: dt.date) -> dict:
-    """Every boundary this report uses, fixed by the report date alone."""
+def bounds(report_date: dt.date, days: int = None) -> dict:
+    """Every boundary this report uses, fixed by the report date alone.
+
+    ``days`` lengthens only the daily series, for the backtest; every window
+    the email itself uses is unchanged, so a longer pull cannot alter a
+    reported figure.
+    """
+    days = days or DAYS
     last = report_date - dt.timedelta(days=1)
     return {
         "last": last,
         "cutoff": report_date,                               # exclusive upper bound
-        "series_start": last - dt.timedelta(days=DAYS - 1),
+        "series_start": last - dt.timedelta(days=days - 1),
         "current_start": last - dt.timedelta(days=6),
         "previous_start": last - dt.timedelta(days=13),
         "previous_end": last - dt.timedelta(days=7),
-        "first_seen_start": last - dt.timedelta(days=DAYS - 1 + FIRST_SEEN_LOOKBACK),
+        "first_seen_start": last - dt.timedelta(days=days - 1 + FIRST_SEEN_LOOKBACK),
     }
 
 
@@ -222,8 +228,8 @@ def _window_case(b: dict) -> str:
             f" d >= toDate('{b['previous_start']}') AND d <= toDate('{b['previous_end']}'), 1, -1)")
 
 
-def query_sql(host: str, report_date: dt.date) -> dict[str, str]:
-    b = bounds(report_date)
+def query_sql(host: str, report_date: dt.date, days: int = None) -> dict[str, str]:
+    b = bounds(report_date, days)
     base, window = _base(host, b), _window_case(b)
     ex = "(burst OR cap)"
     return {
@@ -234,6 +240,10 @@ SELECT d,
        sumIf(pv, NOT {ex}) AS pageviews,
        uniqIf(did, NOT {ex}) AS visitors,
        countIf(NOT {ex} AND channel = 'Organic Search') AS organic_sessions,
+       uniqIf(did, NOT {ex} AND channel = 'Organic Search') AS organic_visitors,
+       uniqIf(did, NOT {ex} AND channel = 'Direct') AS direct_visitors,
+       uniqIf(did, NOT {ex} AND channel = 'Referral') AS referral_visitors,
+       uniqIf(did, NOT {ex} AND channel = 'AI') AS ai_visitors,
        countIf({ex}) AS excluded_sessions,
        sumIf(pv, {ex}) AS excluded_pageviews
 FROM s GROUP BY d ORDER BY d LIMIT {QUERY_LIMIT}""",
@@ -341,10 +351,14 @@ def weekly_changes(rows) -> list[float | None]:
 
 
 def fetch_site(site: dict, report_date: dt.date, key: str,
-               deadline: dt.datetime | None = None) -> dict:
-    """Every PostHog fact one site's email needs, already net of the exclusion."""
+               deadline: dt.datetime | None = None, days: int = None) -> dict:
+    """Every PostHog fact one site's email needs, already net of the exclusion.
+
+    ``days`` is for the backtest only; it lengthens the daily series and leaves
+    every window the email reports untouched.
+    """
     run = make_runner(key, site["posthog_project"], deadline=deadline)
-    sql = query_sql(site["host"], report_date)
+    sql = query_sql(site["host"], report_date, days)
     raw = {name: run(text) for name, text in sql.items()}
 
     try:
@@ -354,6 +368,10 @@ def fetch_site(site: dict, report_date: dt.date, key: str,
 
     daily = [{"day": r["d"], "sessions": int(r["sessions"]), "pageviews": int(r["pageviews"]),
               "visitors": int(r["visitors"]), "organic_sessions": int(r["organic_sessions"]),
+              "organic_visitors": int(r["organic_visitors"]),
+              "direct_visitors": int(r["direct_visitors"]),
+              "referral_visitors": int(r["referral_visitors"]),
+              "ai_visitors": int(r["ai_visitors"]),
               "excluded_sessions": int(r["excluded_sessions"]),
               "excluded_pageviews": int(r["excluded_pageviews"]),
               "bot_pageviews": bots.get(r["d"], 0)}

@@ -12,6 +12,8 @@ from __future__ import annotations
 import datetime as dt
 
 import email_shell as E
+import wt_chart as K
+import wt_model as M
 
 VERDICT_WORDS = {"growing": "Growing", "falling": "Falling",
                  "flat": "Flat", "unknown": "Not enough history"}
@@ -40,18 +42,125 @@ def _delta(row) -> str:
 
 
 def headline_stats(model) -> list[tuple]:
+    """Stat cards as (value, label, colour).
+
+    The third slot is a CSS colour, not text. Passing the date range and the
+    change into it produced `color:7-13 Dec · +4.4% w/w;`, an invalid
+    declaration every client discards, so those figures never appeared in the
+    HTML at all. The change now lives in the label, where it is rendered, and
+    the date range sits once above the grid rather than three times inside it.
+    """
     h = model["headline"]
-    window = _range(model["window_start"], model["window_end"])
     stats = [
-        (num(h["visitors"]["now"]), "Visitors", f"{window} · {pct(h['visitors']['change'])} w/w"),
-        (num(h["sessions"]["now"]), "Sessions", f"{window} · {pct(h['sessions']['change'])} w/w"),
+        (num(h["visitors"]["now"]), f"Visitors · {pct(h['visitors']['change'], 0)}", E.INK),
+        (num(h["sessions"]["now"]), f"Sessions · {pct(h['sessions']['change'], 0)}", E.INK),
     ]
     if model["guard"]["fired"]:
-        stats.append(("—", "Pageviews", "not a safe read today"))
+        stats.append(("—", "Pageviews · see note", E.MUTED))
     else:
-        stats.append((num(h["pageviews"]["now"]), "Pageviews",
-                      f"{window} · {pct(h['pageviews']['change'])} w/w"))
+        stats.append((num(h["pageviews"]["now"]),
+                      f"Pageviews · {pct(h['pageviews']['change'], 0)}", E.INK))
     return stats
+
+
+# --- the two charts -------------------------------------------------------------
+#
+# Table cells only, never a picture: delivery.py has no attachment path, and the
+# house chart helpers are explicitly "no images, survives dark mode".
+#
+# Each day is its own nested table inside one outer cell, because sibling cells
+# in a single row share that row's height (CSS 2.2 table height algorithm), so
+# thirty cells of different heights would all come out the same. Every segment
+# carries an integer `height` attribute AND a matching inline height AND an
+# exact mso line-height, which is what classic Outlook needs to honour it.
+
+BAR = E.BLUE          # 3.7:1 on the light track, 4.1:1 on the dark one
+MARK = E.GREEN
+TRACK = "#eceae8"
+
+
+def _segment(kind: str, pixels: int) -> str:
+    colour = {"bar": BAR, "mark": MARK, "gap": TRACK}[kind]
+    track = ' class="bar-track-dm"' if kind == "gap" else ""
+    return (f'<tr><td height="{pixels}" bgcolor="{colour}"{track} '
+            f'style="height:{pixels}px; background-color:{colour}; font-size:1px; '
+            f'line-height:{pixels}px; mso-line-height-rule:exactly;">&nbsp;</td></tr>')
+
+
+def _column(segments) -> str:
+    width = f"{100 / K.DAYS:.4g}%"
+    inner = "".join(_segment(kind, pixels) for kind, pixels in segments)
+    return (f'<td width="{width}" valign="bottom" style="padding:0 1px;">'
+            '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+            f'width="100%" style="table-layout:fixed;">{inner}</table></td>')
+
+
+def chart(series, days, label_left: str, label_right: str) -> str:
+    """One chart: a scale line, thirty columns, then the first and last date."""
+    columns = "".join(
+        _column(K.column(value, mark, series["top"], series["marks_top"]))
+        for value, mark in zip(series["values"], series["marks"]))
+    top = (f'<p style="margin:0 0 4px 0; Margin:0 0 4px 0; font-family:{E.FONT_BODY}; '
+           f'font-size:11px; color:#777777;" class="bar-label-dm">'
+           f'{num(series["top"])} at the tallest day</p>')
+    axis = (f'<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+            f'width="100%" style="width:100%; table-layout:fixed;"><tr>'
+            f'<td align="left" style="font-family:{E.FONT_BODY}; font-size:11px; '
+            f'color:#777777; padding-top:4px;" class="bar-label-dm">{label_left}</td>'
+            f'<td align="right" style="font-family:{E.FONT_BODY}; font-size:11px; '
+            f'color:#777777; padding-top:4px;" class="bar-label-dm">{label_right}</td>'
+            f'</tr></table>')
+    return (top +
+            '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+            'width="100%" style="width:100%; table-layout:fixed;"><tr>'
+            + columns + '</tr></table>' + axis)
+
+
+def _day_label(day: dt.date) -> str:
+    return day.strftime("%-d %b")
+
+
+def chart_block(model) -> str:
+    """Both charts, each under its own sentence, with one caption for the pair."""
+    charts, organic, h = model["charts"], model["organic"], model["headline"]
+    days = charts["days"]
+    left, right = _day_label(days[0]), _day_label(days[-1])
+    parts = [
+        E.h3("Search visitors"),
+        E.p(M.sentence("Search visitors", organic["visitors"], organic["change"],
+                       organic["verdict"])),
+        E.cell(chart(charts["search"], days, left, right), pad="4px 40px 0 40px"),
+    ]
+    if model.get("yesterday"):
+        day = _day_label(model["yesterday"]["day"])
+        split = " · ".join(f"{label} {value:,}"
+                           for label, value in model["yesterday"]["parts"])
+        parts.append(E.cell(E.small(f"{day}, by where people came from: {split}. "
+                                    "A few named sources, not a total: someone can "
+                                    "arrive two ways in a day.")))
+    parts += [
+        E.spacer(),
+        E.h3("Everyone"),
+        E.p(M.sentence("All visitors", h["visitors"]["now"], h["visitors"]["change"])),
+        E.cell(chart(charts["everyone"], days, left, right), pad="4px 40px 0 40px"),
+        E.cell(E.small(_chart_caption(model))),
+    ]
+    return "".join(parts)
+
+
+def _chart_caption(model) -> str:
+    """Says what each mark is and what the columns do not add up to."""
+    marks_end = model["charts"]["search"]["marks_end"]
+    line = ("Columns: people per day, one column a day, over 30 days. A person who "
+            "comes back on another day is counted on each of them, so the columns "
+            "do not add up to the 7-day figures above, which count each person once.")
+    if marks_end:
+        line += (f" Green marks: how often the site's pages were listed in Google, "
+                 f"up to {_day_label(marks_end)} — Google finalises a few days late, "
+                 "so the marks stop before the columns do. Google counts its own "
+                 "days in Pacific time and covers the whole domain, so the two "
+                 "series are near neighbours rather than the same measurement.")
+    return line
 
 
 def verdict_block(model) -> str:
@@ -178,8 +287,15 @@ def render_html(model, summary: str) -> str:
                    summary,
                    f"Last complete day {last} · UTC days · {model['host']}"),
         E.section_open(), E.cell(""), E.section_close(),
+        # The two charts come first: at 6 am the picture answers "growing or
+        # not" before any table is read. The AI read and the verdict follow it.
+        E.section_open(),
+        chart_block(model),
+        E.section_close(),
         E.section_open(),
         E.cell(verdict_block(model)),
+        E.cell(E.small("Last 7 days against the 7 before, "
+                       + _range(model["window_start"], model["window_end"]) + ".")),
         E.cell(E.stat_grid(headline_stats(model))),
         E.cell(breakdown_table(model["channels"], "Where visitors came from", "Channel")),
         E.cell(breakdown_table(model["content"], "What they landed on", "Page type")
@@ -201,6 +317,16 @@ def render_text(model, summary: str) -> str:
     h, organic = model["headline"], model["organic"]
     window = _range(model["window_start"], model["window_end"])
     lines = [model["subject"], "=" * len(model["subject"]), "", summary, "",
+             # The charts have no text form. Their two sentences carry the same
+             # reading, so the plain part is not missing the answer.
+             M.sentence("Search visitors", organic["visitors"], organic["change"],
+                        organic["verdict"]),
+             M.sentence("All visitors", h["visitors"]["now"], h["visitors"]["change"])]
+    if model.get("yesterday"):
+        lines.append(f'{model["yesterday"]["day"].strftime("%-d %b")}, by where people '
+                     "came from: " + " · ".join(f"{label} {value:,}" for label, value
+                                                in model["yesterday"]["parts"]) + ".")
+    lines += ["",
              f"VERDICT: {VERDICT_WORDS[organic['verdict']].upper()}",
              f"  Organic search visitors {num(organic['visitors'])} over {window}, "
              f"{pct(organic['change'])} w/w."]

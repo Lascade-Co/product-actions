@@ -207,11 +207,21 @@ class Breakdown(unittest.TestCase):
 
 
 class Subject(unittest.TestCase):
-    organic = {"visitors_per_day": 2180.0, "change": 0.08}
+    organic = {"visitors": 15260, "change": 0.08, "verdict": "growing"}
 
     def test_names_the_metric_and_the_move(self):
         line = M.subject("MarineRadar", self.organic, {"fired": False})
-        self.assertEqual(line, "MarineRadar · organic visitors 2,180/day · +8% w/w")
+        self.assertEqual(line, "MarineRadar · 15,260 search visitors · +8% in 7 days")
+
+    def test_states_the_figure_the_verdict_uses_not_a_derived_daily_rate(self):
+        # It used to divide the 7-day unique count by 7 and call it "/day". That
+        # number is below every column the chart draws, because weekly uniques
+        # count a returning person once, so the two would have contradicted
+        # each other in the same email.
+        line = M.subject("MarineRadar", self.organic, {"fired": False})
+        self.assertIn("15,260", line)
+        self.assertNotIn("/day", line)
+        self.assertNotIn(f'{self.organic["visitors"] / 7:,.0f}', line)
 
     def test_marks_a_guarded_day(self):
         line = M.subject("MarineRadar", self.organic, {"fired": True})
@@ -222,8 +232,8 @@ class Subject(unittest.TestCase):
         self.assertTrue(line.startswith("[Test 3] "))
 
     def test_no_base_is_said_not_guessed(self):
-        line = M.subject("MarineRadar", {"visitors_per_day": 0.0, "change": None},
-                         {"fired": False})
+        line = M.subject("MarineRadar", {"visitors": 0, "change": None,
+                                         "verdict": "unknown"}, {"fired": False})
         self.assertIn("no base", line)
 
 

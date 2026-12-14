@@ -30,7 +30,7 @@ import urllib.request
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://searchconsole.googleapis.com/webmasters/v3/"
 WINDOW = 7
-LOOKBACK = 21          # enough to find the latest finalised day whatever the lag
+LOOKBACK = 40          # the latest finalised day, plus 30 days of marks for the chart
 MOVER_LIMIT = 5
 MOVER_MIN_CLICKS = 10
 ROW_LIMIT = 1000
@@ -101,16 +101,30 @@ def _query(token: str, prop: str, payload: dict) -> list[dict]:
         raise GscError("gsc-unavailable") from None
 
 
-def latest_final_date(token: str, prop: str, report_date: dt.date) -> dt.date:
-    """The newest Pacific day Search Console has finalised, found by asking."""
+def by_day(token: str, prop: str, report_date: dt.date) -> list[dict]:
+    """Every finalised Pacific day in the lookback, with its clicks and impressions.
+
+    One request serves two purposes: finding the newest finalised day, which is
+    discovered rather than assumed, and the daily marks the chart draws. Google
+    omits a date it has no data for, so the caller joins on the date itself and
+    leaves a missing day blank.
+    """
     rows = _query(token, prop, {
         "startDate": (report_date - dt.timedelta(days=LOOKBACK)).isoformat(),
         "endDate": report_date.isoformat(),
-        "dimensions": ["date"], "rowLimit": 100})
-    days = sorted(dt.date.fromisoformat(r["keys"][0]) for r in rows)
+        "dimensions": ["date"], "rowLimit": LOOKBACK + 5})
+    days = sorted(({"day": dt.date.fromisoformat(r["keys"][0]),
+                    "clicks": int(r.get("clicks") or 0),
+                    "impressions": int(r.get("impressions") or 0)} for r in rows),
+                  key=lambda r: r["day"])
     if not days:
         raise GscError("gsc-no-data")
-    return days[-1]
+    return days
+
+
+def latest_final_date(token: str, prop: str, report_date: dt.date) -> dt.date:
+    """The newest Pacific day Search Console has finalised, found by asking."""
+    return by_day(token, prop, report_date)[-1]["day"]
 
 
 def _totals(token: str, prop: str, start: dt.date, end: dt.date) -> dict:
@@ -149,13 +163,14 @@ def fetch(site: dict, report_date: dt.date) -> dict:
         return {"state": "missing", "reason": "not-configured"}
     try:
         token = access_token()
-        end = latest_final_date(token, prop, report_date)
+        days = by_day(token, prop, report_date)     # one request, reused below
+        end = days[-1]["day"]
         start = end - dt.timedelta(days=WINDOW - 1)
         previous_end = start - dt.timedelta(days=1)
         previous_start = previous_end - dt.timedelta(days=WINDOW - 1)
         return {
             "state": "ready", "property": prop,
-            "start": start, "end": end,
+            "start": start, "end": end, "daily": days,
             "previous_start": previous_start, "previous_end": previous_end,
             "current": _totals(token, prop, start, end),
             "previous": _totals(token, prop, previous_start, previous_end),
