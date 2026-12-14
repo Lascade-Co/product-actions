@@ -27,9 +27,9 @@ Claude calls first use the free token-count endpoint on the complete prompt, inc
 | Task | Model | Max input tokens | Max output tokens | Calls/day, including rewrites | 31-day maximum |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Grouping | Haiku 5.5 | 50,000 | 4,000 | 48 | $11.160000 |
-| Agreement | Haiku 5.5 | 10,000 | 2,000 | 60 | $3.906000 |
+| Agreement | Haiku 5.5 | 10,000 | 4,000 | 60 | $5.766000 |
 | Writing | Sonnet 5.5 | 12,000 | 4,000 | 32 | $65.868800 |
-| Draft check | Haiku 5.5 | 50,000 | 2,000 | 40 | $8.060000 |
+| Draft check | Haiku 5.5 | 50,000 | 4,000 | 40 | $9.300000 |
 | Topic expansion | Haiku 5.5 | 10,000 | 2,000 | 1 | $0.065100 |
 
 Haiku 5.5 and Sonnet 5.5 think adaptively when the request omits `thinking`, and thinking tokens count toward `max_tokens`, so the earlier 500 to 2,500 token limits could cut replies off. Every request now turns thinking off: Haiku sends `{"type": "disabled"}` (accepted at its default `medium` effort), and Sonnet 5.5, which rejects `disabled` with a 400, sends `{"type": "between_tools"}` with no other field (accepted at its default `high` effort). No effort or sampling parameters are sent. The free token count omits `thinking`; with thinking off it does not change the input count. The output limits above leave room for a complete JSON reply with margin. A reply that stops for `max_tokens`, `refusal` or any reason other than `end_turn`/`stop_sequence` is unusable: its usage is still settled, and the run skips only that event.
@@ -51,6 +51,6 @@ Search retries come from `tr_news.RETRIES = 2`, so every worst-case search inclu
 | Seed/active-topic sweep | 125 sweeps × 3 topics × 3 attempts × (35,318 Gemini + 1,880 SC) micros | $41.847750 |
 | Targeted searches | 31 × 52 runs × 1 query × 3 attempts × 1,880 micros | $9.091680 |
 | Social | 125 sweeps × 1 topic × 4 sources × 3 attempts × 1,880 micros | $2.820000 |
-| All Claude and search work | Sum of both tables | **$142.819330** |
+| All Claude and search work | Sum of both tables | **$145.919330** |
 
-The modeled maximum is **$142.819330**, or **$6.180670 below the $149 reservation cap** and **$7.180670 below the $150 hard budget**, using the approved model, default ScrapeCreators rate and 10% input margin. The input-estimation caveat above still applies. The cost test computes these values from the production limits and retry constant. Manual dispatches and dry runs also use the atomic monthly ledger; their extra workload may reach the $149 reservation cap earlier. Daily Claude limits apply to both. Search inputs have an explicit serialized byte limit, and Gemini's output has `maxOutputTokens=512`.
+The modeled maximum is **$145.919330**, or **$3.080670 below the $149 reservation cap** and **$4.080670 below the $150 hard budget**, using the approved model, default ScrapeCreators rate and 10% input margin. The input-estimation caveat above still applies. The cost test computes these values from the production limits and retry constant. Manual dispatches and dry runs also use the atomic monthly ledger; their extra workload may reach the $149 reservation cap earlier. Daily Claude limits apply to both. Search inputs have an explicit serialized byte limit, and Gemini's output has `maxOutputTokens=512`.

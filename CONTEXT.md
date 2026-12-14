@@ -319,16 +319,22 @@ stable event ID across stories. Markets, company news and general regulation are
 status, event identity, source URLs and timestamps for grouping and repeat checks.
 
 **Follow-up story**: a linked article with a new confirmation, correction or development
-for an existing event. Source URLs can be reused within the same event. Incident date
-is retained; the development date drives freshness checks.
+for an existing event. Source URLs can be reused within the same event. A known incident
+date is retained. An unknown incident date stays null until evidence establishes it; a
+report's publication date is not a substitute. The development date is required and
+drives freshness checks even when the original incident date is unknown.
 
 **Lead**: a fresh feed item, official notice or search result. Updated source text can
 re-enter as a lead. Full source timestamps are retained; date-only leads do not enter
 latency measurements.
 
 **Gated source**: a live article or official PDF that passed the source check. Social
-hosts and redirect wrappers are not story sources. The writer sees up to six sources,
-6,000 characters each, and a separate draft check verifies its claims.
+hosts and redirect wrappers are not story sources.
+
+**Evidence sheet**: attributed passages selected from up to six gated sources before
+writing. Each passage is copied from the source, not generated from a model's summary.
+Disagreements and qualifications must be preserved. A separate draft check reads the
+original source excerpts to verify the claims, including the social copy.
 
 **Dry run**: validates publication with `?dry=1`, uploads no media, never PATCHes live
 stories, and stores previews as the sealed `trends-preview` artifact. `TRENDS_LIVE`

@@ -43,9 +43,9 @@ SEARCH_INPUT_TOKENS = 1024
 # reply with thinking off; writing is 32/day (16 drafts plus one rewrite each) to keep the month under $149.
 TASKS = {
     'grouping': ('claude-haiku-5-5', 4000, 50000, 48),
-    'agreement': ('claude-haiku-5-5', 2000, 10000, 60),
+    'agreement': ('claude-haiku-5-5', 4000, 10000, 60),
     'writing': ('claude-sonnet-5-5', 4000, 12000, 32),
-    'draft': ('claude-haiku-5-5', 2000, 50000, 40),
+    'draft': ('claude-haiku-5-5', 4000, 50000, 40),
     'expansion': ('claude-haiku-5-5', 2000, 10000, EXPANSION_PER_DAY),
 }
 # Haiku 5.5 and Sonnet 5.5 think adaptively when `thinking` is omitted, and thinking tokens count toward

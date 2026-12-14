@@ -1,0 +1,16 @@
+{
+  "id": "single-source",
+  "description": "Synthetic single-source report: eligible as developing, not independently confirmed.",
+  "now": "2026-12-13T03:00:00Z",
+  "sources": [
+    {
+      "url": "https://example.com/dispatches/brindle-grounding",
+      "outlet": "Pierline Dispatch",
+      "title": "Grounded container ship blocks entrance to Port of Cork",
+      "published": "2026-12-12",
+      "text": "A Pierline Dispatch reporter on the quay saw the container ship Brindle Astrolabe run aground across the entrance to the Port of Cork, Ireland, at 16:30 UTC on December 12, 2026. Incoming ships turned back and two tugs stood by as the tide fell. The reporter saw no vessel pass the grounded ship before leaving at 20:00 UTC. The cause of the grounding is unknown."
+    }
+  ],
+  "index": [],
+  "expected": {"count": 1, "statuses": ["developing"], "must_include": ["Brindle Astrolabe"], "must_avoid": ["independently confirmed"]}
+}

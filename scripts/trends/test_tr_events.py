@@ -27,6 +27,10 @@ def generation(payload):
     return call
 
 
+def agreement_generation(payload):
+    return generation({**payload, 'sources': [{'evidence': [1], **row} for row in payload['sources']]})
+
+
 class Memory:
     def __init__(self):
         self.rows = {}
@@ -102,7 +106,7 @@ def test_event_persisted_before_seen_survives_interruption():
 
 def test_agreement_counts_shared_reuters_as_one_origin_and_detects_conflict():
     from tr_events import agreement
-    gen = generation({'agrees': False, 'new_facts': True, 'claims': '2 dead versus 10 dead',
+    gen = agreement_generation({'agrees': False, 'new_facts': True, 'claims': '2 dead versus 10 dead',
                       'sources': [{'url': 'https://a.com/news', 'outlet': 'A', 'origin': 'Reuters'},
                                   {'url': 'https://b.com/news', 'outlet': 'B', 'origin': 'reuters'}],
                       'conflicts': [{'outlet': 'A', 'claim': '2 dead'}, {'outlet': 'B', 'claim': '10 dead'}]})
@@ -117,7 +121,7 @@ def test_agreement_short_ids_restore_canonical_urls_and_outlets_without_echoing_
     from tr_events import agreement
     urls = [f'https://source{i}.com/' + 'x' * 1500 for i in range(1, 7)]
     event = {'sources': [{'url': url, 'outlet': f'News {i}'} for i, url in enumerate(urls, 1)]}
-    gen = generation({'agrees': False, 'sources': [{'id': i, 'origin': 'Reuters'} for i in range(6, 0, -1)]})
+    gen = agreement_generation({'agrees': False, 'sources': [{'id': i, 'origin': 'Reuters'} for i in range(6, 0, -1)]})
     result = agreement(event, [src(url) for url in urls], generate=gen)
     prompt = gen.requests[0][0]
     rows = json.loads(prompt.split('<sources>')[1].split('</sources>')[0])
@@ -134,7 +138,7 @@ def test_agreement_short_ids_restore_canonical_urls_and_outlets_without_echoing_
 def test_agreement_rejects_bad_source_ids_or_missing_origin(row):
     from tr_events import agreement
     with pytest.raises(ValueError):
-        agreement({}, [src()], generate=generation({'agrees': True, 'sources': [{'origin': 'Reuters', **row}]}))
+        agreement({}, [src()], generate=agreement_generation({'agrees': True, 'sources': [{'origin': 'Reuters', **row}]}))
 
 
 def test_recheck_changed_text_retains_earlier_evidence_and_seen_change_date():
@@ -192,7 +196,7 @@ def test_agreement_includes_original_source_names_and_prior_versions():
     from tr_events import agreement
     event = {'sources': [{'url': 'https://a.com/news', 'outlet': 'Trade News',
                          'versions': [{'text': 'Earlier version: Aurora 10 dead.'}]}]}
-    gen = generation({'agrees': False, 'sources': [{'url': 'https://a.com/news', 'outlet': 'Trade News',
+    gen = agreement_generation({'agrees': False, 'sources': [{'url': 'https://a.com/news', 'outlet': 'Trade News',
                                                    'origin': 'Reuters.com'},
                                                   {'url': 'https://b.com/news', 'outlet': 'B', 'origin': 'Reuters'}]})
     result = agreement(event, [src(), src('https://b.com/news')], generate=gen)
@@ -298,7 +302,7 @@ def test_agreement_returns_stored_earlier_evidence_for_draft_checks():
     from tr_events import agreement
     event = {'sources': [{'url': 'https://a.com/news', 'outlet': 'A',
                          'versions': [{'text': 'A earlier reported Aurora: 10 dead.'}]}]}
-    result = agreement(event, [src(text='A corrects Aurora: 2 dead.')], generate=generation({
+    result = agreement(event, [src(text='A corrects Aurora: 2 dead.')], generate=agreement_generation({
         'agrees': False, 'sources': [{'url': 'https://a.com/news', 'outlet': 'A', 'origin': 'A'}]}))
     assert result['earlier_versions'][0]['text'] == 'A earlier reported Aurora: 10 dead.'
 
@@ -420,7 +424,7 @@ def test_recent_followup_reopens_source_recheck_after_old_event_creation():
 def test_agency_aliases_count_as_one_reporting_origin(left, right):
     from tr_events import agreement, publication_rule
     sources = [src(), src('https://b.com/news')]
-    verdict = agreement({}, sources, generate=generation({'agrees': True, 'sources': [
+    verdict = agreement({}, sources, generate=agreement_generation({'agrees': True, 'sources': [
         {'url': sources[0].url, 'outlet': 'A', 'origin': left},
         {'url': sources[1].url, 'outlet': 'B', 'origin': right}]}))
     assert verdict['independent'] == 1
@@ -429,7 +433,7 @@ def test_agency_aliases_count_as_one_reporting_origin(left, right):
 
 def test_different_agencies_remain_independent():
     from tr_events import agreement
-    result = agreement({}, [src(), src('https://b.com/news')], generate=generation({'agrees': True, 'sources': [
+    result = agreement({}, [src(), src('https://b.com/news')], generate=agreement_generation({'agrees': True, 'sources': [
         {'url': 'https://a.com/news', 'origin': 'Reuters', 'outlet': 'A'},
         {'url': 'https://b.com/news', 'origin': 'Associated Press', 'outlet': 'B'}]}))
     assert result['independent'] == 2
@@ -468,7 +472,7 @@ def test_malformed_group_response_does_not_classify_any_lead_rejected():
 ])
 def test_publisher_name_and_domain_aliases_do_not_confirm_syndication(left, right):
     from tr_events import agreement
-    verdict = agreement({}, [src(), src('https://b.com/news')], generate=generation({'agrees': True, 'sources': [
+    verdict = agreement({}, [src(), src('https://b.com/news')], generate=agreement_generation({'agrees': True, 'sources': [
         {'url': 'https://a.com/news', 'outlet': 'A', 'origin': left},
         {'url': 'https://b.com/news', 'outlet': 'B', 'origin': right}]}))
     assert verdict['independent'] == 1

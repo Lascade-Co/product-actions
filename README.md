@@ -11,6 +11,10 @@ in the last 24 hours, the job exits 3 after processing and reporting. The desk s
 alerts for 24 hours. Check the sealed report for recent rejection reasons and failed stages. Dry runs
 neither trigger nor silence alerts. Enable GitHub Actions failure notifications if Telegram is unset.
 
+To compare model behavior on fixed articles without dispatching GitHub Actions, see the
+[local Trends evaluation guide](scripts/trends/EVAL.md). List the cases with
+`.venv/bin/python scripts/trends/eval.py --list`.
+
 For a failed draft check, search the sealed job log for `claim_rejection`. Each line records the
 attempt, up to three issues and short source excerpts matched by word overlap. These are diagnostic
 hints, not proof: check the original article before drawing conclusions. Attempt 1 can still lead to
