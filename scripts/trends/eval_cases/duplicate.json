@@ -1,0 +1,28 @@
+{
+  "id": "duplicate",
+  "description": "Synthetic duplicate: a fresh URL repeats the indexed grounding with no new development.",
+  "now": "2026-12-13T03:00:00Z",
+  "sources": [
+    {
+      "url": "https://example.net/reports/opal-roundup",
+      "outlet": "Sounding Post",
+      "title": "Dublin shipping halted by stranded bulk carrier Opal Fennel",
+      "published": "2026-12-12",
+      "text": "The bulk carrier Opal Fennel ran aground in the main shipping channel at Dublin, Ireland, on December 11, 2026. Port officials halted all commercial traffic because the ship blocked the channel. This roundup is based on the port's December 11 closure notice and contains no subsequent information about the ship or the channel."
+    }
+  ],
+  "index": [
+    {
+      "slug": "opal-fennel-grounding-dublin",
+      "eventId": "evt_opal_fennel",
+      "title": "Opal Fennel grounding closes Dublin shipping channel",
+      "status": "confirmed",
+      "eventDate": "2026-12-11",
+      "publishedAt": "2026-12-11T19:00:00Z",
+      "subjects": [{"kind": "place", "value": "dublin"}, {"kind": "keyword", "value": "opal fennel"}],
+      "sourceUrls": ["https://example.com/dispatches/opal-grounding", "https://example.org/shipping/opal-closure"],
+      "body": "The bulk carrier Opal Fennel ran aground in Dublin's main shipping channel on December 11, 2026. Port officials halted all commercial traffic."
+    }
+  ],
+  "expected": {"count": 0, "stop_before": "writing"}
+}

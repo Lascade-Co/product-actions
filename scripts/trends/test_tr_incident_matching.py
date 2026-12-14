@@ -28,7 +28,7 @@ def test_even_identical_unnamed_tanker_headlines_do_not_establish_an_old_inciden
     desk = [{'event_id': 'evt_old', 'sources': [{'url': OLD['sourceUrls'][0]}], 'needs_publish': True}]
     event = grouped(previous=dict(OLD, eventDate=day), desk=desk, **link)
     assert event['event_id'] != 'evt_old'
-    assert event['event_date'] == NEW.date
+    assert event['event_date'] is None and event['development_date'] == NEW.date
     assert event['lead_urls'] == event['new_lead_urls'] == [NEW.url]
     assert not event.get('sources') and not event['prior_source_urls'] and not event['published_claims']
     assert not event['follow_up_of'] and not event.get('earlier_event_date')
@@ -37,7 +37,7 @@ def test_even_identical_unnamed_tanker_headlines_do_not_establish_an_old_inciden
 
 def test_backdating_both_model_dates_cannot_bypass_new_lead_date():
     event = grouped(event_id='evt_old', development_date=OLD['eventDate'])
-    assert event['event_date'] == event['development_date'] == NEW.date
+    assert event['event_date'] is None and event['development_date'] == NEW.date
     assert event['lead_urls'] == [NEW.url]
 
 

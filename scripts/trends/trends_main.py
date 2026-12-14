@@ -25,12 +25,12 @@ import requests
 from tr_budget import ClaudeError, BudgetError, Budget, MeteredSession, ClaudeClient, DailyLimitError
 from notify import telegram_send
 from tr_card import fold, render_card
-from tr_gates import check_confirmation_sources, check_story
+from tr_gates import check_confirmation_sources, check_story, stale_event
 from tr_links import WRAPPER_HOSTS, check_url
 from tr_news import find_news, strip_tracking
 from tr_report import Report, measures, publication_health, summary_due
 from tr_desk import DeskClient, DeskValueTooLarge
-from tr_events import (group_events, agreement, publication_rule, persist_event, source_snapshot,
+from tr_events import (group_events, lead_excerpt, agreement, NoSupportingEvidence, publication_rule, persist_event, source_snapshot,
                        recheck_sources, queue_correction, resume_pending, PublicationDeferred)
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -48,7 +48,6 @@ INDEX_DAYS = 30
 RELATED_MAX = 4
 SUBJECTS_MAX = 40  # the site's subjects query limit
 SLUG_MAX = 80
-EVENT_MAX_AGE_DAYS = 3  # an event older than this (or after the run's UTC date) is not news any more
 CHECK_WORKERS = 8
 CARD_W, CARD_H = 1280, 720
 # Claude replies that are unusable for this one story. Any ClaudeError skips only the event it was for.
@@ -90,12 +89,14 @@ def retry_slug(title: str, event_date: str) -> str:
     return make_slug(title, reserve=len(suffix)) + suffix
 
 
-def date_label(event_date: str) -> str:
+def date_label(event_date: str | None) -> str:
+    if event_date is None:
+        return "Maritime news"
     d = date.fromisoformat(event_date)
     return f"{d.day} {d.strftime('%b %Y')}"
 
 
-def card_inputs(draft: dict, event_date: str) -> tuple[str, str, str]:
+def card_inputs(draft: dict, event_date: str | None) -> tuple[str, str, str]:
     """(title, kicker, date label) for the headline card."""
     title = draft["title"]
     if not fold(title):
@@ -113,13 +114,6 @@ def length_retry_note(failures: list[str]) -> str:
     """Our own retry text for length-only failures, e.g. "summary: 166 characters, limit 160"."""
     return ("it was too long (" + "; ".join(failures) + "). Write the story again and keep the title and "
             "summary within their limits.")
-
-
-def stale_event(event_date: str, now: datetime) -> bool:
-    """True when the event is more than EVENT_MAX_AGE_DAYS before the run's UTC date, or after it."""
-    today = now.astimezone(timezone.utc).date()
-    age = (today - date.fromisoformat(event_date)).days
-    return age < 0 or age > EVENT_MAX_AGE_DAYS
 
 
 def positive_int(raw: str) -> int | None:
@@ -238,7 +232,7 @@ class Run:
             if not res.ok or _host(final) in WRAPPER_HOSTS or final in finals:
                 continue
             finals.add(final)
-            lead.summary = res.text[:300]
+            lead.summary = lead_excerpt(res.text)
             lead.source_hash = hashlib.sha256(res.text.encode()).hexdigest()
             lead.official = is_official_url(final, feed_config)
             lead.first_seen = getattr(lead, "first_seen", None) or iso_z(self.now)
@@ -398,17 +392,17 @@ class Run:
         """The event and gate inputs re-dated to the writer's event date (read from the full sources; the
         selection only saw lead snippets). (None, None) after reporting the skip when that date is stale."""
         when = draft["event_date"]
-        if ev.get("follow_up_of") and when != ev["event_date"]:
+        if ev.get("follow_up_of") and ev["event_date"] is not None and when != ev["event_date"]:
             self.report.skip(draft["title"], "writer changed retained incident date")
             self.rejection = "writer changed retained incident date"
             return None, None
         if when != ev["event_date"]:
             print(f"[trends] event date {ev['event_date']} -> {when} (from the writer)")
-        development = ev.get("development_date") or when
-        if stale_event(development, self.now) or when > development:
-            print(f"[trends] skipped '{draft['title']}': stale event ({when})")
-            self.report.skip(draft["title"], f"stale event ({when})")
-            self.rejection = f"stale event ({when})"
+        development = ev.get("development_date", when)
+        if stale_event(development, self.now) or (when is not None and when > development):
+            self.rejection = f"stale development or invalid incident order ({development})"
+            print(f"[trends] skipped '{draft['title']}': {self.rejection}")
+            self.report.skip(draft["title"], self.rejection)
             return None, None
         return {**ev, "event_date": when}, {**gate, "event_date": when, "development_date": development}
 
@@ -431,7 +425,7 @@ class Run:
             history = [{**r, 'text': ev['related_texts'][r['slug']][:limit]} for r in linked]
             stage = 'verifier'
             verdict = check_draft(draft, sources, ev.get('agreement_verdict', {}), generate=self.generate,
-                                  outlets=outlets, history=history)
+                                  outlets=outlets, history=history, development_date=ev.get('development_date'))
             if not verdict["supported"]:
                 log_rejection(draft, sources, verdict, self.write_attempts)
                 if retry_note:
@@ -454,9 +448,9 @@ class Run:
         return None
 
     def preflight(self, clean, story_ev, news):
-        """Dry publish to settle the slug (one -<eventDate> retry) before any upload, so a live card
-        upload never lands on another story's slug. Returns the story, or None when skipped."""
-        slugs = (make_slug(clean["title"]), retry_slug(clean["title"], story_ev["event_date"]))
+        """Dry publish to settle the slug before any upload, so a live card never overwrites another story's."""
+        suffix_day = story_ev["event_date"] or story_ev["development_date"]
+        slugs = (make_slug(clean["title"]), retry_slug(clean["title"], suffix_day))
         for attempt, slug in enumerate(slugs):
             story = assemble_story(clean, story_ev, news, cover_url(slug), self.now, slug=slug)
             try:
@@ -705,7 +699,11 @@ def retry_checks(generate):
             if (kwargs.get('task') not in ('grouping', 'agreement') or
                     exc.reason not in ('invalid-json', 'empty-response', 'incomplete-response:max_tokens')):
                 raise
-            return generate(prompt + '\nReturn concise JSON only. No markdown or explanation.', **kwargs)
+            retry = '\nReturn concise JSON only. No markdown or explanation.'
+            if kwargs.get('task') == 'agreement':
+                retry += (' Keep all source IDs, origins and evidence references. Use short phrases for '
+                          'material conflicts and one sentence for claims. Do not quote passages.')
+            return generate(prompt + retry, **kwargs)
     return checked
 
 
@@ -846,6 +844,9 @@ def _run(args, env, session, generate, now, report: Report, max_stories: int, bu
                                        for u in (r.url, r.final_url) if u]
                 try:
                     verdict = agreement(ev, sources, generate=generate)
+                except NoSupportingEvidence as error:
+                    _reject(desk, report, ev, str(error), _judged(pairs), event_leads, now)
+                    continue
                 except DailyLimitError as error:
                     daily_limit_reached(desk, report, error.task, now)
                     paused = True

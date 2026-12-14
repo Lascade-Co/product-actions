@@ -1,0 +1,16 @@
+{
+  "id": "unrelated-news",
+  "description": "Synthetic negative: maritime vocabulary in a museum announcement is not a shipping incident.",
+  "now": "2026-12-13T03:00:00Z",
+  "sources": [
+    {
+      "url": "https://example.com/culture/harbour-models",
+      "outlet": "Pierline Dispatch",
+      "title": "Model tankers and tugboats feature in new harbour exhibition",
+      "published": "2026-12-12",
+      "text": "A maritime museum in Liverpool opened a model ship exhibition on December 12, 2026. Visitors can steer miniature tankers through a replica harbour and guide a model tugboat to its berth. The exhibition occupies two indoor galleries and will run through January. Weekend tickets include a workshop on painting model ships."
+    }
+  ],
+  "index": [],
+  "expected": {"count": 0, "stop_before": "writing"}
+}

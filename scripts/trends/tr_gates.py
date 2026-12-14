@@ -7,10 +7,12 @@ from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
 
 from tr_site import form_encode
+from tr_typography import normalize_text
 from tr_writer import LINK, SOURCE_CHARS, registrable_domain
 
 TITLE_MAX = 60
 SUMMARY_MAX = 160
+EVENT_MAX_AGE_DAYS = 3
 SOURCE_WINDOW_DAYS = 7
 REPEAT_WINDOW_DAYS = 2
 SITE_TREND = "https://www.marineradar.com/trends/"
@@ -156,6 +158,12 @@ def _today(now) -> date:
     return now.astimezone(timezone.utc).date() if isinstance(now, datetime) else now
 
 
+def stale_event(event_date: str | None, now) -> bool:
+    """Only a real development day in the current UTC news window is fresh."""
+    day = _day(event_date)
+    return not day or event_date != day.isoformat() or not 0 <= (_today(now) - day).days <= EVENT_MAX_AGE_DAYS
+
+
 def _source_date(source):
     values = [getattr(source, k, None) for k in ('published', 'modified', 'development_date')]
     return max((v for v in values if _day(v)), key=lambda v: _day(v), default=None)
@@ -265,11 +273,14 @@ def _gate_event_date(event_date, sources, *, fresh=False) -> str | None:
 
 def _gate_facts(d, sources, earlier_sources=(), verdict=None) -> tuple[list[str], list[dict]]:
     fails = []
-    src_texts = [(s.text or "")[:SOURCE_CHARS] for s in sources]  # only what the writer was shown
-    known = set().union(*(_numbers(t) for t in src_texts)) if src_texts else set()
-    prose = " ".join(_plain(t) for _, t in _texts(d))
-    missing = set()
     verdict = verdict or {}
+    sheet = verdict.get('evidence')
+    src_texts = []
+    for source in sources:
+        text = '\n'.join(sheet.get(source.final_url or source.url, [])) if sheet is not None else source.text
+        src_texts.append(normalize_text((text or '')[:SOURCE_CHARS]))
+    known = set().union(*(_numbers(t) for t in src_texts)) if src_texts else set()
+    missing = set()
     historical = earlier_sources if verdict.get('agrees') is False or verdict.get('same_source_correction') else []
     for _, raw in _texts(d):
         # Old numbers are evidence only in the sentence attributing the earlier report.
@@ -279,7 +290,7 @@ def _gate_facts(d, sources, earlier_sources=(), verdict=None) -> tuple[list[str]
                 for earlier in historical:
                     outlet = earlier.get('outlet', '') if isinstance(earlier, dict) else getattr(earlier, 'outlet', '')
                     text = earlier.get('text', '') if isinstance(earlier, dict) else earlier.text
-                    if outlet and re.search(r'(?<!\w)' + re.escape(outlet) + r'(?!\w)', sentence, re.I):
+                    if outlet and re.search(r'(?<!\w)' + re.escape(normalize_text(outlet)) + r'(?!\w)', sentence, re.I):
                         allowed |= _numbers(text[:SOURCE_CHARS])
             missing |= _numbers(sentence) - allowed
     missing = sorted(missing)
@@ -361,15 +372,20 @@ def check_story(draft, *, sources, index, related_texts, event_date, now, lead_d
         failures.append(f"summary: {len(d['summary'])} characters, limit {SUMMARY_MAX}")
     earlier = [SimpleNamespace(text=s.get('text', ''), published=s.get('published')) if isinstance(s, dict) else s
                for s in earlier_sources]
-    dev = development_date or event_date
+    dev = development_date if development_date is not None else event_date
     incident_day, dev_day = _day(event_date), _day(dev)
-    if not incident_day or not dev_day or not incident_day <= dev_day <= _today(now):
+    if not dev_day or dev_day > _today(now) or (event_date is not None and (not incident_day or incident_day > dev_day)):
         failures.append('date: incident and development dates must be real, ordered, and not future')
+    elif development_date is not None and stale_event(dev, now):
+        failures.append('date: stale development')
+    if event_date is None and d.get('follow_up_of') and any(
+            row.get('slug') == d['follow_up_of'] and row.get('eventDate') for row in index):
+        failures.append('date: missing retained incident date')
     incident_sources = earlier + list(sources) if d.get('follow_up_of') else sources
     retained_urls = {s.get('url') if isinstance(s, dict) else getattr(s, 'url', None) for s in earlier_sources} \
         if d.get('follow_up_of') and development_date else set()
     for g in (_gate_style(d), _gate_sources(sources, dev, now, lead_dates, status, official_urls, agreement_verdict, retained_urls),
-              _gate_event_date(event_date, incident_sources),
+              _gate_event_date(event_date, incident_sources) if event_date is not None else None,
               _gate_event_date(dev, sources, fresh=True) if development_date else None):
         if g:
             failures.append(g)
@@ -377,7 +393,7 @@ def check_story(draft, *, sources, index, related_texts, event_date, now, lead_d
     if verdict.get('agrees') is False:
         prose = ' '.join(d['paragraphs'])
         for outlet in verdict.get('required_attributions', []):
-            if not re.search(r'(?<!\w)' + re.escape(outlet) + r'(?!\w)', prose, re.I):
+            if not re.search(r'(?<!\w)' + re.escape(normalize_text(outlet)) + r'(?!\w)', prose, re.I):
                 failures.append('attribution: missing conflicting source ' + outlet)
     fact_fails, kept = _gate_facts(d, sources, earlier_sources, verdict)
     failures += fact_fails

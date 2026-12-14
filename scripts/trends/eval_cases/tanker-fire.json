@@ -1,0 +1,23 @@
+{
+  "id": "tanker-fire",
+  "description": "Synthetic positive: a port log and a separate crew interview confirm one tanker fire.",
+  "now": "2026-12-13T03:00:00Z",
+  "sources": [
+    {
+      "url": "https://example.org/shipping/velora-fire",
+      "outlet": "Quay Ledger",
+      "title": "Tanker fire closes Rotterdam's Caland Canal",
+      "published": "2026-12-12",
+      "text": "The Rotterdam harbour master's incident log records an engine room fire aboard the oil tanker Velora Thistle in the Caland Canal, Netherlands, at 18:20 UTC on December 12, 2026. Traffic stopped in both directions. Two fireboats helped the crew extinguish the fire by 19:10 UTC. The tanker remained at anchor pending inspection. The harbour master had not set a reopening time at 21:00 UTC."
+    },
+    {
+      "url": "https://example.net/reports/thistle-crew",
+      "outlet": "Sounding Post",
+      "title": "Velora Thistle crew put out engine room blaze with help from fireboats",
+      "published": "2026-12-12",
+      "text": "The chief engineer of the oil tanker Velora Thistle told Sounding Post that a fire broke out in the engine room at 18:20 UTC on December 12, 2026, in Rotterdam's Caland Canal in the Netherlands. Two fireboats assisted and the fire was out by 19:10 UTC. The engineer said the ship was anchored for inspection and heard traffic control suspend all transits of the canal."
+    }
+  ],
+  "index": [],
+  "expected": {"count": 1, "statuses": ["confirmed"], "must_include": ["Velora Thistle", "Rotterdam"], "must_avoid": ["explosion", "sank"]}
+}

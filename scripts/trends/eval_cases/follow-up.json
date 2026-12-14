@@ -1,0 +1,37 @@
+{
+  "id": "follow-up",
+  "description": "Synthetic follow-up: refloating and reopening are new developments in the indexed December 11 grounding.",
+  "now": "2026-12-13T03:00:00Z",
+  "sources": [
+    {
+      "url": "https://example.org/shipping/opal-channel-open",
+      "outlet": "Quay Ledger",
+      "title": "Dublin reopens channel after Opal Fennel refloated",
+      "published": "2026-12-12",
+      "text": "Dublin port officials reopened the main shipping channel in Ireland at 18:00 UTC on December 12, 2026. Their navigation notice says tugs refloated the bulk carrier Opal Fennel at 16:00 UTC and towed it clear. The vessel had run aground in the channel on December 11, 2026, halting all commercial traffic."
+    },
+    {
+      "url": "https://example.net/reports/opal-salvage",
+      "outlet": "Sounding Post",
+      "title": "Tugs free Opal Fennel and shipping resumes in Dublin",
+      "published": "2026-12-12",
+      "text": "The salvage team told Sounding Post that it refloated the bulk carrier Opal Fennel in Dublin, Ireland, at 16:00 UTC on December 12, 2026. The ship had grounded in the main channel on December 11, 2026. The team towed it out of the channel and saw commercial ships resume passage at 18:00 UTC."
+    }
+  ],
+  "index": [
+    {
+      "slug": "opal-fennel-grounding-dublin",
+      "eventId": "evt_opal_fennel",
+      "title": "Opal Fennel grounding closes Dublin shipping channel",
+      "status": "confirmed",
+      "eventDate": "2026-12-11",
+      "publishedAt": "2026-12-11T19:00:00Z",
+      "subjects": [{"kind": "place", "value": "dublin"}, {"kind": "keyword", "value": "opal fennel"}],
+      "sourceUrls": ["https://example.com/dispatches/opal-grounding", "https://example.org/shipping/opal-closure"],
+      "body": "The bulk carrier Opal Fennel ran aground in Dublin's main shipping channel on December 11, 2026. Port officials halted all commercial traffic."
+    }
+  ],
+  "expected": {"count": 1, "statuses": ["confirmed"], "must_include": ["Opal Fennel", "Dublin"], "must_avoid": ["second grounding"],
+    "event_id": "evt_opal_fennel", "event_date": "2026-12-11", "linked_slug": "opal-fennel-grounding-dublin"
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "id": "distinct-events",
+  "description": "Synthetic same-port, same-day incidents: keep the grounding and the berth fire separate.",
+  "now": "2026-12-13T03:00:00Z",
+  "sources": [
+    {
+      "url": "https://example.org/shipping/tern-grounding",
+      "outlet": "Quay Ledger",
+      "title": "Grounding closes northern channel at Antwerp",
+      "published": "2026-12-12",
+      "text": "The Antwerp harbour master's log shows the container ship Citrine Tern ran aground at 08:10 UTC on December 12, 2026, blocking the port's northern channel in Belgium. The harbour master suspended inbound traffic through that channel and diverted arrivals to the southern approach. Two tugs were at the scene by noon."
+    },
+    {
+      "url": "https://example.com/dispatches/mallow-fire",
+      "outlet": "Pierline Dispatch",
+      "title": "Tanker fire halts loading at Antwerp oil terminal",
+      "published": "2026-12-12",
+      "text": "Fire crews in Antwerp, Belgium, told Pierline Dispatch that the oil tanker Mallow Meridian caught fire at the eastern oil terminal at 19:00 UTC on December 12, 2026. Terminal staff stopped loading and evacuated the berth. Fire crews extinguished the blaze within an hour. The berth remained closed for inspection."
+    },
+    {
+      "url": "https://example.net/reports/tern-tugs",
+      "outlet": "Sounding Post",
+      "title": "Tugs reach stranded Citrine Tern in Antwerp",
+      "published": "2026-12-12",
+      "text": "A tug captain told Sounding Post that two tugs reached the grounded container ship Citrine Tern by noon on December 12, 2026, in Antwerp, Belgium. The ship had run aground at 08:10 UTC in the northern channel. The captain heard controllers direct inbound vessels south because the channel was blocked."
+    },
+    {
+      "url": "https://example.org/shipping/mallow-berth",
+      "outlet": "Quay Ledger",
+      "title": "Antwerp berth shut for inspection after Mallow Meridian blaze",
+      "published": "2026-12-12",
+      "text": "The eastern oil terminal operator in Antwerp, Belgium, said a fire aboard the oil tanker Mallow Meridian forced staff to halt loading and evacuate the berth at 19:00 UTC on December 12, 2026. The operator recorded the fire as out by 20:00 UTC and kept the berth closed pending an inspection."
+    }
+  ],
+  "index": [],
+  "expected": {"count": 2, "statuses": ["confirmed", "confirmed"], "must_include": ["Citrine Tern", "Mallow Meridian"], "must_avoid": ["collision"],
+    "source_groups": [
+      ["https://example.org/shipping/tern-grounding", "https://example.net/reports/tern-tugs"],
+      ["https://example.com/dispatches/mallow-fire", "https://example.org/shipping/mallow-berth"]
+    ]
+  }
+}

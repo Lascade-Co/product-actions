@@ -15,7 +15,7 @@ TIMEOUT = 20
 MAX_REDIRECTS = 5
 RETRIES = 1
 TEXT_LIMIT = 20_000
-BODY_LIMIT = 200_000
+BODY_LIMIT = 1_000_000  # Inline styles and scripts can precede the story by hundreds of KB.
 
 _sleep = time.sleep
 
@@ -87,7 +87,7 @@ def _text(node) -> str:
 
 def _page_text(html: str) -> tuple[str, str, str]:
     """Return broad text for error checks, readable text, and independent body evidence."""
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(html[:BODY_LIMIT], "html.parser")
     for tag in soup(["script", "style", "svg", "noscript", "template"]):
         tag.decompose()
     broad = _text(soup)
@@ -98,8 +98,20 @@ def _page_text(html: str) -> tuple[str, str, str]:
                            '[role="contentinfo"], [role="banner"], [role="search"]'):
         tag.decompose()
     for tag in soup.find_all(class_=_CHROME) + soup.find_all(id=_CHROME):
-        tag.decompose()
-    root = soup.find("article") or soup.find("main") or soup.find(role="main") or soup
+        # Document classes like has-sidebar describe layout, not a sidebar itself.
+        if tag.name not in ("html", "body"):
+            tag.decompose()
+    # The first article may be a teaser. Prefer an explicit story container.
+    root = soup.select_one("main .entry-content") or soup.find(class_="entry-content")
+    # A WordPress entry can contain nested recommendations and newsletter forms. Keep
+    # direct paragraphs when present, but retain nested-only article layouts as a fallback.
+    paragraphs = root.find_all('p', recursive=False) if root else soup.select('main .body > p')
+    if any(_text(p) for p in paragraphs):
+        root = soup.new_tag('div')
+        for paragraph in paragraphs:
+            root.append(paragraph.extract())
+    elif root is None:
+        root = soup.find('article') or soup.find('main') or soup.find(role='main') or soup
     readable = _text(root)
     # A heading or a directory of links can easily exceed the length threshold.
     # Keep inline links in the returned text but don't count them as prose.
