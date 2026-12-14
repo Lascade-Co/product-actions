@@ -6,7 +6,15 @@ import re
 import pytest
 
 from hr_render_email import render
-from preview_fixture import REPORT_DATE
+from preview_fixture import REPORT_DATE, preview_inputs
+
+
+def test_preview_longest_streak_covers_each_reported_threshold():
+    for row in preview_inputs()["streaks"]:
+        if row["streak7"]:
+            assert row["longest"] >= 7
+        if row["streak2"]:
+            assert row["longest"] >= 2
 
 
 def _window(n, k, *, state="ready", available_on=REPORT_DATE - timedelta(days=21)):
@@ -26,7 +34,7 @@ def brief():
     # Hand-checked counts differ by direction so swapped rows are visible.
     counts = {
         "players": (20, 16), "new_players": (5, 9), "daily_players": (8, 8),
-        "streak2": (5, 6), "streak7": (2, 1), "longest": (13, 6),
+        "streak2": (5, 6), "streak7": (2, 1), "longest": (13, 7),
     }
     d30_available = REPORT_DATE + timedelta(days=8)
     rows = [
@@ -70,7 +78,7 @@ def test_daily_brief_preserves_each_count_and_its_week_earlier_direction(brief):
     assert "from ads" not in html
     assert "Daily puzzle: 8 · same vs last week" in text
     assert "On a streak (seen on Android): 5 for 2+ days, 2 for 7+ days, longest 13 days" in text
-    comparison = "2+ days -1, 7+ days +1, longest +7 days vs last week"
+    comparison = "2+ days -1, 7+ days +1, longest +6 days vs last week"
     assert comparison in text
     assert re.search(r"longest 13 days</span><br /><span[^>]*>" + re.escape(comparison), html)
     assert brief["summary"] in html
@@ -113,8 +121,10 @@ def test_missing_previous_players_omits_the_change(brief):
 
 
 def test_unchanged_longest_streak_has_a_readable_comparison(brief):
-    brief["yesterday"]["longest"] = {"value": 13, "previous": 13, "change": 0}
+    longest = brief["yesterday"]["longest"]
+    longest.update(value=longest["previous"], change=0)
     _, _, text = render(brief)
+    assert "longest 7 days" in text
     assert "longest same vs last week" in text
 
 

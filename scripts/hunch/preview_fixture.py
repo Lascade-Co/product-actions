@@ -22,7 +22,7 @@ def preview_inputs():
                      "new_players": 40 if earlier else 0,
                      "daily_players": 20 if earlier else 8})
         streaks.append({"day": day.isoformat(), "streak2": 4 if earlier else 5,
-                        "streak7": 1 if earlier else 2, "longest": max(2, offset - 1)})
+                        "streak7": 1 if earlier else 2, "longest": max(7, offset - 1)})
     return {"cohorts": cohorts, "days": days, "streaks": streaks}
 
 
