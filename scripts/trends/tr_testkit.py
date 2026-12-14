@@ -6,9 +6,10 @@ import re
 
 def claim_response(prompt, issues=()):
     fields = json.loads(html.unescape(re.search(r'<draft>(.*?)</draft>', prompt, re.S)[1]))
-    claims = [{'field': key, 'status': 'supported'} for key in fields]
+    claims = [{'id': item['id'], 'status': 'supported'} for item in fields]
     if issues:
-        claims.extend({'field': 'paragraphs[0]', 'status': 'unsupported', 'reason': issue} for issue in issues)
+        first = next(item['id'] for item in fields if item['field'] == 'paragraphs[0]')
+        claims.extend({'id': first, 'status': 'unsupported', 'reason': issue} for issue in issues)
     return {'claims': claims}
 
 
