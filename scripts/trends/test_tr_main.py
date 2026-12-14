@@ -209,6 +209,8 @@ def world(monkeypatch, tmp_path):
                 from tr_testkit import claim_response
                 state.setdefault('check_prompts', []).append(prompt)
                 check = state['draft_checks'].pop(0) if state.get('draft_checks') else {'supported': True}
+                if 'claims' in check:
+                    return check
                 issues = check.get('unsupported') or ([] if check['supported'] else ['unsupported detail'])
                 return claim_response(prompt, issues)
             return generate(prompt)

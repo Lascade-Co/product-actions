@@ -419,6 +419,7 @@ class Run:
             self.rejection = "writer retry limit"
             return None
         self.write_attempts = getattr(self, "write_attempts", 0) + 1
+        stage = 'writer'
         try:
             draft = write(ev, sources, related, generate=self.generate, outlets=outlets, retry_note=retry_note,
                           feedback=feedback, previous_draft=previous_draft,
@@ -428,6 +429,7 @@ class Run:
             # Bound the total history separately. Never follow a URL supplied by the model.
             limit = min(6000, 12000 // max(1, len(linked)))
             history = [{**r, 'text': ev['related_texts'][r['slug']][:limit]} for r in linked]
+            stage = 'verifier'
             verdict = check_draft(draft, sources, ev.get('agreement_verdict', {}), generate=self.generate,
                                   outlets=outlets, history=history)
             if not verdict["supported"]:
@@ -441,15 +443,14 @@ class Run:
                                   retry_note="The factual claim check failed. Use only supported source claims and their attributions.")
             return draft
         except ValueError as e:
-            self.report.fail(label, f"writer: {e}")
-            self.claude_failure = f"writer: {e}"
+            self.claude_failure = f"{stage}: {e}"
         except DailyLimitError:
             raise
         except ClaudeError as e:
             what = "Claude reply unusable" if e.reason.startswith(MALFORMED_REPLY) else "Claude error"
             print(f"[trends] skipped '{label}': {what} ({e.reason})")
-            self.report.fail(label, f"writer: {what} ({e.reason})")
-            self.claude_failure = f"writer: {what} ({e.reason})"
+            self.claude_failure = f"{stage}: {what} ({e.reason})"
+        self.report.fail(label, self.claude_failure)
         return None
 
     def preflight(self, clean, story_ev, news):
@@ -700,7 +701,8 @@ def retry_checks(generate):
         try:
             return generate(prompt, **kwargs)
         except ClaudeError as exc:
-            if (kwargs.get('task') not in ('grouping', 'agreement', 'draft') or
+            # Draft verification owns one shared retry for malformed JSON and invalid decisions.
+            if (kwargs.get('task') not in ('grouping', 'agreement') or
                     exc.reason not in ('invalid-json', 'empty-response', 'incomplete-response:max_tokens')):
                 raise
             return generate(prompt + '\nReturn concise JSON only. No markdown or explanation.', **kwargs)
