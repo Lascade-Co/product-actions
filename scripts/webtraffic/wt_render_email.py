@@ -108,9 +108,26 @@ def _axis_row(left: str, right: str, right_colour: str, pad_top: int) -> str:
             + cell("right", right, right_colour) + '</tr></table>')
 
 
+def _value_row(index: int, total: int, text: str) -> str:
+    """The latest complete day's own number, sitting over its own column.
+
+    Two cells, the first as wide as every column up to and including that day,
+    with the number right-aligned inside it: that lands it at the right edge of
+    the column it belongs to without the text overflowing a fixed-width cell.
+    """
+    left = (index + 1) / total * 100
+    return ('<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+            'width="100%" style="width:100%; table-layout:fixed;"><tr>'
+            f'<td width="{left:.4g}%" align="right" style="font-family:{E.FONT_BODY}; '
+            f'font-size:13px; font-weight:700; color:{E.INK}; padding:0 1px 3px 0; '
+            f'white-space:nowrap;" class="heading-dm">{text}</td>'
+            f'<td width="{100 - left:.4g}%" style="font-size:1px;">&nbsp;</td>'
+            '</tr></table>')
+
+
 def chart(series, days, label_left: str, label_right: str,
           partial=None) -> str:
-    """One chart: the two scales, thirty-odd columns, then the first and last date.
+    """One chart: the two scales, the latest day's number, the columns, the dates.
 
     Both scales are named at the top and anchored at zero below, as the
     reference has them, because the green line is counted in listings and the
@@ -122,14 +139,26 @@ def chart(series, days, label_left: str, label_right: str,
                          partial=(day == partial)))
         for day, value, mark in zip(days, series["values"], series["marks"]))
     marks = series["marks_end"] is not None
-    top = _axis_row(f'{num(series["top"])} at the tallest day',
-                    f'{num(series["marks_top"])} listed in Google' if marks else "",
+    top = _axis_row(num(series["top"]),
+                    f'{num(series["marks_top"])} in Google' if marks else "",
                     E.GREEN if marks else "#777777", 0)
+
+    # The last complete day, called out over its own column: it is the figure
+    # the reader is looking for, and a bar alone cannot carry a number.
+    latest = ""
+    complete = [i for i, day in enumerate(days) if day != partial]
+    if complete:
+        i = complete[-1]
+        value = series["values"][i]
+        if value is not None:
+            latest = _value_row(i, len(days),
+                                f"{_day_label(days[i])}: {num(value)}")
+
     base = _axis_row("0", "0" if marks else "", E.GREEN if marks else "#777777", 3)
     dates = _axis_row(label_left, label_right, "#777777", 1)
-    return (top +
+    return (top + latest +
             '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-            'width="100%" style="width:100%; table-layout:fixed; margin-top:4px;"><tr>'
+            'width="100%" style="width:100%; table-layout:fixed;"><tr>'
             + columns + '</tr></table>' + base + dates)
 
 
@@ -187,6 +216,8 @@ def _chart_caption(model) -> str:
     line = (f"Columns: people a day, over {len(charts['days'])} days. Someone who "
             "returns on another day is counted on each, so the columns do not add "
             "up to the 7-day figures above, which count each person once.")
+    line += (" The number at the top left is the tallest day on that scale, and "
+             "the bold one is the latest complete day, over its own column.")
     if partial and partial == charts["days"][-1]:
         line += (f" The last column, {_day_label(partial)}, is grey because that "
                  "day is still being counted: it is short by the hours it has not "

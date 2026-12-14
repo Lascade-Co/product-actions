@@ -86,7 +86,8 @@ class Size(unittest.TestCase):
 
 class Structure(unittest.TestCase):
     def setUp(self):
-        self.html = render(worst_case_model())
+        self.model = worst_case_model()
+        self.html = render(self.model)
 
     def test_both_charts_draw_every_day(self):
         self.assertEqual(self.html.count('valign="bottom"'), K.DAYS * 2)
@@ -111,6 +112,16 @@ class Structure(unittest.TestCase):
             ratio = (a + 0.05) / (b + 0.05)
             self.assertGreaterEqual(round(ratio, 2), 3.0,
                                     f"the mark is not legible against {other}")
+
+    def test_the_latest_complete_day_is_printed_over_its_column(self):
+        # The figure the reader is actually after. It must be the model's own
+        # last complete day, not the tallest and not the part-day beside it.
+        charts = self.model["charts"]
+        days, partial = charts["days"], charts.get("partial")
+        for key in ("search", "everyone"):
+            i = max(n for n, d in enumerate(days) if d != partial)
+            label = f"{days[i].strftime('%-d %b')}: {R.num(charts[key]['values'][i])}"
+            self.assertIn(label, self.html, f"{key} is missing its latest day")
 
     def test_no_colour_slot_holds_anything_but_a_colour(self):
         # The stat cards once rendered `color:7-13 Dec · +4.4% w/w;`, which every
