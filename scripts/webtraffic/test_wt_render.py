@@ -37,7 +37,7 @@ def worst_case_model(guard_fired=False, gsc_ready=True):
             "start": LAST - timedelta(days=8), "end": LAST - timedelta(days=2),
             "previous_start": LAST - timedelta(days=15),
             "previous_end": LAST - timedelta(days=9),
-            "current": {"clicks": 13069, "impressions": 1089576, "ctr": 0.012,
+            "current": {"clicks": 44800, "impressions": 3250000, "ctr": 0.012,
                         "position": 10.0},
             "previous": {"clicks": 12855, "impressions": 1029825, "ctr": 0.0125,
                          "position": 9.7},
@@ -50,8 +50,8 @@ def worst_case_model(guard_fired=False, gsc_ready=True):
            if gsc_ready else None)
     facts = {
         "daily": daily,
-        "windows": {"visitors": {"current": 18675, "previous": 17892},
-                    "organic_visitors": {"current": 12022, "previous": 11934}},
+        "windows": {"visitors": {"current": 63200, "previous": 60400},
+                    "organic_visitors": {"current": 41500, "previous": 41000}},
         "weekly_organic_changes": [0.047, -0.028, -0.067, -0.086, -0.004, 0.139,
                                    -0.017, 0.042],
         "channels": {"current": {n: {"visitors": 500 + i * 90, "sessions": 1, "pageviews": 2}
@@ -107,11 +107,37 @@ class Structure(unittest.TestCase):
                    for c in parts]
             return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
 
+        def ratio(one, two):
+            a, b = sorted((luminance(one), luminance(two)), reverse=True)
+            return round((a + 0.05) / (b + 0.05), 2)
+
         for other in (R.BAR, R.TRACK):
-            a, b = sorted((luminance(R.MARK), luminance(other)), reverse=True)
-            ratio = (a + 0.05) / (b + 0.05)
-            self.assertGreaterEqual(round(ratio, 2), 3.0,
+            self.assertGreaterEqual(ratio(R.MARK, other), 3.0,
                                     f"the mark is not legible against {other}")
+
+    def test_the_bars_stay_visible_in_dark_mode(self):
+        # The gap this test did not have. Dark mode repaints the track
+        # #1a1a18 while a near-black bar stays #222222: about 1.1:1, so the
+        # whole chart disappears in the client it is read in at 6 am. Light
+        # mode passing says nothing about this.
+        def luminance(hex_colour):
+            parts = [int(hex_colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                   for c in parts]
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+        def ratio(one, two):
+            a, b = sorted((luminance(one), luminance(two)), reverse=True)
+            return round((a + 0.05) / (b + 0.05), 2)
+
+        self.assertGreaterEqual(ratio(R.DARK_BAR, R.DARK_TRACK), 3.0,
+                                "the bars vanish into the dark-mode track")
+        self.assertGreaterEqual(ratio(R.MARK, R.DARK_BAR), 3.0,
+                                "the mark vanishes into a dark-mode bar")
+        # And the classes have to actually be on the cells, or none of the above
+        # is what the client renders.
+        self.assertIn('class="bar-fill-dm"', self.html)
+        self.assertIn('class="bar-track-dm"', self.html)
 
     def test_the_latest_complete_day_is_printed_over_its_column(self):
         # The figure the reader is actually after. It must be the model's own

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import json
 import os
 from pathlib import Path
 import re
@@ -86,6 +87,15 @@ def build_payload(out, site, run_id, event, recovery=False, to=None):
     return body
 
 
+def check_frozen(path, key, to):
+    """Refuse an envelope on disk that this invocation would not have written."""
+    envelope = json.loads(Path(path).read_text())
+    if envelope.get("key") != key:
+        raise ValueError("frozen-key-mismatch")
+    if json.loads(envelope["body"]).get("to") != [to]:
+        raise ValueError("frozen-recipient-mismatch")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--site", required=True)
@@ -104,7 +114,14 @@ def main(argv=None):
         site = safe_site(args.site)
         key = send_key(site, args.report_date, args.event, args.run_id, args.recovery)
         path = args.out / f"frozen-web-traffic-{site}-{args.report_date}-{safe_suffix(args.run_id)}.json"
-        if not path.exists():
+        if path.exists():
+            # An envelope written by an earlier invocation is sent as-is, so the
+            # recipient lock has to be re-checked here: without this, a test
+            # envelope frozen under the same site, date and run id would be
+            # delivered by a later real run without its recipient being looked at
+            # again.
+            check_frozen(path, key, recipient(args.event, args.recovery, args.to))
+        else:
             body = build_payload(args.out, site, args.run_id, args.event,
                                  recovery=args.recovery, to=args.to)
             delivery.freeze_envelope(path, key, body)

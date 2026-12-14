@@ -25,7 +25,7 @@ import time
 
 import requests
 
-from wt_model import classify
+from wt_model import classify  # kept: test_the_sql_and_the_classifier_agree holds content_case to it
 
 HOST = os.environ.get("POSTHOG_HOST", "https://us.posthog.com")
 QUERY_LIMIT = 50000
@@ -237,7 +237,7 @@ def _window_case(b: dict) -> str:
 
 
 def query_sql(host: str, report_date: dt.date, days: int = None,
-              partial_day: dt.date = None) -> dict[str, str]:
+              partial_day: dt.date = None, content_types=None) -> dict[str, str]:
     b = bounds(report_date, days)
     base, window = _base(host, b), _window_case(b)
     # Only the daily series reaches into the day still being counted. Every
@@ -285,14 +285,13 @@ SELECT channel, {window} AS win,
 FROM s WHERE NOT {ex} AND {window} >= 0
 GROUP BY channel, win ORDER BY visitors DESC LIMIT 500""",
 
-        # First two path segments; the locale prefix is stripped in Python, where
-        # the registry's list of content types lives and can be tested.
+        # Grouped by content type in SQL, so uniq counts a person once per type.
         "content": f"""{base}
-SELECT splitByChar('/', path)[2] AS seg1, splitByChar('/', path)[3] AS seg2,
+SELECT {content_case(content_types)} AS content_type,
        {window} AS win, uniq(did) AS visitors,
        uniqIf(did, channel = 'Organic Search') AS organic_visitors
 FROM s WHERE NOT {ex} AND {window} >= 0
-GROUP BY seg1, seg2, win ORDER BY visitors DESC LIMIT {QUERY_LIMIT}""",
+GROUP BY content_type, win ORDER BY visitors DESC LIMIT {QUERY_LIMIT}""",
 
         # Landing pages big enough to be a mover in either window.
         "movers": f"""{base}
@@ -315,6 +314,36 @@ SELECT channel,
 FROM s WHERE {ex} AND {window} = 0
 GROUP BY channel ORDER BY pageviews DESC LIMIT 100""",
     }
+
+
+# The locale prefixes the path classifier strips, as a SQL pattern. Kept beside
+# wt_model.LOCALE and held to it by test_the_locale_patterns_match.
+SQL_LOCALE = "^[a-z]{2}(-[a-z]{2})?$"
+
+
+def content_case(content_types) -> str:
+    """SQL mapping a landing path to its content type, mirroring ``classify``.
+
+    The grouping has to happen in SQL. Grouping by path segment and adding the
+    groups up in Python counted one person once per path they landed on, so
+    anybody who opened two vessel pages in a week became two Vessels visitors -
+    on a ship-tracking site that is the normal case, not the edge one.
+
+    Only the first segment after an optional locale decides the type, exactly as
+    ``classify`` does; ``test_the_sql_and_the_classifier_agree`` holds them
+    together over the registry's own prefixes.
+    """
+    seg = "splitByChar('/', path)"
+    head = f"if(match({seg}[2], '{SQL_LOCALE}'), {seg}[3], {seg}[2])"
+    arms = []
+    for name, prefixes in (content_types or {}).items():
+        heads = sorted({p.strip("/") for p in prefixes if p.strip("/")})
+        if not heads:
+            continue
+        joined = ", ".join("'" + h.replace("'", "''") + "'" for h in heads)
+        arms.append(f"WHEN hd IN ({joined}) THEN '{name}'")
+    body = " ".join(["CASE WHEN hd = '' THEN 'Home'"] + arms + ["ELSE 'Other' END"])
+    return f"({body})".replace("hd", head)
 
 
 def bot_sql(host: str, report_date: dt.date) -> str:
@@ -373,7 +402,8 @@ def fetch_site(site: dict, report_date: dt.date, key: str,
     day, still being counted, for the charts' last column only.
     """
     run = make_runner(key, site["posthog_project"], deadline=deadline)
-    sql = query_sql(site["host"], report_date, days, partial_day)
+    sql = query_sql(site["host"], report_date, days, partial_day,
+                    site.get("content_types"))
     raw = {name: run(text) for name, text in sql.items()}
 
     try:
@@ -393,9 +423,8 @@ def fetch_site(site: dict, report_date: dt.date, key: str,
              for r in raw["daily"]]
 
     w = (raw["windows"] or [{}])[0]
-    content_rows = [{**r, "_type": classify("/" + "/".join(p for p in (r["seg1"], r["seg2"]) if p),
-                                            site.get("content_types") or {})}
-                    for r in raw["content"]]
+    # Already grouped by type in SQL, so uniq counted each person once per type.
+    content_rows = raw["content"]
 
     excluded_by_channel, excluded_by_reason = {}, {"burst only": 0, "hard cap only": 0, "both": 0}
     for r in raw["excluded"]:
@@ -417,7 +446,7 @@ def fetch_site(site: dict, report_date: dt.date, key: str,
         "weekly_organic_changes": weekly_changes(raw["weekly_organic"]),
         "channels": _windowed(raw["channels"], lambda r: r["channel"],
                               ("sessions", "visitors", "pageviews")),
-        "content": _windowed(content_rows, lambda r: r["_type"],
+        "content": _windowed(content_rows, lambda r: r["content_type"],
                              ("visitors", "organic_visitors")),
         "movers": {
             "current": {r["path"]: int(r["visitors_current"]) for r in raw["movers"]},

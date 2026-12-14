@@ -192,6 +192,8 @@ _HEAD = """<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http:
             .timeline-time-dm { color: #a8a49e !important; }
             .bar-chart-dm { background-color: #2a2927 !important; }
             .bar-track-dm { background-color: #1a1a18 !important; }
+            .bar-fill-dm { background-color: #e0ddd8 !important; }
+            .bar-part-dm { background-color: #6e6b66 !important; }
             .bar-label-dm { color: #a8a49e !important; }
             .bar-title-dm { color: #a8a49e !important; }
             .contributor-card-dm { background-color: #2a2927 !important; }
@@ -226,6 +228,8 @@ _HEAD = """<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http:
         [data-ogsc] .timeline-time-dm { color: #a8a49e !important; }
         [data-ogsc] .bar-chart-dm { background-color: #2a2927 !important; }
         [data-ogsc] .bar-track-dm { background-color: #1a1a18 !important; }
+        [data-ogsc] .bar-fill-dm { background-color: #e0ddd8 !important; }
+        [data-ogsc] .bar-part-dm { background-color: #6e6b66 !important; }
         [data-ogsc] .bar-label-dm { color: #a8a49e !important; }
         [data-ogsc] .contributor-card-dm { background-color: #2a2927 !important; }
         [data-ogsc] .contributor-meta-dm { color: #a8a49e !important; }

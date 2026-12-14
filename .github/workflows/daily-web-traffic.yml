@@ -107,7 +107,7 @@ jobs:
   # One job, but each site is built and sent in its own steps: a MarineRadar
   # failure must not take TravelAnimator's email down with it.
   email:
-    needs: gate2
+    needs: [gate, gate2]
     if: needs.gate2.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     environment: production
@@ -142,7 +142,10 @@ jobs:
         id: dates
         env:
           GH_TOKEN: ${{ github.token }}
-          REPORT_DATE: ${{ github.event_name == 'schedule' && needs.gate2.outputs.report_date || inputs.report_date }}
+          # Every event takes the date the gate already resolved. A blank-date
+          # recovery that resolved yesterday at 04:59 PT would otherwise resolve
+          # today here at 05:01 and send a different report than it gated.
+          REPORT_DATE: ${{ needs.gate2.outputs.report_date || needs.gate.outputs.report_date }}
         run: python3 scripts/webtraffic/wt_workflow.py settings
       - name: Fail on purpose (alert test)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_alert }}
@@ -168,10 +171,11 @@ jobs:
           fi
           python3 wt_main.py --report-date "$REPORT_DATE" --through-today "$REPORT_DATE" \
             --site marine --out out --deadline-minutes 30
+          cp out/build-results.json "out/build-results-marine.json"
 
       - name: Build TravelAnimator
         id: build_travel
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) }}
         working-directory: scripts/webtraffic
         env:
           WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_API_KEY }}
@@ -184,6 +188,7 @@ jobs:
         run: |
           python3 wt_main.py --report-date "$REPORT_DATE" --through-today "$REPORT_DATE" \
             --site travel --out out --deadline-minutes 30
+          cp out/build-results.json "out/build-results-travel.json"
 
       - name: Pack the preview
         if: ${{ !cancelled() && inputs.dry_run }}
@@ -199,6 +204,7 @@ jobs:
 
       # Lateness never fails delivery: a late build sends at once with its own date.
       - name: Hold until 05:55 Pacific
+        id: hold
         if: ${{ !cancelled() && github.event_name == 'schedule' && steps.dates.outputs.mode == 'real' }}
         env:
           REPORT_DATE: ${{ steps.dates.outputs.report_date }}
@@ -206,13 +212,13 @@ jobs:
 
       - name: Check MarineRadar has not gone out already
         id: dedupe_marine
-        if: ${{ !cancelled() && !inputs.dry_run && steps.build_marine.outcome == 'success' }}
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_marine.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPORT_DATE: ${{ steps.dates.outputs.report_date }}
         run: python3 scripts/webtraffic/wt_workflow.py dedupe --site marine
       - name: ${{ steps.dates.outputs.send_step_marine }}
-        if: ${{ !cancelled() && !inputs.dry_run && steps.build_marine.outcome == 'success' && steps.dedupe_marine.outputs.sent != 'True' }}
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_marine.outcome == 'success' && steps.dedupe_marine.outcome == 'success' && steps.dedupe_marine.outputs.sent == 'False' }}
         working-directory: scripts/webtraffic
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
@@ -229,13 +235,13 @@ jobs:
 
       - name: Check TravelAnimator has not gone out already
         id: dedupe_travel
-        if: ${{ !cancelled() && !inputs.dry_run && steps.build_travel.outcome == 'success' }}
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_travel.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           REPORT_DATE: ${{ steps.dates.outputs.report_date }}
         run: python3 scripts/webtraffic/wt_workflow.py dedupe --site travel
       - name: ${{ steps.dates.outputs.send_step_travel }}
-        if: ${{ !cancelled() && !inputs.dry_run && steps.build_travel.outcome == 'success' && steps.dedupe_travel.outputs.sent != 'True' }}
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_travel.outcome == 'success' && steps.dedupe_travel.outcome == 'success' && steps.dedupe_travel.outputs.sent == 'False' }}
         working-directory: scripts/webtraffic
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
@@ -263,8 +269,8 @@ jobs:
         run: |
           LIST=$(python3 -c "
           import json, pathlib
-          p = pathlib.Path('out/build-results.json')
-          rows = json.loads(p.read_text()) if p.exists() else []
+          rows = [r for p in sorted(pathlib.Path('out').glob('build-results-*.json'))
+                  for r in json.loads(p.read_text())]
           print(','.join(f\"{r['site']}:{'/'.join(r['degraded'])}\" for r in rows if r.get('degraded')))
           ")
           echo "list=$LIST" >> "$GITHUB_OUTPUT"

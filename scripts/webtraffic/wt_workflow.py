@@ -77,8 +77,12 @@ def settings(notification=False):
     elif date is None:
         date = latest
     # A historical preview is allowed, a future one never is: it would report a
-    # day that has not happened and then claim the date as delivered.
-    if date > latest:
+    # day that has not happened and then claim the date as delivered. This binds
+    # a date a person typed, NOT the scheduled path: G.plan returns the morning
+    # being gated toward, which is deliberately ahead of the latest finished
+    # report date, so checking it here rejected every cron hour before 05:05 PT
+    # - which is every hour a cron actually fires.
+    if event != "schedule" and date > latest:
         raise ValueError("report-date-in-the-future")
     to = (event_to() or TO) if not notification else TO
     if not ADDRESS.fullmatch(to) or (mode != "test" and to != TO):
@@ -126,6 +130,9 @@ def main(argv=None):
                 WORKFLOW, site_sent_step(args.site), date, os.environ.get("EVENT", "schedule"))
             emit(sent=str(accepted))
             print("dedupe-ok")
+            # The send step requires this step to have succeeded AND to have said
+            # False. An unavailable history exits non-zero below with no output,
+            # and an absent output must never be read as "not yet sent".
         else:
             if mode == "real":
                 now = G.now_utc()

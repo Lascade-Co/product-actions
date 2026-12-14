@@ -76,6 +76,8 @@ def headline_stats(model) -> list[tuple]:
 
 BAR = E.INK          # near-black, as the reference has: 4.0:1 against the green,
 MARK = E.GREEN       # so a mark reads whether it falls on a bar or above one
+DARK_BAR = "#e0ddd8"  # what bar-fill-dm paints; the dark-mode contrast test reads it
+DARK_TRACK = "#1a1a18"  # what bar-track-dm paints
 PART = "#9a9a97"     # a day still being counted, drawn apart from the finished ones
 TRACK = E.BG         # the page colour: empty space should read as empty
 
@@ -89,7 +91,11 @@ def _segment(kind: str, pixels: int) -> str:
     clients the second — but every space the HTML does not need is gone.
     """
     colour = {"bar": BAR, "mark": MARK, "part": PART, "gap": TRACK}[kind]
-    track = ' class="bar-track-dm"' if kind == "gap" else ""
+    # Dark mode turns the track near-black (#1a1a18). A near-black bar on it is
+    # about 1.1:1, so the chart vanishes in exactly the client Cherian reads at
+    # 6 am; the fill is flipped to light there instead.
+    dm = {"bar": "bar-fill-dm", "part": "bar-part-dm", "gap": "bar-track-dm"}.get(kind)
+    track = f' class="{dm}"' if dm else ""
     return (f'<tr><td height="{pixels}" bgcolor="{colour}"{track}'
             f' style="height:{pixels}px;background:{colour};font-size:1px;'
             f'line-height:{pixels}px;mso-line-height-rule:exactly">&nbsp;</td></tr>')

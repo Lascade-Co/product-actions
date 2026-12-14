@@ -118,12 +118,12 @@ class Sentence(unittest.TestCase):
     def test_a_small_rise_inside_the_flat_band_is_called_flat(self):
         # Reading direction off the rounded percentage would call this "up 2%"
         # while the verdict beside it said flat.
-        said = M.sentence("Search visitors", 12022, 0.026, "flat")
+        said = M.sentence("Search visitors", 41500, 0.026, "flat")
         self.assertIn("about the same", said)
         self.assertNotIn("up", said)
 
     def test_it_states_the_number_it_was_given(self):
-        self.assertIn("12,022", M.sentence("Search visitors", 12022, 0.4, "growing"))
+        self.assertIn("41,500", M.sentence("Search visitors", 41500, 0.4, "growing"))
 
     def test_growing_and_falling_read_plainly(self):
         self.assertIn("up 40%", M.sentence("x", 10, 0.4, "growing"))
@@ -181,9 +181,9 @@ class SubjectAgreesWithSentence(unittest.TestCase):
     """The subject and the sentence beside it must never read as contradicting."""
 
     def line_and_sentence(self, change, verdict):
-        organic = {"visitors": 12022, "change": change, "verdict": verdict}
+        organic = {"visitors": 41500, "change": change, "verdict": verdict}
         return (M.subject("Site", organic, {"fired": False}),
-                M.sentence("Search visitors", 12022, change, verdict))
+                M.sentence("Search visitors", 41500, change, verdict))
 
     def test_a_small_rise_inside_the_band_says_flat_in_both(self):
         # +2.6% rounds to "+3%". The old subject printed that next to a sentence

@@ -9,6 +9,7 @@ PostHog at run time and commits no data.
 from __future__ import annotations
 
 from datetime import date, timedelta
+import re
 import unittest
 
 import wt_model as M
@@ -311,3 +312,57 @@ class ContentSection(unittest.TestCase):
         model = self.build({"key": "travel", "name": "T", "host": "t.com"})
         self.assertEqual(model["gsc"]["state"], "missing")
         self.assertIn("gsc_missing", [s["id"] for s in model["statements"]])
+
+
+class ContentGrouping(unittest.TestCase):
+    """The SQL that groups by content type must mean what ``classify`` means.
+
+    They are two implementations of one rule, in two languages, and the reason
+    the SQL exists at all is that grouping by path and summing in Python counted
+    a person once per page they landed on.
+    """
+
+    TYPES = {"Vessels": ["/vessel", "/vessel-directory", "/vessels"],
+             "Ports": ["/port", "/ports"], "Hub": ["/hub"], "Flags": ["/flag"],
+             "Lighthouses": ["/lighthouse", "/lighthouses"], "Trends": ["/trends"]}
+
+    PATHS = ["/", "/vessel/ever-given", "/vessels", "/vessel-directory/a",
+             "/port/rotterdam", "/ports", "/hub/x", "/flag/pa", "/lighthouse/y",
+             "/trends/jam", "/ar/vessel/ever-given", "/en-gb/port/rotterdam",
+             "/tr/hub/x", "/something-new/z", "/ru/", "/vesselish/z"]
+
+    def sql_arm(self, path):
+        """What the generated CASE would answer, evaluated in Python."""
+        import wt_fetch as F
+        parts = [p for p in path.split("/") if p]
+        head = parts[0] if parts else ""
+        if parts and re.fullmatch(F.SQL_LOCALE.strip("^$"), head):
+            head = parts[1] if len(parts) > 1 else ""
+        if head == "":
+            return "Home"
+        for name, prefixes in self.TYPES.items():
+            if head in {p.strip("/") for p in prefixes}:
+                return name
+        return "Other"
+
+    def test_the_sql_and_the_classifier_agree(self):
+        for path in self.PATHS:
+            self.assertEqual(self.sql_arm(path), M.classify(path, self.TYPES),
+                             f"the SQL and classify() disagree on {path}")
+
+    def test_the_locale_patterns_match(self):
+        import wt_fetch as F
+        self.assertEqual(F.SQL_LOCALE, M.LOCALE.pattern)
+
+    def test_every_configured_prefix_reaches_the_sql(self):
+        import wt_fetch as F
+        sql = F.content_case(self.TYPES)
+        for name, prefixes in self.TYPES.items():
+            self.assertIn(f"THEN '{name}'", sql)
+            for prefix in prefixes:
+                self.assertIn(f"'{prefix.strip('/')}'", sql)
+
+    def test_an_unknown_section_lands_in_other_rather_than_vanishing(self):
+        import wt_fetch as F
+        self.assertIn("ELSE 'Other' END", F.content_case(self.TYPES))
+        self.assertEqual(self.sql_arm("/something-new/z"), "Other")

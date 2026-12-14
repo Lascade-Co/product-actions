@@ -1,5 +1,6 @@
 """The sender's guards. Nothing here touches the network."""
 import datetime as dt
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -113,3 +114,30 @@ class Payload(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FrozenEnvelope(unittest.TestCase):
+    """An envelope already on disk is posted byte for byte, so it is checked."""
+
+    def freeze(self, out, key, to):
+        path = Path(out) / "frozen.json"
+        body = {"from": S.FROM, "to": [to], "subject": "s", "html": "h", "text": "t"}
+        path.write_text(json.dumps({"key": key, "body": json.dumps(body)}))
+        return path
+
+    def test_an_envelope_for_another_recipient_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.freeze(d, "web-traffic-marine-2026-12-14", "qa@example.com")
+            with self.assertRaises(ValueError):
+                S.check_frozen(path, "web-traffic-marine-2026-12-14", S.TO)
+
+    def test_an_envelope_under_another_key_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.freeze(d, "web-traffic-marine-2026-12-14-manual-9", S.TO)
+            with self.assertRaises(ValueError):
+                S.check_frozen(path, "web-traffic-marine-2026-12-14", S.TO)
+
+    def test_a_matching_envelope_passes(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.freeze(d, "web-traffic-marine-2026-12-14", S.TO)
+            S.check_frozen(path, "web-traffic-marine-2026-12-14", S.TO)
