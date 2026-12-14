@@ -15,9 +15,9 @@ class ShellSyncTests(unittest.TestCase):
         self.assertEqual(notice.decode(),
                          "# COPY of product-intelligence/Style Template/email_shell.py "
                          "— edit the canonical file, then re-copy.")
-        self.assertEqual(hash_line, b"# sha256(canonical) = dd15638edbe2")
+        self.assertEqual(hash_line, b"# sha256(canonical) = 36c87377a7fa")
         self.assertEqual(sha256(canonical).hexdigest(),
-                         "dd15638edbe24645d912af5477383f3f9a9045a0b84d39ab46eed2a1fb5972a6")
+                         "36c87377a7fab779f69f014e6df50e4e813d74754392839a368b590c701cad25")
 
     def test_configured_three_column_survey_headers_allow_whole_word_wrapping(self):
         models = mobile_fixture_models()

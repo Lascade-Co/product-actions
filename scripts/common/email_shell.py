@@ -1,5 +1,5 @@
 # COPY of product-intelligence/Style Template/email_shell.py — edit the canonical file, then re-copy.
-# sha256(canonical) = dd15638edbe2
+# sha256(canonical) = 36c87377a7fa
 """Canonical, dependency-free digest email shell (Python 3.9+).
 
 Source: ``Style Template/styleguide-email.html``. The complete head and client
