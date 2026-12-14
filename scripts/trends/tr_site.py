@@ -128,9 +128,16 @@ class SiteClient:
         if resp.status_code != 200:
             raise SiteError(f"story page: site returned {resp.status_code}", resp.status_code)
         soup = BeautifulSoup(resp.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "header", "footer"]):
+        body = soup.select_one('article .td-content')
+        heading = soup.select_one('article h1') if body else None
+        title = heading.get_text(' ', strip=True) if heading else ''
+        for tag in soup(['script', 'style', 'nav', 'header', 'footer', 'aside']):
             tag.decompose()
-        return " ".join(soup.get_text(" ").split())
+        content = body or soup.find('article') or soup.find('main') or soup
+        text = ' '.join(content.get_text(' ').split())
+        if not text:
+            return ''
+        return f'{title} {text}'.strip()
 
     def corrections(self) -> list[dict] | None:
         """Story corrections/takedowns in the public log; None means not measured.

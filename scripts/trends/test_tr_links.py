@@ -26,6 +26,54 @@ def test_live_page_text_is_readable_and_chrome_stripped(monkeypatch):
     assert "Copyright" not in r.text and "var x" not in r.text and "Home World" not in r.text
 
 
+NEWS_SHELL = """
+<html><head><title>Freighter runs aground off the coast of Istanbul</title>
+<meta property="og:type" content="article">
+<meta property="article:published_time" content="2026-12-03T08:15:00Z"></head>
+<body><div class="language-menu">Türkçe English العربية Français Русский Español
+Bahasa Indonesia Bosanski Македонски Shqip فارسی اردو</div>
+<div role="navigation">World Economy Politics Sports Health Technology Culture</div>
+<main><article><header><h1>Freighter runs aground off the coast of Istanbul</h1>
+<time>03.12.2026</time></header>{body}</article></main>
+<div class="site-footer">About us Contact Careers Privacy policy Terms of use
+Subscriptions RSS News archive All rights reserved. No reproduction without permission.</div>
+</body></html>"""
+
+
+def test_news_shell_with_language_menu_and_no_article_is_not_evidence():
+    html = NEWS_SHELL.format(body="")
+    result = check({"news.example.com": Resp(200, text=html)})
+    assert not result.ok and result.blocked and not result.text
+    assert check({"news.example.com": Resp(200, text=html)}, source=False).ok
+
+
+def test_headline_or_link_directory_alone_is_not_evidence():
+    headline = "Freighter runs aground off Istanbul as rescue operations continue in heavy seas"
+    for html in (f"<title>{headline}</title><h1>{headline}</h1><h2>{headline}</h2>",
+                 f'<title>{headline}</title><div>{headline}</div>',
+                 f'<div class="story-headline">{headline}</div>',
+                 f'<div><a href="/news/story">{headline}</a></div>' * 6,
+                 f"<nav>{headline * 4}</nav><footer>{headline}</footer>"):
+        result = check({"news.example.com": Resp(200, text=html)})
+        assert not result.ok and result.blocked
+
+
+def test_news_body_keeps_headline_and_inline_link_without_menus():
+    html = NEWS_SHELL.format(body=f'<p>According to the <a href="/port">port authority</a>, {BODY}</p>')
+    result = check({"news.example.com": Resp(200, text=html)})
+    assert result.ok and result.published == "2026-12-03T08:15:00Z"
+    assert result.text.count("Freighter runs aground") == 1
+    assert "port authority" in result.text
+    assert not any(word in result.text for word in ("Türkçe", "Economy", "Privacy"))
+
+
+def test_brief_official_alert_is_evidence_without_padding():
+    alert = "Port closed to inbound traffic at 0600 UTC due to fog. Vessels must wait offshore."
+    html = f'<main class="lang-en"><h1>Harbour notice 12</h1><p>{alert}</p></main>'
+    result = check({"news.example.com": Resp(200, text=html)})
+    assert result.ok and alert in result.text
+
+
 def test_text_capped_at_20000(monkeypatch):
     r = check({"news.example.com": page(body="word " * 30000)}, monkeypatch=monkeypatch)
     assert len(r.text) == 20000
@@ -164,7 +212,7 @@ def test_page_wrapped_in_form_is_not_near_empty(monkeypatch):
     html = f"<html><body><form><p>{BODY}</p></form></body></html>"
     r = check({"news.example.com": Resp(200, text=html)}, monkeypatch=monkeypatch)
     assert r.ok and not r.blocked
-    assert r.text.startswith("The tanker was seized")  # short chrome-stripped text falls back to light-stripped
+    assert r.text.startswith("The tanker was seized")
 
 
 def test_site_name_from_og_meta(monkeypatch):

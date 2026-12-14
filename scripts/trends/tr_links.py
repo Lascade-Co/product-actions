@@ -75,20 +75,45 @@ class LinkResult:
     modified: str | None = None
 
 
-def _strip_chrome(soup: BeautifulSoup) -> None:
-    for t in soup(["script", "style", "svg", "noscript", "nav", "footer", "form", "template"]):
-        t.decompose()
+_CHROME = re.compile(r"(?:^|[-_\s])(?:nav|navbar|navigation|menu|footer|breadcrumbs?|"
+                     r"lang(?:uage)?s?$|lang(?:uage)?[-_](?:switcher|selector|list|dropdown)|"
+                     r"byline|copyright|sidebar|social-share)(?:$|[-_\s])", re.I)
+_HEADING = re.compile(r"(?:^|[-_\s])(?:headline|title)(?:$|[-_\s])", re.I)
+
+
+def _text(node) -> str:
+    return re.sub(r"\s+", " ", node.get_text(" ")).strip()
+
+
+def _page_text(html: str) -> tuple[str, str, str]:
+    """Return broad text for error checks, readable text, and independent body evidence."""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(["script", "style", "svg", "noscript", "template"]):
+        tag.decompose()
+    broad = _text(soup)
+    title = _text(soup.title) if soup.title else ""
+    # Some sites wrap the entire article in a form. Remove controls, not the form.
+    for tag in soup.select('head, title, nav, menu, footer, aside, button, select, textarea, '
+                           '[hidden], [aria-hidden="true"], [role="navigation"], [role="menu"], '
+                           '[role="contentinfo"], [role="banner"], [role="search"]'):
+        tag.decompose()
+    for tag in soup.find_all(class_=_CHROME) + soup.find_all(id=_CHROME):
+        tag.decompose()
+    root = soup.find("article") or soup.find("main") or soup.find(role="main") or soup
+    readable = _text(root)
+    # A heading or a directory of links can easily exceed the length threshold.
+    # Keep inline links in the returned text but don't count them as prose.
+    for tag in root.select('header, h1, h2, h3, h4, h5, h6, a, time, [role="heading"], [itemprop="headline"]'):
+        tag.decompose()
+    for tag in root.find_all(class_=_HEADING) + root.find_all(id=_HEADING):
+        tag.decompose()
+    body = _text(root)
+    return broad, readable, "" if body.casefold() in title.casefold() else body
 
 
 def readable_text(html: str, light: bool = False) -> str:
-    """Visible text. `light` strips only script/style/svg (for checks); else also nav/footer/forms."""
-    soup = BeautifulSoup(html, "html.parser")
-    if light:
-        for t in soup(["script", "style", "svg", "noscript", "template"]):
-            t.decompose()
-    else:
-        _strip_chrome(soup)
-    return re.sub(r"\s+", " ", soup.get_text(" ")).strip()
+    broad, readable, _ = _page_text(html)
+    return broad if light else readable
 
 
 def _looks_like_article(html: str) -> bool:
@@ -351,19 +376,22 @@ def check_url(session, url: str, *, source: bool) -> LinkResult:
                     return res(False, "PDF has no readable alert text", current, status, blocked=True)
                 return res(True, f"HTTP {status} PDF", current, status, text)
             html = (resp.text or "")[:BODY_LIMIT]
-            text = readable_text(html)
-            check_text = readable_text(html, light=True)
+            check_text, text, body = _page_text(html)
             soft = _soft_not_found(html, check_text)
             if soft:
                 return dead(f"HTTP {status} but {soft}", current, status)
             empty = _empty_search_page(html, check_text, looks_like_search_url(current))
             if empty:
                 return dead(f"HTTP {status} but {empty}", current, status)
-            if len(check_text) < 200:
+            # A short official notice can be useful without 200 characters of page furniture.
+            if source and len(body) < 60:
+                return res(False, f"HTTP {status} with no readable article or alert body", current, status,
+                           blocked=True)
+            if not source and len(check_text) < 200:
                 return res(False, f"HTTP {status} with a near-empty body (bot wall?)", current, status,
                            blocked=True)
-            if len(text) < 200 and len(check_text) > len(text):
-                text = check_text  # e.g. the whole article sits inside a <form>
+            if not source and len(text) < 200:
+                text = check_text
             return res(True, f"HTTP {status}", current, status, text[:TEXT_LIMIT], _published(html),
                        site_name=site_name(html), modified=_published(html, "dateModified"))
         return res(False, f"HTTP {status} (blocked to automated fetch, not confirmed dead)", current, status,
