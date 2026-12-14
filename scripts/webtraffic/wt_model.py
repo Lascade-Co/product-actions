@@ -502,17 +502,26 @@ def _yesterday(daily, last_day):
             "parts": [(label, int(row.get(key) or 0)) for key, label in CHART_CHANNELS]}
 
 
-def charts(daily, last_day, gsc):
+def charts(daily, last_day, gsc, partial_day=None):
     """The two charts' columns, each on its own scale.
 
     Built from a run of dates ending at the last complete day, not from the rows
     that came back, so a day the source never reported leaves a gap in its own
     place instead of sliding every later column one to the left.
+
+    ``partial_day`` adds one column for the day still being counted. It is
+    drawn apart from the rest and left out of both scales, so a part-day cannot
+    shrink every finished column by setting the top of the axis.
     """
-    days = K.window(last_day)
+    days = K.window(partial_day or last_day)
     rows = {row["day"]: row for row in daily}
     search = K.series(days, rows, "organic_visitors")
     everyone = K.series(days, rows, "visitors")
+    # The scale reads complete days only: a part-day is smaller by the hours it
+    # has not had yet, and a part-day that still set the top would be the one
+    # column the axis was built for.
+    full = [d for d in days if d != partial_day]
+    scale_of = lambda vals: K.scale([v for d, v in zip(days, vals) if d in set(full)])
 
     # Google's own count, joined by calendar date, and only where Google has
     # finalised the day. It runs out before the columns do, which is Search
@@ -527,10 +536,11 @@ def charts(daily, last_day, gsc):
     top_marks = K.scale(impressions)
     return {
         "days": days,
-        "search": {"values": search, "top": K.scale(search),
+        "partial": partial_day,
+        "search": {"values": search, "top": scale_of(search),
                    "marks": impressions, "marks_top": top_marks,
                    "marks_end": marks_end},
-        "everyone": {"values": everyone, "top": K.scale(everyone),
+        "everyone": {"values": everyone, "top": scale_of(everyone),
                      "marks": [None] * len(days), "marks_top": 1, "marks_end": None},
     }
 
@@ -564,7 +574,8 @@ def build_model(report_date, *, site, facts, test_number=None):
                          skip=lambda p: is_entity_detail(p, site.get("entity_roots"))),
         "gsc": _gsc(facts.get("gsc")),
     }
-    model["charts"] = charts(daily, last_day, facts.get("gsc"))
+    model["charts"] = charts(daily, last_day, facts.get("gsc"),
+                             facts.get("partial_day"))
     model["yesterday"] = _yesterday(daily, last_day)
     model["statements"] = approved_statements(model)
     model["subject"] = subject(site["name"], organic, guard, test_number)

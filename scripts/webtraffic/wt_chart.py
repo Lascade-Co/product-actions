@@ -15,7 +15,6 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 HEIGHT = 96          # px, the plot area of the columns
-BAND = 26            # px, the strip above them where the marks live
 MARK = 3             # px, the height of one Search Console mark
 MIN_BAR = 2          # px, so a small non-zero day is still visible
 DAYS = 30
@@ -71,29 +70,34 @@ def _run(pixels: int, kind: str, segments: list):
 
 
 def column(value, mark, bar_top: int, mark_top: int,
-           band: int = 0) -> list[tuple[str, int]]:
-    """One column, top to bottom, as (kind, pixels) segments.
+           partial: bool = False) -> list[tuple[str, int]]:
+    """One column, top to bottom, as (kind, pixels) segments summing to HEIGHT.
 
-    kinds: 'gap' empty, 'mark' the Search Console mark, 'bar' the fill. They sum
-    to band + HEIGHT.
+    kinds: 'gap' empty, 'bar' the fill, 'part' a fill for a day still being
+    counted, 'mark' the Search Console mark drawn over whatever is beneath it.
 
-    The marks sit in their own strip above the columns rather than over them.
-    Drawn on top of the bars they were unreadable: the two colours have almost
-    the same lightness, so a mark inside a bar neither showed nor stayed out of
-    the way, and on live MarineRadar data 22 of 29 marks landed inside one.
+    The mark sits in the plot area, on the column's own scale, so the two
+    series can be read against the same baseline. That only works because the
+    bars are near-black: an earlier blue drew 22 of 29 marks invisible inside a
+    bar, the two colours being almost equally light. Black against the green
+    clears 4:1, so a mark reads whether it falls on a bar or above one.
     """
-    segments: list[tuple[str, int]] = []
-    if band:
-        offset = mark_offset(mark, mark_top, band)
-        if offset is None:
-            _run(band, "gap", segments)
-        else:
-            _run(offset, "gap", segments)
-            _run(MARK, "mark", segments)
-            _run(band - offset - MARK, "gap", segments)
     bar = bar_height(value, bar_top)
-    _run(HEIGHT - bar, "gap", segments)
-    _run(bar, "bar", segments)
+    bar_start = HEIGHT - bar
+    # A day still being counted carries no mark. Google has not finalised it, so
+    # there is nothing truthful to draw; and the grey of an unfinished column is
+    # too close to the green to hold one legibly if there ever were.
+    top = None if partial else mark_offset(mark, mark_top, HEIGHT)
+    fill = "part" if partial else "bar"
+    segments: list[tuple[str, int]] = []
+    for y in range(HEIGHT):
+        if top is not None and top <= y < top + MARK:
+            kind = "mark"
+        elif y >= bar_start:
+            kind = fill
+        else:
+            kind = "gap"
+        _run(1, kind, segments)
     return segments
 
 

@@ -92,18 +92,25 @@ class Structure(unittest.TestCase):
         self.assertEqual(self.html.count('valign="bottom"'), K.DAYS * 2)
 
     def test_every_column_is_exactly_the_plot_height(self):
-        # The marked chart carries the mark strip; the plain one does not.
         blocks = re.findall(r'valign="bottom".*?</table></td>', self.html, re.S)
         sums = {sum(int(h) for h in re.findall(r'height="(\d+)"', b)) for b in blocks}
-        self.assertEqual(sums, {K.HEIGHT, K.HEIGHT + K.BAND})
+        self.assertEqual(sums, {K.HEIGHT})
 
-    def test_no_mark_is_drawn_over_a_bar(self):
-        for block in re.findall(r'valign="bottom".*?</table></td>', self.html, re.S):
-            colours = re.findall(r'bgcolor="(#[0-9a-fA-F]{6})"', block)
-            if R.MARK not in colours:
-                continue
-            self.assertLess(colours.index(R.MARK), colours.index(R.BAR),
-                            "a green mark is sitting inside a blue bar")
+    def test_the_mark_stays_legible_against_the_bar_it_crosses(self):
+        # The marks are drawn over the columns, so this ratio is the whole
+        # reason that is allowed. An earlier blue bar sat at 1.0:1 against the
+        # green and 22 of 29 live marks were invisible inside one.
+        def luminance(hex_colour):
+            parts = [int(hex_colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                   for c in parts]
+            return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+        for other in (R.BAR, R.TRACK):
+            a, b = sorted((luminance(R.MARK), luminance(other)), reverse=True)
+            ratio = (a + 0.05) / (b + 0.05)
+            self.assertGreaterEqual(round(ratio, 2), 3.0,
+                                    f"the mark is not legible against {other}")
 
     def test_no_colour_slot_holds_anything_but_a_colour(self):
         # The stat cards once rendered `color:7-13 Dec · +4.4% w/w;`, which every

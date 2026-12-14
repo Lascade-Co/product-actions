@@ -62,11 +62,13 @@ def reconcile(model) -> str:
 
 def build_site(site: dict, report_date: dt.date, out: Path,
                deadline: dt.datetime | None, test_number: int | None,
-               want_reconcile: bool, offline_summary: bool = False) -> dict:
+               want_reconcile: bool, offline_summary: bool = False,
+               partial_day: dt.date = None) -> dict:
     """Build one site. Returns its outcome; raises nothing the caller must catch."""
     result = {"site": site["key"], "ok": False, "degraded": [], "reason": None}
     try:
-        facts = F.fetch_site(site, report_date, F.posthog_key(), deadline=deadline)
+        facts = F.fetch_site(site, report_date, F.posthog_key(),
+                             deadline=deadline, partial_day=partial_day)
     except F.FetchError as error:
         result["reason"] = error.reason
         print(f"{site['key']}: build failed: {error.reason}")
@@ -120,6 +122,9 @@ def main(argv=None) -> int:
                         help="label the subject as a test send")
     parser.add_argument("--deadline-minutes", type=int, default=None,
                         help="stop building after this many minutes")
+    parser.add_argument("--through-today", metavar="YYYY-MM-DD", default=None,
+                        help="draw one more column for a day still being counted; "
+                             "no window, verdict or guard reading uses it")
     parser.add_argument("--offline-summary", action="store_true",
                         help="assemble the read locally instead of calling Claude; "
                              "for a local preview on a machine with no key")
@@ -135,8 +140,12 @@ def main(argv=None) -> int:
     deadline = (utc_now() + dt.timedelta(minutes=args.deadline_minutes)
                 if args.deadline_minutes else None)
     out = Path(args.out)
+    partial = dt.date.fromisoformat(args.through_today) if args.through_today else None
+    if partial and partial < report_date:
+        parser.error("--through-today must be the report date or later; an earlier "
+                     "day is already a complete column")
     results = [build_site(site, report_date, out, deadline, args.test_number,
-                          args.reconcile, args.offline_summary)
+                          args.reconcile, args.offline_summary, partial)
                for site in load_sites(args.sites)]
 
     (out / "build-results.json").write_text(json.dumps(results, indent=2))

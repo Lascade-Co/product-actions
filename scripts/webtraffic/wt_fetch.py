@@ -167,19 +167,27 @@ def _utc(day: dt.date) -> str:
     return f"toDateTime('{day.isoformat()} 00:00:00', 'UTC')"
 
 
-def bounds(report_date: dt.date, days: int = None) -> dict:
+def bounds(report_date: dt.date, days: int = None,
+           partial_day: dt.date = None) -> dict:
     """Every boundary this report uses, fixed by the report date alone.
 
     ``days`` lengthens only the daily series, for the backtest; every window
     the email itself uses is unchanged, so a longer pull cannot alter a
     reported figure.
+
+    ``partial_day`` draws one more column for a day still being counted. It
+    moves the cutoff and the start of the daily series, and nothing else: the
+    verdict, the 7-day windows and the guard keep reading complete days only,
+    so a part-day can never move a number the email judges by.
     """
     days = days or DAYS
     last = report_date - dt.timedelta(days=1)
+    series_end = partial_day or last
     return {
         "last": last,
-        "cutoff": report_date,                               # exclusive upper bound
-        "series_start": last - dt.timedelta(days=days - 1),
+        "partial": partial_day,
+        "cutoff": (partial_day + dt.timedelta(days=1)) if partial_day else report_date,
+        "series_start": series_end - dt.timedelta(days=days - 1),
         "current_start": last - dt.timedelta(days=6),
         "previous_start": last - dt.timedelta(days=13),
         "previous_end": last - dt.timedelta(days=7),
@@ -228,13 +236,18 @@ def _window_case(b: dict) -> str:
             f" d >= toDate('{b['previous_start']}') AND d <= toDate('{b['previous_end']}'), 1, -1)")
 
 
-def query_sql(host: str, report_date: dt.date, days: int = None) -> dict[str, str]:
+def query_sql(host: str, report_date: dt.date, days: int = None,
+              partial_day: dt.date = None) -> dict[str, str]:
     b = bounds(report_date, days)
     base, window = _base(host, b), _window_case(b)
+    # Only the daily series reaches into the day still being counted. Every
+    # other query keeps the complete-days cutoff, so no reported window, verdict
+    # or guard reading can pick up a part-day.
+    base_daily = _base(host, bounds(report_date, days, partial_day)) if partial_day else base
     ex = "(burst OR cap)"
     return {
         # Per-day series. Visitors are a per-day uniq and are never added up.
-        "daily": f"""{base}
+        "daily": f"""{base_daily}
 SELECT d,
        countIf(NOT {ex}) AS sessions,
        sumIf(pv, NOT {ex}) AS pageviews,
@@ -351,14 +364,16 @@ def weekly_changes(rows) -> list[float | None]:
 
 
 def fetch_site(site: dict, report_date: dt.date, key: str,
-               deadline: dt.datetime | None = None, days: int = None) -> dict:
+               deadline: dt.datetime | None = None, days: int = None,
+               partial_day: dt.date = None) -> dict:
     """Every PostHog fact one site's email needs, already net of the exclusion.
 
     ``days`` is for the backtest only; it lengthens the daily series and leaves
-    every window the email reports untouched.
+    every window the email reports untouched. ``partial_day`` pulls one more
+    day, still being counted, for the charts' last column only.
     """
     run = make_runner(key, site["posthog_project"], deadline=deadline)
-    sql = query_sql(site["host"], report_date, days)
+    sql = query_sql(site["host"], report_date, days, partial_day)
     raw = {name: run(text) for name, text in sql.items()}
 
     try:
@@ -393,6 +408,7 @@ def fetch_site(site: dict, report_date: dt.date, key: str,
 
     return {
         "daily": daily,
+        "partial_day": partial_day,
         "windows": {
             "visitors": {"current": int(w.get("visitors_current", 0)),
                          "previous": int(w.get("visitors_previous", 0))},

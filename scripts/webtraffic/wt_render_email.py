@@ -74,13 +74,14 @@ def headline_stats(model) -> list[tuple]:
 # carries an integer `height` attribute AND a matching inline height AND an
 # exact mso line-height, which is what classic Outlook needs to honour it.
 
-BAR = E.BLUE          # 3.7:1 on the light track, 4.1:1 on the dark one
-MARK = E.GREEN
+BAR = E.INK          # near-black, as the reference has: 4.0:1 against the green,
+MARK = E.GREEN       # so a mark reads whether it falls on a bar or above one
+PART = "#9a9a97"     # a day still being counted, drawn apart from the finished ones
 TRACK = E.BG         # the page colour: empty space should read as empty
 
 
 def _segment(kind: str, pixels: int) -> str:
-    colour = {"bar": BAR, "mark": MARK, "gap": TRACK}[kind]
+    colour = {"bar": BAR, "mark": MARK, "part": PART, "gap": TRACK}[kind]
     track = ' class="bar-track-dm"' if kind == "gap" else ""
     return (f'<tr><td height="{pixels}" bgcolor="{colour}"{track} '
             f'style="height:{pixels}px; background-color:{colour}; font-size:1px; '
@@ -95,26 +96,41 @@ def _column(segments) -> str:
             f'width="100%" style="table-layout:fixed;">{inner}</table></td>')
 
 
-def chart(series, days, label_left: str, label_right: str) -> str:
-    """One chart: a scale line, thirty columns, then the first and last date."""
-    band = K.BAND if series["marks_end"] else 0
+def _axis_row(left: str, right: str, right_colour: str, pad_top: int) -> str:
+    """One line of scale: the columns' side on the left, Google's on the right."""
+    def cell(align, text, colour):
+        return (f'<td align="{align}" style="font-family:{E.FONT_BODY}; font-size:11px; '
+                f'color:{colour}; padding-top:{pad_top}px; padding-bottom:0;" '
+                f'class="bar-label-dm">{text}</td>')
+    return ('<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
+            'width="100%" style="width:100%; table-layout:fixed;"><tr>'
+            + cell("left", left, "#777777")
+            + cell("right", right, right_colour) + '</tr></table>')
+
+
+def chart(series, days, label_left: str, label_right: str,
+          partial=None) -> str:
+    """One chart: the two scales, thirty-odd columns, then the first and last date.
+
+    Both scales are named at the top and anchored at zero below, as the
+    reference has them, because the green line is counted in listings and the
+    columns in people: without its own number on its own side, a reader would
+    take one as a share of the other.
+    """
     columns = "".join(
-        _column(K.column(value, mark, series["top"], series["marks_top"], band))
-        for value, mark in zip(series["values"], series["marks"]))
-    top = (f'<p style="margin:0 0 4px 0; Margin:0 0 4px 0; font-family:{E.FONT_BODY}; '
-           f'font-size:11px; color:#777777;" class="bar-label-dm">'
-           f'{num(series["top"])} at the tallest day</p>')
-    axis = (f'<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-            f'width="100%" style="width:100%; table-layout:fixed;"><tr>'
-            f'<td align="left" style="font-family:{E.FONT_BODY}; font-size:11px; '
-            f'color:#777777; padding-top:4px;" class="bar-label-dm">{label_left}</td>'
-            f'<td align="right" style="font-family:{E.FONT_BODY}; font-size:11px; '
-            f'color:#777777; padding-top:4px;" class="bar-label-dm">{label_right}</td>'
-            f'</tr></table>')
+        _column(K.column(value, mark, series["top"], series["marks_top"],
+                         partial=(day == partial)))
+        for day, value, mark in zip(days, series["values"], series["marks"]))
+    marks = series["marks_end"] is not None
+    top = _axis_row(f'{num(series["top"])} at the tallest day',
+                    f'{num(series["marks_top"])} listed in Google' if marks else "",
+                    E.GREEN if marks else "#777777", 0)
+    base = _axis_row("0", "0" if marks else "", E.GREEN if marks else "#777777", 3)
+    dates = _axis_row(label_left, label_right, "#777777", 1)
     return (top +
             '<table role="presentation" cellspacing="0" cellpadding="0" border="0" '
-            'width="100%" style="width:100%; table-layout:fixed;"><tr>'
-            + columns + '</tr></table>' + axis)
+            'width="100%" style="width:100%; table-layout:fixed; margin-top:4px;"><tr>'
+            + columns + '</tr></table>' + base + dates)
 
 
 def _day_label(day: dt.date) -> str:
@@ -130,7 +146,10 @@ def chart_block(model) -> str:
     """
     charts, organic, h = model["charts"], model["organic"], model["headline"]
     days = charts["days"]
-    left, right = _day_label(days[0]), _day_label(days[-1])
+    partial = charts.get("partial")
+    left = _day_label(days[0])
+    right = (f"{_day_label(days[-1])} so far" if partial == days[-1]
+             else _day_label(days[-1]))
 
     # The sentence IS the headline, as in the reference: the number and its
     # direction are the first thing read, not a label above them.
@@ -147,11 +166,13 @@ def chart_block(model) -> str:
                                     "total — someone can arrive two ways in a day."),
                             pad="6px 40px 0 40px"))
     parts += [
-        E.cell(chart(charts["search"], days, left, right), pad="10px 40px 0 40px"),
+        E.cell(chart(charts["search"], days, left, right, partial),
+               pad="10px 40px 0 40px"),
         E.cell(E.h2(M.sentence("All visitors", h["visitors"]["now"],
                                h["visitors"]["change"])),
                pad="28px 40px 0 40px"),
-        E.cell(chart(charts["everyone"], days, left, right), pad="10px 40px 0 40px"),
+        E.cell(chart(charts["everyone"], days, left, right, partial),
+               pad="10px 40px 0 40px"),
         E.cell(E.small(_chart_caption(model)), pad="10px 40px 0 40px"),
     ]
     return "".join(parts)
@@ -161,9 +182,16 @@ def chart_block(model) -> str:
 def _chart_caption(model) -> str:
     """Says what each mark is and what the columns do not add up to."""
     marks_end = model["charts"]["search"]["marks_end"]
-    line = ("Columns: people a day, over 30 days. Someone who returns on another "
-            "day is counted on each, so the columns do not add up to the 7-day "
-            "figures above, which count each person once.")
+    charts = model["charts"]
+    partial = charts.get("partial")
+    line = (f"Columns: people a day, over {len(charts['days'])} days. Someone who "
+            "returns on another day is counted on each, so the columns do not add "
+            "up to the 7-day figures above, which count each person once.")
+    if partial and partial == charts["days"][-1]:
+        line += (f" The last column, {_day_label(partial)}, is grey because that "
+                 "day is still being counted: it is short by the hours it has not "
+                 "had yet, it is left out of the scale, and every figure and "
+                 "verdict above it uses complete days only.")
     if marks_end:
         gsc = model["gsc"]
         totals = ""
