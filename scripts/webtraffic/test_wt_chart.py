@@ -10,20 +10,25 @@ class Geometry(unittest.TestCase):
     def test_every_column_sums_to_the_plot_height(self):
         # If it does not, one column is taller than the others and the whole
         # chart reads as a different shape than the data.
-        for value in (0, 1, 37, 500, 1000):
-            for mark in (None, 0, 1, 900, 1000):
-                segments = K.column(value, mark, 1000, 1000)
-                self.assertEqual(sum(n for _, n in segments), K.HEIGHT,
-                                 f"value={value} mark={mark}")
+        for band in (0, K.BAND):
+            for value in (0, 1, 37, 500, 1000):
+                for mark in (None, 0, 1, 900, 1000):
+                    segments = K.column(value, mark, 1000, 1000, band)
+                    self.assertEqual(sum(n for _, n in segments), K.HEIGHT + band,
+                                     f"value={value} mark={mark} band={band}")
 
-    def test_a_mark_is_cut_out_of_the_column_not_stacked_on_it(self):
-        # Stacking would add the mark's pixels to the bar and overstate the day.
-        plain = K.column(1000, None, 1000, 1000)
-        marked = K.column(1000, 500, 1000, 1000)
-        self.assertEqual(sum(n for k, n in plain if k == "bar"), K.HEIGHT)
-        self.assertEqual(sum(n for _, n in marked), K.HEIGHT)
-        self.assertEqual(sum(n for k, n in marked if k == "mark"), K.MARK)
-        self.assertLess(sum(n for k, n in marked if k == "bar"), K.HEIGHT)
+    def test_a_mark_never_touches_the_bar_below_it(self):
+        # Drawn over the bars the marks were unreadable: the two colours have
+        # almost the same lightness. On live data 22 of 29 fell inside a bar.
+        for mark in (0, 1, 500, 1000):
+            segments = K.column(1000, mark, 1000, 1000, K.BAND)   # a full-height bar
+            kinds = [k for k, _ in segments]
+            self.assertIn("mark", kinds)
+            self.assertEqual(sum(n for k, n in segments if k == "mark"), K.MARK)
+            self.assertLess(kinds.index("mark"), kinds.index("bar"),
+                            "the mark is below the top of the bar")
+            self.assertEqual(sum(n for k, n in segments if k == "bar"), K.HEIGHT,
+                             "the bar lost pixels to the mark")
 
     def test_a_zero_day_draws_nothing_but_a_small_day_still_shows(self):
         self.assertEqual(K.bar_height(0, 1000), 0)
@@ -33,11 +38,12 @@ class Geometry(unittest.TestCase):
     def test_an_all_zero_series_does_not_divide_by_zero(self):
         self.assertEqual(K.scale([0, 0, None]), 1)
         self.assertEqual(K.column(0, None, K.scale([0]), 1), [("gap", K.HEIGHT)])
+        self.assertEqual(K.column(0, None, 1, 1, K.BAND), [("gap", K.HEIGHT + K.BAND)])
 
     def test_a_mark_at_either_extreme_stays_inside_the_chart(self):
-        self.assertEqual(K.mark_offset(1000, 1000), 0)
-        self.assertEqual(K.mark_offset(0, 1000), K.HEIGHT - K.MARK)
-        self.assertIsNone(K.mark_offset(None, 1000))
+        self.assertEqual(K.mark_offset(1000, 1000, K.BAND), 0)
+        self.assertEqual(K.mark_offset(0, 1000, K.BAND), K.BAND - K.MARK)
+        self.assertIsNone(K.mark_offset(None, 1000, K.BAND))
 
     def test_the_window_is_built_from_dates_not_from_the_rows_returned(self):
         days = K.window(date(2026, 12, 13))

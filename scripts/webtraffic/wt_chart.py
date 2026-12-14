@@ -14,7 +14,8 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-HEIGHT = 96          # px, the plot area of one chart
+HEIGHT = 96          # px, the plot area of the columns
+BAND = 26            # px, the strip above them where the marks live
 MARK = 3             # px, the height of one Search Console mark
 MIN_BAR = 2          # px, so a small non-zero day is still visible
 DAYS = 30
@@ -47,36 +48,53 @@ def bar_height(value, top: int) -> int:
     return max(MIN_BAR, min(HEIGHT, round(HEIGHT * value / top)))
 
 
-def mark_offset(value, top: int) -> int:
-    """Pixels from the top of the plot area to the top of a mark.
+def mark_offset(value, top: int, band: int = HEIGHT):
+    """Pixels from the top of the mark strip to the top of one mark.
 
-    Clamped so a mark at the very top or bottom stays inside the chart instead
-    of adding to its height, which would bend the columns' scale.
+    Clamped so a mark at either extreme stays inside the strip instead of
+    adding to its height, which would bend the columns below it.
     """
     if value is None:
         return None
-    y = HEIGHT - round(HEIGHT * value / top)
-    return max(0, min(HEIGHT - MARK, y))
+    y = band - round(band * value / top)
+    return max(0, min(band - MARK, y))
 
 
-def column(value, mark, bar_top: int, mark_top: int) -> list[tuple[str, int]]:
-    """One column, top to bottom, as (kind, pixels) segments that sum to HEIGHT.
+def _run(pixels: int, kind: str, segments: list):
+    """Append `pixels` of one kind, merging into the previous run of the same kind."""
+    if pixels <= 0:
+        return
+    if segments and segments[-1][0] == kind:
+        segments[-1] = (kind, segments[-1][1] + pixels)
+    else:
+        segments.append((kind, pixels))
 
-    kinds: 'gap' empty, 'mark' the Search Console mark, 'bar' the fill. The
-    mark is cut out of whatever it crosses rather than stacked on top of it,
-    so a mark can never make a column look taller than its value.
+
+def column(value, mark, bar_top: int, mark_top: int,
+           band: int = 0) -> list[tuple[str, int]]:
+    """One column, top to bottom, as (kind, pixels) segments.
+
+    kinds: 'gap' empty, 'mark' the Search Console mark, 'bar' the fill. They sum
+    to band + HEIGHT.
+
+    The marks sit in their own strip above the columns rather than over them.
+    Drawn on top of the bars they were unreadable: the two colours have almost
+    the same lightness, so a mark inside a bar neither showed nor stayed out of
+    the way, and on live MarineRadar data 22 of 29 marks landed inside one.
     """
-    bar = bar_height(value, bar_top)
-    offset = mark_offset(mark, mark_top)
-    segments = []
-    for y in range(HEIGHT):
-        kind = ("mark" if offset is not None and offset <= y < offset + MARK
-                else "bar" if y >= HEIGHT - bar else "gap")
-        if segments and segments[-1][0] == kind:
-            segments[-1] = (kind, segments[-1][1] + 1)
+    segments: list[tuple[str, int]] = []
+    if band:
+        offset = mark_offset(mark, mark_top, band)
+        if offset is None:
+            _run(band, "gap", segments)
         else:
-            segments.append((kind, 1))
-    return [(k, n) for k, n in segments if n > 0]
+            _run(offset, "gap", segments)
+            _run(MARK, "mark", segments)
+            _run(band - offset - MARK, "gap", segments)
+    bar = bar_height(value, bar_top)
+    _run(HEIGHT - bar, "gap", segments)
+    _run(bar, "bar", segments)
+    return segments
 
 
 def series(days, rows: dict, key: str) -> list:

@@ -92,9 +92,18 @@ class Structure(unittest.TestCase):
         self.assertEqual(self.html.count('valign="bottom"'), K.DAYS * 2)
 
     def test_every_column_is_exactly_the_plot_height(self):
+        # The marked chart carries the mark strip; the plain one does not.
         blocks = re.findall(r'valign="bottom".*?</table></td>', self.html, re.S)
         sums = {sum(int(h) for h in re.findall(r'height="(\d+)"', b)) for b in blocks}
-        self.assertEqual(sums, {K.HEIGHT})
+        self.assertEqual(sums, {K.HEIGHT, K.HEIGHT + K.BAND})
+
+    def test_no_mark_is_drawn_over_a_bar(self):
+        for block in re.findall(r'valign="bottom".*?</table></td>', self.html, re.S):
+            colours = re.findall(r'bgcolor="(#[0-9a-fA-F]{6})"', block)
+            if R.MARK not in colours:
+                continue
+            self.assertLess(colours.index(R.MARK), colours.index(R.BAR),
+                            "a green mark is sitting inside a blue bar")
 
     def test_no_colour_slot_holds_anything_but_a_colour(self):
         # The stat cards once rendered `color:7-13 Dec · +4.4% w/w;`, which every

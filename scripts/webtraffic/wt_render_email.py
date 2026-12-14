@@ -97,8 +97,9 @@ def _column(segments) -> str:
 
 def chart(series, days, label_left: str, label_right: str) -> str:
     """One chart: a scale line, thirty columns, then the first and last date."""
+    band = K.BAND if series["marks_end"] else 0
     columns = "".join(
-        _column(K.column(value, mark, series["top"], series["marks_top"]))
+        _column(K.column(value, mark, series["top"], series["marks_top"], band))
         for value, mark in zip(series["values"], series["marks"]))
     top = (f'<p style="margin:0 0 4px 0; Margin:0 0 4px 0; font-family:{E.FONT_BODY}; '
            f'font-size:11px; color:#777777;" class="bar-label-dm">'
