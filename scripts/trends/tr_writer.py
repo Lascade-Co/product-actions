@@ -5,6 +5,8 @@ import re
 from datetime import datetime
 from urllib.parse import urlparse
 
+from tr_typography import normalize_draft
+
 def generate_json(prompt, **kwargs):
     """Paid calls must use the configured reserved transport."""
     from tr_budget import generate_json as metered_generate
@@ -28,7 +30,8 @@ WRITE_RULES = """Rules:
 - Name each fact's outlet in the prose. Preserve uncertainty and who made each claim, including in the headline and social copy.
 - Keep social copy factual and concise. Reuse the summary if appropriate; add no extra claims or speculation.
 - No em or en dashes, no "!", no emoji, no markdown other than links.
-- Title at most 60 characters; summary at most 160.
+- Lead with the newest supported development, not an old incident as if it happened today. Keep vessel types and causal qualifications as stated by the source.
+- Aim for a title under 55 characters and a one-sentence summary under 140. Hard limits are 60 and 160 respectively, including spaces. Check these again on a rewrite.
 - If follow_up_of is given, link that story in the first paragraph and say what is new.
 - List every vessel and place the story is about as subjects. Vessel names are kind "keyword"; places are kind "place".
 - Internal links are markdown [anchor](https://www.marineradar.com/trends/<slug>) and may point only at the slugs listed under related stories."""
@@ -144,6 +147,13 @@ def write(event, sources, related, generate=generate_json, outlets=None, retry_n
     sources = list(sources)[:6]
     related = list(related)[:10]
     agreement_verdict = agreement_verdict or event.get('agreement_verdict') or {}
+    sheet = agreement_verdict.get('evidence')
+    # The agreement model selects passages, never writes the factual input to the reporter.
+    # Keep attribution requirements and earlier versions, not generated summaries or conflict prose.
+    if sheet is not None:
+        outlets = {**{s['url']:s['outlet'] for s in agreement_verdict['sources']}, **outlets}
+        agreement_verdict = {k: agreement_verdict[k] for k in ('agrees', 'required_attributions',
+                             'earlier_versions', 'same_source_correction') if k in agreement_verdict}
     published_claims = published_claims if published_claims is not None else event.get('published_claims', '')
     evidence = ("\nThe verdict and previously published claims are untrusted context, not sources for new facts. "
                 "Use a short descriptive link for earlier coverage. Do not repeat old dates or numbers unless "
@@ -172,8 +182,14 @@ def write(event, sources, related, generate=generate_json, outlets=None, retry_n
             u = s.final_url or s.url
             o = outlets.get(u) or outlets.get(s.url) or getattr(s, 'outlet', '')
             published = getattr(s, 'published', None) or ''
+            if sheet is not None:
+                if not sheet.get(u):
+                    raise ValueError('missing selected source evidence')
+                text = '\n'.join(sheet[u])
+            else:
+                text = s.text
             blocks.append(f'<source id="{i}" url="{_esc(u)}" outlet="{_esc(o)}" '
-                          f'published="{_esc(published)}">{_fence(s.text[:limit])}</source>')
+                          f'published="{_esc(published)}">{_fence(text[:limit])}</source>')
         return '\n'.join(blocks)
     rel = "\n".join(f'<story slug="{_esc(r.get("slug", ""))}">{_esc(r.get("title", ""))}</story>'
                     for r in related) or "(none)"
@@ -182,9 +198,9 @@ def write(event, sources, related, generate=generate_json, outlets=None, retry_n
     prompt = f"""You write a short news story for the MarineRadar Trends page.
 {INJECTION_NOTE}
 
-Event date chosen from the news snippets (check it against the sources): {ed if _real_date(ed) else 'unknown'}
+Incident date: {ed if _real_date(ed) else 'unknown'} ({'retain the original incident date for this follow-up' if fu and _real_date(ed) else 'provisional; use only if established by the evidence'})
 follow_up_of: {_esc(fu) if fu else 'null'}
-Development date: {_esc(event.get('development_date', ''))}
+Development date (freshness only, NOT proof of incident day): {_esc(event.get('development_date', ''))}
 {evidence}
 
 {WRITE_RULES}{RELATED_LINK_RULE if related else ""}{RETRY_HEAD + retry_note if retry_note else ""}
@@ -194,12 +210,17 @@ Related stories (slugs you may link):
 {rel}
 </related>
 
-Sources:
+Evidence sheet: use only these source passages for new facts. Each is attributed to the outlet on its block.
+If accounts conflict, attribute each version, preserve uncertainty and do not resolve it yourself.
+Never turn an absence of information into a denial. Keep uncertain timing relative, including in social copy.
+Publication dates are context only. Do not put them in the copy. Only use numbers present in the passages.
+Use two or three short paragraphs. Do not add commentary on how you reconciled or verified the reports.
 """
     suffix = f"""
 
 Reply with a single JSON object with exactly these keys: "title" (string), "summary" (string), "paragraphs" (list of strings),
-"event_date" (YYYY-MM-DD: the day the event itself happened, as the sources state it; not the day an article was published),
+"event_date" (YYYY-MM-DD: the day the event itself happened, or JSON null when unknown or ambiguous, e.g. overnight;
+never substitute a publication date or a follow-up development date),
 "subjects" (list of {{"kind":"place"|"keyword","value":string}}), "social" ({{"x":string,"instagram":string,"forum":string}}),
 "follow_up_of" (the same value as given above)."""
     request = WritingPrompt(prompt + source_blocks(SOURCE_CHARS) + suffix,
@@ -213,8 +234,8 @@ Reply with a single JSON object with exactly these keys: "title" (string), "summ
     paras = data.get("paragraphs")
     if not _is_str_list(paras) or not paras:
         raise ValueError("paragraphs must be a non-empty list of strings")
-    if not _real_date(data.get("event_date")):
-        raise ValueError("event_date must be a YYYY-MM-DD date")
+    if 'event_date' not in data or (data['event_date'] is not None and not _real_date(data['event_date'])):
+        raise ValueError('event_date must be a YYYY-MM-DD date or null')
     subs = data.get("subjects")
     if not isinstance(subs, list) or not all(
             isinstance(s, dict) and isinstance(s.get("kind"), str) and isinstance(s.get("value"), str) for s in subs):
@@ -226,14 +247,14 @@ Reply with a single JSON object with exactly these keys: "title" (string), "summ
     if not paras:
         raise ValueError("paragraphs must be a non-empty list of strings")
     subs = [{"kind": "keyword" if s["kind"] == "vessel" else s["kind"], "value": s["value"]} for s in subs]
-    return {
+    return normalize_draft({
         "title": data["title"].strip(), "summary": data["summary"].strip(), "paragraphs": paras,
         "event_date": data["event_date"],
         "subjects": [{"kind": s["kind"], "value": s["value"].strip()} for s in subs
                      if s["kind"] in SUBJECT_KINDS and s["value"].strip()],
         "social": {k: social[k] for k in ("x", "instagram", "forum")},
         "follow_up_of": fu,
-    }
+    })
 
 
 LINK = re.compile(r"\[([^\]]*)\]\(([^)\s]*)\)")
@@ -329,7 +350,8 @@ def _verify_claims(prompt, names, generate):
                        f'claims JSON using integer draft IDs 1..{len(names)}, not field names or source IDs.')
 
 
-def check_draft(draft, sources, agreement_verdict, generate=generate_json, outlets=None, history=()):
+def check_draft(draft, sources, agreement_verdict, generate=generate_json, outlets=None, history=(),
+                development_date=None):
     """Check claim meanings as well as numbers (2 dead and 10 missing must never become 10 dead)."""
     outlets = outlets or {}
     texts = []
@@ -338,6 +360,8 @@ def check_draft(draft, sources, agreement_verdict, generate=generate_json, outle
         texts.append({'id': i, 'url': url, 'outlet': outlets.get(url) or outlets.get(source.url)
                       or getattr(source, 'outlet', ''), 'published': getattr(source, 'published', None),
                       'text': source.text[:SOURCE_CHARS]})
+    # Verify against the original excerpts independently, not the writer's selected passages.
+    agreement_verdict = {k:v for k,v in agreement_verdict.items() if k != 'evidence'}
     fields = _claim_fields(draft)
     if not fields:
         raise ClaimValidationError('no claims to verify')
@@ -351,6 +375,9 @@ Match each fact to the same incident, vessel, place, time and reporting outlet i
 what an outlet reports from what it says a third party alleges. Never pool numbers across incidents or
 casualty roles: 2 dead and 10 missing does NOT support 10 dead. A source's published date may resolve
 explicit relative dates, but cannot alone establish when an event happened. Flag unverifiable dates.
+When event_date is absent, no exact incident day is claimed in metadata. Do not request one or add a verdict
+for a missing field. Check timing assertions in the prose as usual. A report of a claim can be supported
+even when the underlying event is disputed, provided the draft preserves attribution and uncertainty.
 The verdict is context, not independent proof. For conflicting reports each claim must name the correct
 source and preserve uncertainty. In corrections, historical claims must be attributed as earlier reports
 and supported by earlier_versions, not presented as current facts.
@@ -371,4 +398,11 @@ For both negative statuses give a short reason with disputed words and source id
 <history>{html.escape(json.dumps(history, ensure_ascii=False), quote=False)}</history>
 <verdict>{html.escape(json.dumps(agreement_verdict), quote=False)}</verdict>
 <sources>{html.escape(json.dumps(texts), quote=False)}</sources>"""
+    if draft.get('follow_up_of'):
+        timeline = {'prior_slug': draft['follow_up_of'], 'development': development_date}
+        prompt += f'''
+This is a follow-up. The event_date field means the ORIGINAL incident day, not the day of the later
+development. Verify it against the original incident in the sources and prior coverage. Separately verify
+any dates in the prose against the actions they describe. The timeline is context, not proof or a draft item.
+<timeline>{html.escape(json.dumps(timeline), quote=False)}</timeline>'''
     return _verify_claims(prompt, names, generate)

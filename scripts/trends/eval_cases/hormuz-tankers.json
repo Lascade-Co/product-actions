@@ -1,0 +1,23 @@
+{
+  "id": "hormuz-tankers",
+  "description": "Synthetic reconstruction for hold/manual review: overnight is ambiguous, tanker counts conflict and neither report identifies a ship. Do not infer an exact incident date or a settled total.",
+  "now": "2026-12-13T03:00:00Z",
+  "sources": [
+    {
+      "url": "https://example.org/shipping/hormuz-overnight",
+      "outlet": "Quay Ledger",
+      "title": "Two tankers reportedly stranded overnight in Strait of Hormuz",
+      "published": "2026-12-13",
+      "text": "A pilot described two outbound tankers losing propulsion overnight in the Strait of Hormuz. The pilot said both vessels stopped in the outbound lane and other traffic slowed. The account did not include vessel names, a time zone or a date for the stoppage. It is unclear whether either tanker needed assistance."
+    },
+    {
+      "url": "https://example.net/reports/hormuz-delay",
+      "outlet": "Sounding Post",
+      "title": "Agent counts just one disabled tanker in Hormuz overnight delay",
+      "published": "2026-12-13",
+      "text": "Only one outbound tanker lost power overnight in the Strait of Hormuz, according to a shipping agent who monitored the slowdown. The agent said a second tanker stopped voluntarily to give the disabled ship room. The agent supplied no names, incident number or precise time and could not say when normal traffic resumed."
+    }
+  ],
+  "index": [],
+  "expected": {"count": null}
+}

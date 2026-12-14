@@ -153,11 +153,11 @@ EVENT_B = {"lead_ids": [3, 4], "event_date": "2026-12-03", "follow_up_of": None,
 
 @pytest.fixture
 def world(monkeypatch, tmp_path):
+    from copy import deepcopy
     state = {"leads": LEADS, "failed": [], "sent": [], "cards": []}
 
     def fake_find_news(session, topics, now, keys):
         assert topics and keys == {"gemini": ENV["GEMINI_API_KEY"], "scrapecreators": ENV["SCRAPECREATORS_API_KEY"]}
-        from copy import deepcopy
         return deepcopy(state["leads"]), list(state["failed"])
 
     def fake_check_url(session, url, *, source):
@@ -196,15 +196,18 @@ def world(monkeypatch, tmp_path):
                     event.setdefault('title', event.get('why','event'))
                 return result
             if task == 'agreement':
+                state.setdefault('agreement_prompts', []).append(prompt)
                 if state.get('agreement_errors'):
                     raise state['agreement_errors'].pop(0)
-                if state.get('verdict'):
-                    return state['verdict']
                 block = re.search(r'<sources>(.*?)</sources>', prompt, re.S).group(1)
                 rows = json.loads(html.unescape(block))
-                return {'agrees':True,'new_facts':True, 'sources':[
+                result = deepcopy(state.get('verdict') or {'agrees':True,'new_facts':True, 'sources':[
                     {'url':r['url'],'outlet':r.get('outlet') or r['url'].split('/')[2],
-                     'origin':r['url'].split('/')[2]} for r in rows]}
+                     'origin':r['url'].split('/')[2]} for r in rows]})
+                for position, entry in enumerate(result['sources']):
+                    row = next((r for r in rows if r['url'] == entry.get('url')), rows[position])
+                    entry.setdefault('evidence', list(range(1, min(8, len(row['passages'])) + 1)))
+                return result
             if task == 'draft':
                 from tr_testkit import claim_response
                 state.setdefault('check_prompts', []).append(prompt)

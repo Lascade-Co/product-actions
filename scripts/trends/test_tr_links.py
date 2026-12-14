@@ -67,6 +67,39 @@ def test_news_body_keeps_headline_and_inline_link_without_menus():
     assert not any(word in result.text for word in ("Türkçe", "Economy", "Privacy"))
 
 
+def test_body_layout_classes_do_not_remove_article_or_keep_sidebar():
+    for layout in ("no-sidebar", "has-sidebar", "footer-on-bottom"):
+        html = (f'<body class="single {layout}"><p>{BODY}</p>'
+                '<div class="sidebar">More stories</div></body>')
+        result = check({"news.example.com": Resp(200, text=html)})
+        assert result.ok and result.text == BODY.strip(), layout
+
+
+def test_large_inline_styles_before_entry_content_and_bounded_parse():
+    for size, expected in ((650_000, True), (1_100_000, False)):
+        html = (f'<head><style>{"x" * size}</style></head><body><article>Other news</article>'
+                f'<main><article><div class="entry-content"><p>{BODY}</p></div></article></main></body>')
+        result = check({"news.example.com": Resp(200, text=html)})
+        assert result.ok is expected
+        assert result.text == (BODY.strip() if expected else "")
+
+
+def test_related_posts_do_not_supply_evidence_inside_entry_content():
+    page = ('<main><div class="entry-content"><p>' + BODY + '</p>'
+            '<div><h3>Related Articles</h3><p>Accident elsewhere killed two people.</p></div></div></main>')
+    result = check({'news.example.com':Resp(200, text=page)})
+    assert result.ok and result.text == BODY.strip()
+
+
+def test_main_body_paragraphs_not_nested_menus_supply_evidence():
+    html = ('<main><div class="body"><div><p>Markets Shipping Jobs ' + 'News ' * 30 + '</p></div>'
+            '<p>{prose}</p></div></main>')
+    for prose in (BODY, '<a href="/story">Read more stories</a>'):
+        result = check({"news.example.com": Resp(200, text=html.format(prose=prose))})
+        assert result.ok is (prose == BODY)
+        assert result.text == (BODY.strip() if prose == BODY else "")
+
+
 def test_brief_official_alert_is_evidence_without_padding():
     alert = "Port closed to inbound traffic at 0600 UTC due to fog. Vessels must wait offshore."
     html = f'<main class="lang-en"><h1>Harbour notice 12</h1><p>{alert}</p></main>'
