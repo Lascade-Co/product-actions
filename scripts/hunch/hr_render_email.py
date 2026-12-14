@@ -5,6 +5,8 @@ from html import escape
 from pathlib import Path
 from string import Template
 
+from hr_model import format_rate
+
 
 FONT = "'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif"
 HEADING_FONT = "'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif"
@@ -14,7 +16,7 @@ RATE_COLOURS = {
 }
 TABLE = '<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%"'
 TEMPLATE = Template(Path(__file__).with_name("hr_email_template.html").read_text())
-STREAK_LABEL = "On a streak (seen on Android)"
+STREAK_LABEL = "On a streak (seen in the app)"
 
 PASS_LINES = (
     "Good / worth continuing: next day 30% / 15%; week 12% / 6%; "
@@ -24,16 +26,18 @@ PASS_LINES = (
 DEFINITIONS = (
     "Returns mean playing again exactly that many days later, for the latest week of players "
     "whose day has passed. Days are UTC days. "
-    "Counts the Android app only; the web game is not included. "
-    "Streaks are the number the game reports, recorded on an Android round. "
+    "Counts the app only; the web game is not included. "
+    "Streaks are the number the game reports, recorded on a round played in the app. "
     "App return rates stay provisional until the December install source is known."
 )
 
 
 def _number(value):
-    """At most one decimal, without a trailing zero or a rounded negative zero."""
+    """Keep one significant digit if a small change would round to zero."""
     rounded = round(value, 1)
-    return f"{rounded if rounded else 0:.1f}".rstrip("0").rstrip(".")
+    if not rounded:
+        return f"{value:.1g}"
+    return f"{rounded:.1f}".rstrip("0").rstrip(".")
 
 
 def _change(value, *, points=False):
@@ -78,16 +82,23 @@ def _heading(text):
 def _yesterday_lines(yesterday):
     """The same four lines drive both representations of the email."""
     value = lambda key: yesterday[key]["value"]
-    change = lambda key: _change(yesterday[key]["change"])
-    longest_change = change("longest") + (" days" if yesterday["longest"]["change"] else "")
+
+    def comparison(key):
+        change = yesterday[key]["change"]
+        return f"{_change(change)} vs last week" if change is not None else None
+
+    streak_note = None
+    if yesterday["longest"]["change"] is not None:
+        change = lambda key: _change(yesterday[key]["change"])
+        longest_change = change("longest") + (" days" if yesterday["longest"]["change"] else "")
+        streak_note = (f'2+ days {change("streak2")}, 7+ days {change("streak7")}, '
+                       f'longest {longest_change} vs last week')
     return [
-        ("Players", str(value("players")), f'{change("players")} vs last week'),
-        ("New players", str(value("new_players")), f'{change("new_players")} vs last week'),
-        ("Daily puzzle", str(value("daily_players")), f'{change("daily_players")} vs last week'),
+        ("Players", str(value("players")), comparison("players")),
+        ("New players", str(value("new_players")), comparison("new_players")),
+        ("Daily puzzle", str(value("daily_players")), comparison("daily_players")),
         (STREAK_LABEL, f'{value("streak2")} for 2+ days, {value("streak7")} for 7+ days, '
-         f'longest {value("longest")} days',
-         f'2+ days {change("streak2")}, 7+ days {change("streak7")}, '
-         f'longest {longest_change} vs last week'),
+         f'longest {value("longest")} days', streak_note),
     ]
 
 
@@ -102,10 +113,10 @@ def _retention_row(row):
         detail = "no new players that week"
         contents = _span(detail, color=MUTED, size=13, muted=True)
     else:
-        rate = _number(current["rate"] * 100) + "%"
+        rate = format_rate(row)
         colour = RATE_COLOURS[row["band"]]
         details = []
-        if row["change"] is not None and current["n"] and row["previous"]["n"]:
+        if row["change"] is not None:
             details.append(_change(row["change"], points=True) + " vs last week")
         details.append(f'of {current["n"]} players')
         detail = rate + " · " + " · ".join(details)
@@ -138,13 +149,13 @@ def render(model):
     parts.append(_heading("Yesterday"))
     for label, value, note in _yesterday_lines(model["yesterday"]):
         main = _span(label + ": ", weight=600) + _span(value)
-        note_html = _span(note, color=MUTED, size=12, muted=True)
-        if label == STREAK_LABEL:
-            main += "<br />" + note_html
-        else:
-            main += " &nbsp;" + note_html
+        line = f"{label}: {value}"
+        if note:
+            separator = "<br />" if label == STREAK_LABEL else " &nbsp;"
+            main += separator + _span(note, color=MUTED, size=12, muted=True)
+            line += f" · {note}"
         parts.append(_row(_paragraph(main), bottom=3))
-        lines.append(f"{label}: {value} · {note}")
+        lines.append(line)
 
     parts.append(_heading("Coming back"))
     lines.extend(["", "Coming back"])

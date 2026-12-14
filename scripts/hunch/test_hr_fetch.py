@@ -93,9 +93,10 @@ def test_successful_fetch_passes_new_schema_through_without_event_normalization(
     ("days", "WHERE event IN ('hunt_started', 'hunt_completed')"),
     ("streaks", "WHERE event = 'hunt_completed' AND properties.mode = 'daily'"),
 ])
-def test_each_event_scan_is_android_only(query, where):
+def test_each_event_scan_is_app_only(query, where):
     sql = " ".join(fetch.query_sql(REPORT_DATE)[query].split())
     assert f"{where} AND properties.$lib = 'posthog-kmp'" in sql
+    assert "$os" not in sql
 
 
 def test_cohort_query_counts_exact_return_days_from_first_app_play():

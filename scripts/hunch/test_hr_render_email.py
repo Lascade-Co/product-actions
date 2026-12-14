@@ -5,6 +5,7 @@ import re
 
 import pytest
 
+from hr_model import START, build_model
 from hr_render_email import render
 from preview_fixture import REPORT_DATE, preview_inputs
 
@@ -58,7 +59,7 @@ def brief():
     ]
     return {
         "report_date": REPORT_DATE, "last_day": REPORT_DATE - timedelta(days=1),
-        "subject": "TreasureHunch · back next day 20% · 5 new · 5 on a streak (Android)",
+        "subject": "TreasureHunch · back next day 20% · 5 new · 5 on a streak (app)",
         "summary": "New players are down on last week. Check with Rohit whether the ads are running.",
         "yesterday": {"day": REPORT_DATE - timedelta(days=1), **{
             key: {"value": now, "previous": before, "change": now - before}
@@ -71,13 +72,13 @@ def brief():
 
 def test_daily_brief_preserves_each_count_and_its_week_earlier_direction(brief):
     subject, html, text = render(brief)
-    assert subject == "TreasureHunch · back next day 20% · 5 new · 5 on a streak (Android)"
+    assert subject == "TreasureHunch · back next day 20% · 5 new · 5 on a streak (app)"
     assert "TreasureHunch · Fri 11 Dec" in text
     assert "Players: 20 · +4 vs last week" in text
     assert "New players: 5 · -4 vs last week" in text
     assert "from ads" not in html
     assert "Daily puzzle: 8 · same vs last week" in text
-    assert "On a streak (seen on Android): 5 for 2+ days, 2 for 7+ days, longest 13 days" in text
+    assert "On a streak (seen in the app): 5 for 2+ days, 2 for 7+ days, longest 13 days" in text
     comparison = "2+ days -1, 7+ days +1, longest +6 days vs last week"
     assert comparison in text
     assert re.search(r"longest 13 days</span><br /><span[^>]*>" + re.escape(comparison), html)
@@ -113,11 +114,47 @@ def test_open_and_finished_empty_windows_do_not_show_rates_or_comparisons(brief)
     assert "from 19 Dec" in html
 
 
-def test_missing_previous_players_omits_the_change(brief):
-    brief["retention"][0]["previous"] = _window(0, 0, state="empty")
-    brief["retention"][0]["change"] = None
-    _, _, text = render(brief)
-    assert "Back next day: 20% · of 40 players" in text
+def _d1_cohort(days_ago, n, returns):
+    return {"d0": REPORT_DATE - timedelta(days=days_ago), "n": n, "d1": returns,
+            "d7": 0, "d15": 0, "d30": 0}
+
+
+def test_rate_below_stop_line_stays_below_it_in_subject_and_both_bodies():
+    cohorts = [_d1_cohort(9, 100, 15), _d1_cohort(2, 107, 16)]
+    subject, html, text = render(build_model(REPORT_DATE, cohorts=cohorts, days=[], streaks=[]))
+    assert "back next day 14.95%" in subject
+    assert "Back next day: 14.95%" in text
+    assert re.search(r'<span[^>]*color:#c0392b;[^>]*>14\.95%</span>', html)
+    for body in (text, html):
+        assert "-0.05 points vs last week" in body
+        assert "Back next day crossed below the stop line." in body
+
+
+def test_rate_just_below_good_line_keeps_enough_digits():
+    cohort = {**_d1_cohort(8, 100000, 30000), "d7": 11999}
+    _, html, text = render(build_model(REPORT_DATE, cohorts=[cohort], days=[], streaks=[]))
+    assert "Back after a week: 11.999%" in text
+    assert re.search(r'<span[^>]*color:#8a6520;[^>]*>11\.999%</span>', html)
+
+
+@pytest.mark.parametrize("previous", [[], [_d1_cohort(9, 1, 1)]])
+def test_missing_or_small_previous_sample_omits_the_change(previous):
+    cohorts = [*previous, _d1_cohort(2, 100, 30)]
+    _, html, text = render(build_model(REPORT_DATE, cohorts=cohorts, days=[], streaks=[]))
+    assert "Back next day: 30% · of 100 players" in text
+    assert "of 100 players" in html
+    assert "points vs last week" not in html
+
+
+def test_first_report_shows_daily_counts_without_prelaunch_comparisons():
+    days = [{"day": START, "players": 20, "new_players": 20, "daily_players": 8}]
+    model = build_model(START + timedelta(days=1), cohorts=[], days=days, streaks=[])
+    _, html, text = render(model)
+    assert "New players: 20" in text.splitlines()
+    assert "On a streak (seen in the app):" in html
+    for body in (text, html):
+        assert "vs last week" not in body
+        assert "Watch out" not in body
 
 
 def test_unchanged_longest_streak_has_a_readable_comparison(brief):
@@ -169,7 +206,7 @@ def test_email_keeps_outlook_skeleton_and_explains_pass_lines(brief):
     assert "Below the lower line = stop. Grey = fewer than 30 players." in text
     for body in (text, html):
         assert "Other means no ad tag." not in body
-        assert "Counts the Android app only; the web game is not included." in body
-        assert "Streaks are the number the game reports, recorded on an Android round." in body
+        assert "Counts the app only; the web game is not included." in body
+        assert "Streaks are the number the game reports, recorded on a round played in the app." in body
         assert "App return rates stay provisional until the December install source is known." in body
     assert "Days are UTC days." in text

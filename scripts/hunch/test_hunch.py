@@ -113,10 +113,50 @@ def test_small_samples_are_grey_without_hiding_the_result(n, band):
 
 
 def test_comparison_is_same_window_shifted_one_week_and_needs_both_counts():
-    model = build(cohorts=[cohort(days_ago(15), n=20, d1=4), cohort(days_ago(8), n=20, d1=6)])
+    model = build(cohorts=[cohort(days_ago(15), n=30, d1=6), cohort(days_ago(8), n=30, d1=9)])
     assert retention(model)["change"] == pytest.approx(.1)
-    assert retention(model)["band"] == "grey"
+    assert retention(model)["band"] == "good"
     assert retention(build(cohorts=[cohort(days_ago(8), d1=30)]))["change"] is None
+
+
+@pytest.mark.parametrize("old_n,new_n,new_k", [(1, 100, 30), (29, 100, 30), (100, 29, 9)])
+def test_retention_change_requires_thirty_players_in_each_sample(old_n, new_n, new_k):
+    model = build(cohorts=[cohort(days_ago(9), n=old_n, d1=old_n),
+                           cohort(days_ago(2), n=new_n, d1=new_k)])
+    assert retention(model)["change"] is None
+
+
+def test_retention_change_and_crossing_wait_for_a_full_previous_week():
+    cohorts = [cohort(LAUNCH, d1=30), cohort(LAUNCH + timedelta(days=7), d1=10)]
+    early = build(report_date=LAUNCH + timedelta(days=14), cohorts=cohorts)
+    assert retention(early)["change"] is None
+    assert "d1_crossed" not in watch_ids(early)
+    ready = build(report_date=LAUNCH + timedelta(days=15), cohorts=cohorts)
+    assert retention(ready)["change"] == pytest.approx(-.2)
+    assert "d1_crossed" in watch_ids(ready)
+
+
+def test_launch_day_keeps_counts_without_claiming_growth():
+    model = build(report_date=LAUNCH + timedelta(days=1),
+                  days=[day(LAUNCH, players=20, new_players=20, daily_players=8)],
+                  streaks=[streak(LAUNCH, streak2=3, streak7=1, longest=7)])
+    assert model["yesterday"]["new_players"]["value"] == 20
+    for key in ("players", "new_players", "daily_players", "streak2", "streak7", "longest"):
+        assert model["yesterday"][key]["previous"] is None
+        assert model["yesterday"][key]["change"] is None
+    assert not fact_ids(model)
+    assert not watch_ids(model)
+
+
+def test_daily_comparisons_and_average_alerts_start_after_a_full_prior_week():
+    days = [day(LAUNCH, players=20, new_players=20)]
+    early = build(report_date=LAUNCH + timedelta(days=7), days=days)
+    assert early["yesterday"]["new_players"]["change"] is None
+    assert not watch_ids(early)
+    ready = build(report_date=LAUNCH + timedelta(days=8), days=days)
+    assert ready["yesterday"]["new_players"]["change"] == -20
+    assert fact_ids(ready) == {"new_down", "players_down"}
+    assert watch_ids(ready) == ["new_low", "players_low"]
 
 
 def test_yesterday_counts_compare_same_weekday():
@@ -193,12 +233,19 @@ def test_watch_keeps_only_two_with_stop_crossing_first_then_new_players():
     ([cohort(days_ago(2), n=20, d1=3)], "15% (of 20)"), ([cohort(days_ago(2), n=30, d1=2)], "6.7%"), ([], "–")])
 def test_subject_shows_rate_sample_size_new_players_and_streak(cohorts, expected):
     model = build(cohorts=cohorts, days=[day(days_ago(1), new_players=5)], streaks=[streak(days_ago(1), streak2=7)])
-    assert model["subject"] == f"TreasureHunch · back next day {expected} · 5 new · 7 on a streak (Android)"
+    assert model["subject"] == f"TreasureHunch · back next day {expected} · 5 new · 7 on a streak (app)"
+
+
+def test_subject_does_not_round_a_stop_crossing_up_to_the_line():
+    model = build(cohorts=[cohort(days_ago(9), d1=15), cohort(days_ago(2), n=107, d1=16)])
+    assert retention(model)["band"] == "stop"
+    assert "d1_crossed" in watch_ids(model)
+    assert "back next day 14.95% ·" in model["subject"]
 
 
 def test_subject_keeps_manual_test_prefix_and_open_group_dash():
     model = build(report_date=LAUNCH + timedelta(days=1), cohorts=[cohort(LAUNCH, d1=30)], test_number="42")
-    assert model["subject"] == "[Test 42] TreasureHunch · back next day – · 0 new · 0 on a streak (Android)"
+    assert model["subject"] == "[Test 42] TreasureHunch · back next day – · 0 new · 0 on a streak (app)"
 
 
 @pytest.mark.parametrize("metric,k,suffix,sentence,action", [
