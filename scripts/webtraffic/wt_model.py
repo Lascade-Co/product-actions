@@ -20,6 +20,7 @@ days. Window-level visitor counts arrive already de-duplicated per window.
 from __future__ import annotations
 
 from datetime import date, timedelta
+import re
 from statistics import stdev
 
 WINDOW = 7
@@ -203,12 +204,58 @@ def measurement_guard(daily, last_day):
             "range": {"fired": ranged, "detail": range_detail}}
 
 
+# --- paths ----------------------------------------------------------------------
+
+LOCALE = re.compile(r"^[a-z]{2}(-[a-z]{2})?$")
+
+
+def segments(path: str) -> list[str]:
+    """Path segments with any leading locale prefix removed.
+
+    `/ar/vessel/x` and `/vessel/x` are the same kind of page, and those
+    prefixes carry real traffic.
+    """
+    parts = [p for p in (path or "").split("/") if p]
+    if parts and LOCALE.match(parts[0].lower()):
+        parts = parts[1:]
+    return parts
+
+
+def classify(path: str, content_types: dict[str, list[str]]) -> str:
+    """The content type for a landing path, else 'Home' or 'Other'.
+
+    'Other' is always shown rather than dropped, so a new section of the site
+    cannot go missing from the email.
+    """
+    parts = segments(path)
+    if not parts:
+        return "Home"
+    for name, prefixes in (content_types or {}).items():
+        if any(parts[0] == p.strip("/") for p in prefixes):
+            return name
+    return "Other"
+
+
+def is_entity_detail(path: str, roots) -> bool:
+    """True for one ship's or one port's own page, not the listings above it.
+
+    Their traffic tracks real-world interest in that ship or port rather than
+    anything the site did, so a move is not a signal anyone can act on. This is
+    the same exclusion the SEO report has applied to these pages since
+    11 Nov 2026.
+    """
+    parts = segments(path)
+    return len(parts) > 1 and parts[0] in set(roots or ())
+
+
 # --- movers ---------------------------------------------------------------------
 
-def movers(current, previous):
+def movers(current, previous, skip=None):
     """Risers and fallers by landing page, each clearing both floors."""
     rows = []
     for path in set(current) | set(previous):
+        if skip is not None and skip(path):
+            continue
         now, before = int(current.get(path, 0)), int(previous.get(path, 0))
         delta = now - before
         change = _change(now, before)
@@ -394,10 +441,14 @@ def build_model(report_date, *, site, facts, test_number=None):
         "headline": headline, "organic": organic, "guard": guard,
         "channels": breakdown(facts["channels"]["current"], facts["channels"]["previous"],
                               order=CHANNEL_ORDER),
-        "content": breakdown((facts.get("content") or {}).get("current") or {},
-                             (facts.get("content") or {}).get("previous") or {}),
+        # Only for a site whose page types the registry names. Without them the
+        # split collapses to Home against Other, which tells nobody anything.
+        "content": (breakdown((facts.get("content") or {}).get("current") or {},
+                              (facts.get("content") or {}).get("previous") or {})
+                    if site.get("content_types") else []),
         "movers": movers((facts.get("movers") or {}).get("current") or {},
-                         (facts.get("movers") or {}).get("previous") or {}),
+                         (facts.get("movers") or {}).get("previous") or {},
+                         skip=lambda p: is_entity_detail(p, site.get("entity_roots"))),
         "gsc": _gsc(facts.get("gsc")),
     }
     model["statements"] = approved_statements(model)

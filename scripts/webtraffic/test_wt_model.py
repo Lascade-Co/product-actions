@@ -229,3 +229,75 @@ class Subject(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Paths(unittest.TestCase):
+    TYPES = {"Vessels": ["vessel", "vessels"], "Ports": ["port"], "Hub": ["hub"]}
+    ROOTS = ["vessel", "vessels", "port"]
+
+    def test_locale_prefix_is_stripped(self):
+        self.assertEqual(M.segments("/ar/vessel/x"), ["vessel", "x"])
+        self.assertEqual(M.segments("/vessel/x"), ["vessel", "x"])
+        self.assertEqual(M.segments("/pt-br/port/lisbon"), ["port", "lisbon"])
+
+    def test_a_two_letter_section_that_is_not_a_locale_survives(self):
+        # Guard against eating a real section that happens to be two letters.
+        self.assertEqual(M.segments("/hub/ais")[0], "hub")
+
+    def test_classify_names_the_type_or_says_other(self):
+        self.assertEqual(M.classify("/vessel/mmsi-1/x", self.TYPES), "Vessels")
+        self.assertEqual(M.classify("/tr/hub", self.TYPES), "Hub")
+        self.assertEqual(M.classify("/", self.TYPES), "Home")
+        self.assertEqual(M.classify("/brand-new-section/x", self.TYPES), "Other")
+
+    def test_entity_detail_is_one_ships_page_not_the_listing(self):
+        self.assertTrue(M.is_entity_detail("/vessel/mmsi-636016321/tyndall", self.ROOTS))
+        self.assertTrue(M.is_entity_detail("/ar/port/rotterdam", self.ROOTS))
+        self.assertFalse(M.is_entity_detail("/vessel", self.ROOTS))          # the listing
+        self.assertFalse(M.is_entity_detail("/vessel-directory", self.ROOTS))
+        self.assertFalse(M.is_entity_detail("/hub/ais", self.ROOTS))
+        self.assertFalse(M.is_entity_detail("/vessel/x", []))                # no roots configured
+
+    def test_movers_can_skip_entity_detail_pages(self):
+        current = {"/vessel/mmsi-1/a": 10, "/container-tracking": 200}
+        previous = {"/vessel/mmsi-1/a": 200, "/container-tracking": 10}
+        skip = lambda p: M.is_entity_detail(p, self.ROOTS)
+        plain = M.movers(current, previous)
+        filtered = M.movers(current, previous, skip=skip)
+        self.assertEqual(len(plain["fallers"]), 1)
+        self.assertEqual(filtered["fallers"], [])
+        self.assertEqual([r["path"] for r in filtered["risers"]], ["/container-tracking"])
+
+
+class ContentSection(unittest.TestCase):
+    """A site with no declared page types gets no page-type section at all."""
+
+    FACTS = {
+        "daily": [day(date(2026, 6, 8) + timedelta(days=i), visitors=100,
+                      sessions=110, pageviews=250) for i in range(14)],
+        "windows": {"visitors": {"current": 700, "previous": 690},
+                    "organic_visitors": {"current": 400, "previous": 390}},
+        "weekly_organic_changes": [0.01] * 8,
+        "channels": {"current": {"Organic Search": {"visitors": 400}}, "previous": {}},
+        "content": {"current": {"Home": {"visitors": 300}, "Other": {"visitors": 200}},
+                    "previous": {}},
+        "movers": {"current": {}, "previous": {}},
+        "gsc": None,
+    }
+
+    def build(self, site):
+        return M.build_model(date(2026, 6, 22), site=site, facts=self.FACTS)
+
+    def test_absent_when_the_registry_names_no_types(self):
+        model = self.build({"key": "travel", "name": "T", "host": "t.com"})
+        self.assertEqual(model["content"], [])
+
+    def test_present_when_it_does(self):
+        model = self.build({"key": "marine", "name": "M", "host": "m.com",
+                            "content_types": {"Vessels": ["vessel"]}})
+        self.assertTrue(model["content"])
+
+    def test_a_missing_search_console_is_disclosed_not_hidden(self):
+        model = self.build({"key": "travel", "name": "T", "host": "t.com"})
+        self.assertEqual(model["gsc"]["state"], "missing")
+        self.assertIn("gsc_missing", [s["id"] for s in model["statements"]])
