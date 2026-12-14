@@ -76,7 +76,7 @@ def headline_stats(model) -> list[tuple]:
 
 BAR = E.BLUE          # 3.7:1 on the light track, 4.1:1 on the dark one
 MARK = E.GREEN
-TRACK = "#eceae8"
+TRACK = E.BG         # the page colour: empty space should read as empty
 
 
 def _segment(kind: str, pixels: int) -> str:
@@ -161,9 +161,9 @@ def chart_block(model) -> str:
 def _chart_caption(model) -> str:
     """Says what each mark is and what the columns do not add up to."""
     marks_end = model["charts"]["search"]["marks_end"]
-    line = ("Columns: people per day, one column a day, over 30 days. A person who "
-            "comes back on another day is counted on each of them, so the columns "
-            "do not add up to the 7-day figures above, which count each person once.")
+    line = ("Columns: people a day, over 30 days. Someone who returns on another "
+            "day is counted on each, so the columns do not add up to the 7-day "
+            "figures above, which count each person once.")
     if marks_end:
         gsc = model["gsc"]
         totals = ""
@@ -171,13 +171,12 @@ def _chart_caption(model) -> str:
             totals = (f', {gsc["impressions"]["now"]:,.0f} in the 7 days to '
                       f'{_day_label(gsc["end"])} against '
                       f'{gsc["impressions"]["before"]:,.0f} the 7 days before')
-        line += (f" Green marks: how often the site's pages were listed in Google"
-                 f"{totals}. They stop at {_day_label(marks_end)}, because Google "
-                 "finalises a few days late — that is the lag, not a fall. Google "
-                 "counts its days in Pacific time and covers the whole domain, "
-                 "while the columns are UTC days on this host and count every "
-                 "search engine, so the two are near neighbours, not the same "
-                 "measurement.")
+        line += (f" Green marks: how often the pages were listed in Google{totals}. "
+                 f"They stop at {_day_label(marks_end)} because Google finalises "
+                 "late — that is the lag, not a fall. Google counts Pacific days "
+                 "across the whole domain and the columns count UTC days on this "
+                 "host across every search engine, so the two are near "
+                 "neighbours, not one measurement.")
     return line
 
 
