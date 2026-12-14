@@ -147,6 +147,43 @@ jobs:
           # today here at 05:01 and send a different report than it gated.
           REPORT_DATE: ${{ needs.gate2.outputs.report_date || needs.gate.outputs.report_date }}
         run: python3 scripts/webtraffic/wt_workflow.py settings
+      # Search Console credentials come from Infisical, not from GitHub secrets:
+      # one place to rotate them, readable by other runs, and scoped to this
+      # report's own folder so no other workflow's import picks them up. The
+      # machine identity already exists in this environment for ad spend and
+      # trends. If Infisical is unreachable the step is allowed to fail: the
+      # Search Console section then degrades to one line and alerts, which beats
+      # losing the whole email.
+      - name: Import Search Console credentials from Infisical
+        id: infisical
+        continue-on-error: true
+        uses: Infisical/secrets-action@v1.0.16
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: pnl
+          env-slug: prod
+          domain: ${{ secrets.INFISICAL_DOMAIN }}
+          secret-path: /web-traffic
+          export-type: env
+
+      # The Infisical action masks what it imports, but this repository is public
+      # and a credential reaching a log cannot be taken back, so mask them again
+      # here before any later step could print one. Same step trends-pipeline has.
+      - name: Mask imported secrets
+        if: ${{ steps.infisical.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          for name in ("WEBTRAFFIC_GSC_CLIENT_ID", "WEBTRAFFIC_GSC_CLIENT_SECRET",
+                       "WEBTRAFFIC_GSC_REFRESH_TOKEN"):
+              value = os.environ.get(name) or ""
+              for part in {value.strip(), *(p.strip() for p in value.splitlines())}:
+                  if part and "\n" not in part and "\r" not in part:
+                      print("::add-mask::" + part.replace("%", "%25"))
+          PY
+
       - name: Fail on purpose (alert test)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_alert }}
         run: |
@@ -158,9 +195,6 @@ jobs:
         working-directory: scripts/webtraffic
         env:
           WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_API_KEY }}
-          WEBTRAFFIC_GSC_CLIENT_ID: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_ID }}
-          WEBTRAFFIC_GSC_CLIENT_SECRET: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_SECRET }}
-          WEBTRAFFIC_GSC_REFRESH_TOKEN: ${{ secrets.WEBTRAFFIC_GSC_REFRESH_TOKEN }}
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
           REPORT_DATE: ${{ steps.dates.outputs.report_date }}
           WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
@@ -179,9 +213,6 @@ jobs:
         working-directory: scripts/webtraffic
         env:
           WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_API_KEY }}
-          WEBTRAFFIC_GSC_CLIENT_ID: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_ID }}
-          WEBTRAFFIC_GSC_CLIENT_SECRET: ${{ secrets.WEBTRAFFIC_GSC_CLIENT_SECRET }}
-          WEBTRAFFIC_GSC_REFRESH_TOKEN: ${{ secrets.WEBTRAFFIC_GSC_REFRESH_TOKEN }}
           CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
           REPORT_DATE: ${{ steps.dates.outputs.report_date }}
           WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
