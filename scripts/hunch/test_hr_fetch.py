@@ -10,6 +10,8 @@ import requests
 
 import hr_fetch as fetch
 
+REPORT_DATE = dt.date(2026, 11, 18) + dt.timedelta(days=19)
+
 
 class Response:
     def __init__(self, status, body):
@@ -24,7 +26,7 @@ def test_missing_key_fails_with_safe_reason_before_http(monkeypatch, capsys):
     monkeypatch.delenv("POSTHOG_PERSONAL_API_KEY", raising=False)
     monkeypatch.setattr(requests, "post", lambda *a, **k: pytest.fail("unexpected HTTP"))
     with pytest.raises(fetch.FetchError) as exc:
-        fetch.fetch_all(dt.date(2026, 11, 19))
+        fetch.fetch_all(REPORT_DATE)
     assert exc.value.reason == "posthog-key-missing"
     assert str(exc.value) == "posthog-key-missing"
     assert capsys.readouterr() == ("", "")
@@ -32,14 +34,16 @@ def test_missing_key_fails_with_safe_reason_before_http(monkeypatch, capsys):
 
 def test_fetch_emits_utc_queries_and_maps_three_result_sets(monkeypatch, capsys):
     monkeypatch.setenv("POSTHOG_PERSONAL_API_KEY", "synthetic-key")
+    cohort_day = (REPORT_DATE - dt.timedelta(days=18)).isoformat()
+    yesterday = (REPORT_DATE - dt.timedelta(days=1)).isoformat()
     submitted = []
     results = iter([
-        {"columns": ["d0", "n", "d1", "d7", "d15", "d30", "paid"],
-         "results": [["2026-11-01", 40, 6, 2, 1, 0, 15]]},
-        {"columns": ["day", "players", "new_players", "new_paid", "daily_players"],
-         "results": [["2026-11-18", 30, 8, 3, 20]]},
+        {"columns": ["d0", "n", "d1", "d7", "d15", "d30"],
+         "results": [[cohort_day, 40, 6, 2, 1, 0]]},
+        {"columns": ["day", "players", "new_players", "daily_players"],
+         "results": [[yesterday, 30, 8, 20]]},
         {"columns": ["day", "streak2", "streak7", "longest"],
-         "results": [["2026-11-18", 7, 3, 12]]},
+         "results": [[yesterday, 7, 3, 12]]},
     ])
 
     def post(url, *, json, headers, timeout):
@@ -53,19 +57,19 @@ def test_fetch_emits_utc_queries_and_maps_three_result_sets(monkeypatch, capsys)
         return Response(200, next(results))
 
     monkeypatch.setattr(requests, "post", post)
-    actual = fetch.fetch_all(dt.date(2026, 11, 19))
+    actual = fetch.fetch_all(REPORT_DATE)
     assert actual == {
-        "cohorts": [{"d0": "2026-11-01", "n": 40, "d1": 6, "d7": 2,
-                     "d15": 1, "d30": 0, "paid": 15}],
-        "days": [{"day": "2026-11-18", "players": 30, "new_players": 8,
-                  "new_paid": 3, "daily_players": 20}],
-        "streaks": [{"day": "2026-11-18", "streak2": 7, "streak7": 3, "longest": 12}],
+        "cohorts": [{"d0": cohort_day, "n": 40, "d1": 6, "d7": 2,
+                     "d15": 1, "d30": 0}],
+        "days": [{"day": yesterday, "players": 30, "new_players": 8,
+                  "daily_players": 20}],
+        "streaks": [{"day": yesterday, "streak2": 7, "streak7": 3, "longest": 12}],
     }
     assert len(submitted) == 3
     for sql in submitted:
         assert "toDate(toTimeZone(" in sql
         assert "toDate(timestamp, 'UTC')" not in sql
-        assert "timestamp < toDateTime('2026-11-19 00:00:00', 'UTC')" in sql
+        assert f"timestamp < toDateTime('{REPORT_DATE} 00:00:00', 'UTC')" in sql
         assert "LIMIT " in sql
     assert capsys.readouterr() == ("", "")
 
@@ -78,39 +82,50 @@ def test_successful_fetch_passes_new_schema_through_without_event_normalization(
     monkeypatch.setattr(requests, "post", lambda *a, **k: Response(200, {
         "columns": [], "results": [],
     }))
-    assert fetch.fetch_all(dt.date(2026, 11, 19)) == {
+    assert fetch.fetch_all(REPORT_DATE) == {
         "cohorts": [], "days": [], "streaks": [],
     }
 
 
-def test_cohort_query_counts_exact_return_days_and_first_play_ad_source():
-    sql = fetch.query_sql(dt.date(2026, 11, 19))["cohorts"]
-    assert "WHERE event = 'hunt_started'" in sql
-    assert "timestamp >= toDateTime('2026-10-31 00:00:00', 'UTC')" in sql
+@pytest.mark.parametrize("query,where", [
+    ("cohorts", "WHERE event = 'hunt_started'"),
+    ("days", "WHERE event = 'hunt_started'"),
+    ("days", "WHERE event IN ('hunt_started', 'hunt_completed')"),
+    ("streaks", "WHERE event = 'hunt_completed' AND properties.mode = 'daily'"),
+])
+def test_each_event_scan_is_android_only(query, where):
+    sql = " ".join(fetch.query_sql(REPORT_DATE)[query].split())
+    assert f"{where} AND properties.$lib = 'posthog-kmp'" in sql
+
+
+def test_cohort_query_counts_exact_return_days_from_first_app_play():
+    sql = fetch.query_sql(REPORT_DATE)["cohorts"]
+    assert "timestamp >= toDateTime('2026-11-18 00:00:00', 'UTC')" in sql
     assert "min(toDate(toTimeZone(timestamp, 'UTC'))) AS d0" in sql
     assert "groupUniqArray(toDate(toTimeZone(timestamp, 'UTC'))) AS days" in sql
-    assert "argMin(ifNull(toString(properties.utm_medium), ''), timestamp) AS med" in sql
+    assert "utm_medium" not in sql
     for day in (1, 7, 15, 30):
         assert f"countIf(has(days, d0 + {day})) AS d{day}" in sql
-    assert "countIf(med = 'paid') AS paid" in sql
+    assert "AS paid" not in sql
 
 
 def test_day_query_counts_round_starters_and_new_players_from_their_first_start():
-    sql = fetch.query_sql(dt.date(2026, 11, 19))["days"]
-    assert "timestamp >= toDateTime('2026-11-04 00:00:00', 'UTC')" in sql
-    assert "timestamp >= toDateTime('2026-10-31 00:00:00', 'UTC')" in sql
+    sql = fetch.query_sql(REPORT_DATE)["days"]
+    start = REPORT_DATE - dt.timedelta(days=15)
+    assert f"timestamp >= toDateTime('{start} 00:00:00', 'UTC')" in sql
+    assert "timestamp >= toDateTime('2026-11-18 00:00:00', 'UTC')" in sql
     assert "min(toDate(toTimeZone(timestamp, 'UTC'))) AS d0" in sql
-    assert "argMin(ifNull(toString(properties.utm_medium), ''), timestamp) AS med" in sql
+    assert "utm_medium" not in sql
     assert "uniqExactIf(events.person_id, event = 'hunt_started') AS players" in sql
     assert "event = 'hunt_started' AND first_plays.d0 = day) AS new_players" in sql
-    assert "event = 'hunt_started' AND first_plays.d0 = day AND first_plays.med = 'paid') AS new_paid" in sql
+    assert "new_paid" not in sql
     assert "event = 'hunt_completed' AND properties.mode = 'daily') AS daily_players" in sql
 
 
 def test_streak_query_deduplicates_daily_puzzle_players_before_counting_streaks():
-    sql = fetch.query_sql(dt.date(2026, 11, 19))["streaks"]
-    assert "timestamp >= toDateTime('2026-11-04 00:00:00', 'UTC')" in sql
-    assert "WHERE event = 'hunt_completed' AND properties.mode = 'daily'" in sql
+    sql = fetch.query_sql(REPORT_DATE)["streaks"]
+    start = REPORT_DATE - dt.timedelta(days=15)
+    assert f"timestamp >= toDateTime('{start} 00:00:00', 'UTC')" in sql
     assert "max(toInt64OrZero(toString(properties.streak))) AS streak" in sql
     assert "GROUP BY day, person_id" in sql
     assert "countIf(streak >= 2) AS streak2" in sql

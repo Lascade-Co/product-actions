@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-START = date(2026, 10, 31)
+START = date(2026, 11, 18)
 MIN_PLAYERS = 30
 RETURNS = (
     ("d1", "Back next day", 1, .30, .15, False),
@@ -11,10 +11,10 @@ RETURNS = (
     ("d15", "Back after 15 days", 15, .08, .04, True),
     ("d30", "Back after 30 days", 30, .05, .025, True),
 )
-DAY_FIELDS = ("players", "new_players", "new_paid", "daily_players")
+DAY_FIELDS = ("players", "new_players", "daily_players")
 STREAK_FIELDS = ("streak2", "streak7", "longest")
 ACTIONS = {
-    "act_ads": "Check with Jishnu whether the ads are running.",
+    "act_ads": "Check with Rohit whether the ads are running.",
     "act_game": "Check with Rohit what could bring players back.",
     "act_streak": "Check with Rohit whether the daily puzzle is working.",
     "act_none": "Keep watching this result.",
@@ -67,7 +67,6 @@ def daily_rows(last_day, days, streaks):
         row = {"day": day}
         row.update({key: int(day_lookup.get(day, {}).get(key, 0)) for key in DAY_FIELDS})
         row.update({key: int(streak_lookup.get(day, {}).get(key, 0)) for key in STREAK_FIELDS})
-        row["new_other"] = row["new_players"] - row["new_paid"]
         rows.append(row)
     return rows
 
@@ -76,7 +75,7 @@ def yesterday_lines(days):
     current, previous = days[-1], days[-8]
     return {"day": current["day"], **{
         key: {"value": current[key], "previous": previous[key], "change": current[key] - previous[key]}
-        for key in (*DAY_FIELDS, "new_other", *STREAK_FIELDS)}}
+        for key in (*DAY_FIELDS, *STREAK_FIELDS)}}
 
 
 def watch_out_rules(retention, yesterday, days):
@@ -138,7 +137,7 @@ def subject(retention, yesterday, test_number=None):
             rate += f' (of {current["n"]})'
     prefix = f"[Test {test_number}] " if test_number is not None else ""
     return (f"{prefix}TreasureHunch · back next day {rate} · "
-            f'{yesterday["new_players"]["value"]} new · {yesterday["streak2"]["value"]} on a streak')
+            f'{yesterday["new_players"]["value"]} new · {yesterday["streak2"]["value"]} on a streak (Android)')
 
 
 def build_model(report_date, *, cohorts, days, streaks, test_number=None):
@@ -146,7 +145,7 @@ def build_model(report_date, *, cohorts, days, streaks, test_number=None):
     report_date = _date(report_date)
     last_day = report_date - timedelta(days=1)
     cohort_rows = [{"d0": _date(row["d0"]), **{field: int(row[field])
-                   for field in ("n", "d1", "d7", "d15", "d30", "paid")}} for row in cohorts]
+                   for field in ("n", "d1", "d7", "d15", "d30")}} for row in cohorts]
     retention = retention_rows(cohort_rows, last_day)
     daily = daily_rows(last_day, days, streaks)
     yesterday = yesterday_lines(daily)

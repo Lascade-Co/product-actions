@@ -1,21 +1,22 @@
 """Reader-facing guarantees for the short TreasureHunch email."""
 from copy import deepcopy
-from datetime import date
+from datetime import timedelta
 import re
 
 import pytest
 
 from hr_render_email import render
+from preview_fixture import REPORT_DATE
 
 
-def _window(n, k, *, state="ready", available_on=date(2026, 11, 2)):
+def _window(n, k, *, state="ready", available_on=REPORT_DATE - timedelta(days=21)):
     return {
         "state": state,
         "n": n,
         "k": k,
         "rate": k / n if n else None,
-        "start": date(2026, 11, 15),
-        "end": date(2026, 11, 21),
+        "start": REPORT_DATE - timedelta(days=8),
+        "end": REPORT_DATE - timedelta(days=2),
         "available_on": available_on,
     }
 
@@ -24,10 +25,10 @@ def _window(n, k, *, state="ready", available_on=date(2026, 11, 2)):
 def brief():
     # Hand-checked counts differ by direction so swapped rows are visible.
     counts = {
-        "players": (20, 16), "new_players": (5, 9),
-        "new_paid": (3, 6), "new_other": (2, 3), "daily_players": (8, 8),
+        "players": (20, 16), "new_players": (5, 9), "daily_players": (8, 8),
         "streak2": (5, 6), "streak7": (2, 1), "longest": (13, 6),
     }
+    d30_available = REPORT_DATE + timedelta(days=8)
     rows = [
         {"id": "d1", "label": "Back next day", "days": 1,
          "good": .30, "stop": .15, "provisional": False,
@@ -43,15 +44,15 @@ def brief():
          "band": "grey", "change": None},
         {"id": "d30", "label": "Back after 30 days", "days": 30,
          "good": .05, "stop": .025, "provisional": True,
-         "current": _window(0, 0, state="open", available_on=date(2026, 12, 1)),
-         "previous": _window(0, 0, state="open", available_on=date(2026, 12, 1)),
+         "current": _window(0, 0, state="open", available_on=d30_available),
+         "previous": _window(0, 0, state="open", available_on=d30_available),
          "band": "grey", "change": None},
     ]
     return {
-        "report_date": date(2026, 11, 23), "last_day": date(2026, 11, 22),
-        "subject": "TreasureHunch · back next day 20% · 5 new · 5 on a streak",
-        "summary": "New players are down on last week. Check with Jishnu whether the ads are running.",
-        "yesterday": {"day": date(2026, 11, 22), **{
+        "report_date": REPORT_DATE, "last_day": REPORT_DATE - timedelta(days=1),
+        "subject": "TreasureHunch · back next day 20% · 5 new · 5 on a streak (Android)",
+        "summary": "New players are down on last week. Check with Rohit whether the ads are running.",
+        "yesterday": {"day": REPORT_DATE - timedelta(days=1), **{
             key: {"value": now, "previous": before, "change": now - before}
             for key, (now, before) in counts.items()
         }},
@@ -62,13 +63,16 @@ def brief():
 
 def test_daily_brief_preserves_each_count_and_its_week_earlier_direction(brief):
     subject, html, text = render(brief)
-    assert subject == "TreasureHunch · back next day 20% · 5 new · 5 on a streak"
-    assert "TreasureHunch · Mon 23 Nov" in text
+    assert subject == "TreasureHunch · back next day 20% · 5 new · 5 on a streak (Android)"
+    assert "TreasureHunch · Fri 11 Dec" in text
     assert "Players: 20 · +4 vs last week" in text
-    assert "New players: 5 (3 from ads, 2 other) · -4 vs last week" in text
+    assert "New players: 5 · -4 vs last week" in text
+    assert "from ads" not in html
     assert "Daily puzzle: 8 · same vs last week" in text
-    assert "On a streak: 5 for 2+ days, 2 for 7+ days, longest 13 days" in text
-    assert "2+ days -1, 7+ days +1, longest +7 days vs last week" in text
+    assert "On a streak (seen on Android): 5 for 2+ days, 2 for 7+ days, longest 13 days" in text
+    comparison = "2+ days -1, 7+ days +1, longest +7 days vs last week"
+    assert comparison in text
+    assert re.search(r"longest 13 days</span><br /><span[^>]*>" + re.escape(comparison), html)
     assert brief["summary"] in html
     assert "Watch out" not in text
     assert "Watch out" not in html
@@ -91,14 +95,14 @@ def test_open_and_finished_empty_windows_do_not_show_rates_or_comparisons(brief)
     brief["retention"][2]["current"] = _window(0, 0, state="empty")
     _, html, text = render(brief)
     assert "Back after 15 days: no new players that week" in text
-    assert "Back after 30 days: from 1 Dec" in text
+    assert "Back after 30 days: from 19 Dec" in text
     for label in ("Back after 15 days", "Back after 30 days"):
         line = next(line for line in text.splitlines() if line.startswith(label + ":"))
         assert "%" not in line
         assert "vs last week" not in line
         assert "of 0" not in line
     assert "no new players that week" in html
-    assert "from 1 Dec" in html
+    assert "from 19 Dec" in html
 
 
 def test_missing_previous_players_omits_the_change(brief):
@@ -153,5 +157,9 @@ def test_email_keeps_outlook_skeleton_and_explains_pass_lines(brief):
     assert "Good / worth continuing: next day 30% / 15%; week 12% / 6%;" in text
     assert "15 days 8% / 4%; 30 days 5% / 2.5% (both provisional)." in text
     assert "Below the lower line = stop. Grey = fewer than 30 players." in text
-    assert "Other means no ad tag." in text
+    for body in (text, html):
+        assert "Other means no ad tag." not in body
+        assert "Counts the Android app only; the web game is not included." in body
+        assert "Streaks are the number the game reports, recorded on an Android round." in body
+        assert "App return rates stay provisional until the December install source is known." in body
     assert "Days are UTC days." in text

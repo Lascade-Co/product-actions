@@ -14,6 +14,7 @@ RATE_COLOURS = {
 }
 TABLE = '<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%"'
 TEMPLATE = Template(Path(__file__).with_name("hr_email_template.html").read_text())
+STREAK_LABEL = "On a streak (seen on Android)"
 
 PASS_LINES = (
     "Good / worth continuing: next day 30% / 15%; week 12% / 6%; "
@@ -22,7 +23,10 @@ PASS_LINES = (
 )
 DEFINITIONS = (
     "Returns mean playing again exactly that many days later, for the latest week of players "
-    "whose day has passed. Other means no ad tag. Days are UTC days."
+    "whose day has passed. Days are UTC days. "
+    "Counts the Android app only; the web game is not included. "
+    "Streaks are the number the game reports, recorded on an Android round. "
+    "App return rates stay provisional until the December install source is known."
 )
 
 
@@ -78,10 +82,9 @@ def _yesterday_lines(yesterday):
     longest_change = change("longest") + (" days" if yesterday["longest"]["change"] else "")
     return [
         ("Players", str(value("players")), f'{change("players")} vs last week'),
-        ("New players", f'{value("new_players")} ({value("new_paid")} from ads, '
-         f'{value("new_other")} other)', f'{change("new_players")} vs last week'),
+        ("New players", str(value("new_players")), f'{change("new_players")} vs last week'),
         ("Daily puzzle", str(value("daily_players")), f'{change("daily_players")} vs last week'),
-        ("On a streak", f'{value("streak2")} for 2+ days, {value("streak7")} for 7+ days, '
+        (STREAK_LABEL, f'{value("streak2")} for 2+ days, {value("streak7")} for 7+ days, '
          f'longest {value("longest")} days',
          f'2+ days {change("streak2")}, 7+ days {change("streak7")}, '
          f'longest {longest_change} vs last week'),
@@ -136,7 +139,7 @@ def render(model):
     for label, value, note in _yesterday_lines(model["yesterday"]):
         main = _span(label + ": ", weight=600) + _span(value)
         note_html = _span(note, color=MUTED, size=12, muted=True)
-        if label == "On a streak":
+        if label == STREAK_LABEL:
             main += "<br />" + note_html
         else:
             main += " &nbsp;" + note_html
