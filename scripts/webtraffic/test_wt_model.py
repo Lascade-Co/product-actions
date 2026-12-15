@@ -366,3 +366,34 @@ class ContentGrouping(unittest.TestCase):
         import wt_fetch as F
         self.assertIn("ELSE 'Other' END", F.content_case(self.TYPES))
         self.assertEqual(self.sql_arm("/something-new/z"), "Other")
+
+
+class ApprovedStatements(unittest.TestCase):
+    """The read is the email's first line, so it may not oversell."""
+
+    @staticmethod
+    def model(movers):
+        return {"organic": {"visitors": 100, "change": 0.0, "verdict": "flat"},
+                "guard": {"divergence": {"fired": False}, "range": {"fired": False}},
+                "movers": movers, "gsc": None}
+
+    def texts(self, movers):
+        return [s["text"] for s in M.approved_statements(self.model(movers))]
+
+    def test_the_mover_sentences_claim_only_what_the_floors_guarantee(self):
+        # A mover clears MOVER_MIN_VISITORS and MOVER_MIN_CHANGE, so a page can
+        # qualify while barely past the absolute floor. "a lot" was false of
+        # those; the only size true of every mover is MOVER_MIN_CHANGE.
+        found = M.movers({"/down": 60, "/up": 100}, {"/down": 83, "/up": 70})
+        self.assertTrue(found["fallers"] and found["risers"])
+        said = " ".join(self.texts(found))
+        self.assertNotIn("a lot", said)
+        self.assertIn("a quarter or more", said)
+        share = int(round(M.MOVER_MIN_CHANGE * 100))
+        self.assertEqual(share, 25, "the wording says a quarter; the floor must agree")
+        for row in found["fallers"] + found["risers"]:
+            self.assertGreaterEqual(abs(row["change"]), M.MOVER_MIN_CHANGE)
+
+    def test_a_quiet_week_says_nothing_about_pages(self):
+        said = " ".join(self.texts({"risers": [], "fallers": []}))
+        self.assertNotIn("landing pages", said)
