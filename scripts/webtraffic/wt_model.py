@@ -327,9 +327,16 @@ def approved_statements(model):
              "Pages per visit is outside its usual range for this weekday, so "
              "pageviews are not a safe read today.", "act_none")
     if model["movers"]["fallers"]:
-        fact("pages_fell", "Some pages lost a lot of visitors this week.", "act_pages")
+        # "a lot" claimed a size the floors do not support. A faller only has to
+        # clear MOVER_MIN_VISITORS and MOVER_MIN_CHANGE, so on a quiet week the
+        # read led with "a lot" over pages barely past the absolute floor. The
+        # one size true of every mover is MOVER_MIN_CHANGE, so that is what it
+        # now says.
+        fact("pages_fell", "Some landing pages fell by a quarter or more this week.",
+             "act_pages")
     if model["movers"]["risers"]:
-        fact("pages_rose", "Some pages gained a lot of visitors this week.", "act_pages")
+        fact("pages_rose", "Some landing pages rose by a quarter or more this week.",
+             "act_pages")
     gsc = model["gsc"]
     if gsc and gsc["state"] == "ready":
         position = gsc["position"]["change"]
