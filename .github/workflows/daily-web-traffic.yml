@@ -1,0 +1,344 @@
+name: Daily web traffic
+
+# No `schedule:` block on purpose. The crons are a separate pull request, made
+# only after a hand-dispatched test send has been approved, so merging this one
+# can never start a daily send by itself.
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build the emails without sending them
+        type: boolean
+        default: false
+      report_date:
+        description: Pacific report date (YYYY-MM-DD); blank uses the newest date past 05:00
+        type: string
+        default: ''
+      recovery:
+        description: Send the real emails only if their Deliver steps have not succeeded
+        type: boolean
+        default: false
+      test_alert:
+        description: Fail this test run to exercise the Telegram alert
+        type: boolean
+        default: false
+      to:
+        description: Recipient for manual tests only
+        type: string
+        default: cherian@lascade.com
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: daily-web-traffic-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  EVENT: ${{ github.event_name }}
+  INPUT_DATE: ${{ inputs.report_date }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  RECOVERY: ${{ inputs.recovery }}
+  PYTHONPATH: ${{ github.workspace }}/scripts/common:${{ github.workspace }}/scripts/ai:${{ github.workspace }}/scripts/webtraffic
+
+defaults:
+  run:
+    shell: "seal-bash-e {0}"
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      proceed: ${{ steps.gate.outputs.proceed }}
+      report_date: ${{ github.event_name == 'schedule' && steps.gate.outputs.report_date || steps.settings.outputs.report_date }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/common
+            scripts/webtraffic
+          sparse-checkout-cone-mode: false
+      - name: Resolve settings
+        id: settings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/webtraffic/wt_workflow.py settings
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/common/gate.py --phase 1 --event "$EVENT" --workflow daily-web-traffic.yml \
+            --sent-step "Deliver web traffic for " --tz America/Los_Angeles --target 05:05
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  gate2:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      proceed: ${{ steps.gate.outputs.proceed }}
+      report_date: ${{ steps.gate.outputs.report_date }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/common
+          sparse-checkout-cone-mode: false
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_DATE: ${{ needs.gate.outputs.report_date }}
+        run: |
+          python3 scripts/common/gate.py --phase 2 --event "$EVENT" --workflow daily-web-traffic.yml \
+            --sent-step "Deliver web traffic for " --tz America/Los_Angeles --target 05:05 \
+            --report-date "$REPORT_DATE"
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  # One job, but each site is built and sent in its own steps: a MarineRadar
+  # failure must not take TravelAnimator's email down with it.
+  email:
+    needs: [gate, gate2]
+    if: needs.gate2.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 75
+    outputs:
+      report_date: ${{ steps.dates.outputs.report_date }}
+      degraded: ${{ steps.degraded.outputs.list }}
+    concurrency:
+      group: daily-web-traffic-email
+      cancel-in-progress: false
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/common
+            scripts/webtraffic
+            scripts/fetch-ai.sh
+            data
+            .github/actions/fetch-ai
+          sparse-checkout-cone-mode: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: ./.github/actions/fetch-ai
+      - name: Install dependencies
+        run: pip install --quiet requests==2.34.2
+      - name: Work out the report date
+        id: dates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Every event takes the date the gate already resolved. A blank-date
+          # recovery that resolved yesterday at 04:59 PT would otherwise resolve
+          # today here at 05:01 and send a different report than it gated.
+          REPORT_DATE: ${{ needs.gate2.outputs.report_date || needs.gate.outputs.report_date }}
+        run: python3 scripts/webtraffic/wt_workflow.py settings
+      # Search Console credentials come from Infisical, not from GitHub secrets:
+      # one place to rotate them, readable by other runs, and scoped to this
+      # report's own folder so no other workflow's import picks them up. The
+      # machine identity already exists in this environment for ad spend and
+      # trends. If Infisical is unreachable the step is allowed to fail: the
+      # Search Console section then degrades to one line and alerts, which beats
+      # losing the whole email.
+      - name: Import Search Console credentials from Infisical
+        id: infisical
+        continue-on-error: true
+        uses: Infisical/secrets-action@v1.0.16
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: pnl
+          env-slug: prod
+          domain: ${{ secrets.INFISICAL_DOMAIN }}
+          secret-path: /web-traffic
+          export-type: env
+
+      # The Infisical action masks what it imports, but this repository is public
+      # and a credential reaching a log cannot be taken back, so mask them again
+      # here before any later step could print one. Same step trends-pipeline has.
+      - name: Mask imported secrets
+        if: ${{ steps.infisical.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          import os
+          for name in ("WEBTRAFFIC_GSC_CLIENT_ID", "WEBTRAFFIC_GSC_CLIENT_SECRET",
+                       "WEBTRAFFIC_GSC_REFRESH_TOKEN"):
+              value = os.environ.get(name) or ""
+              for part in {value.strip(), *(p.strip() for p in value.splitlines())}:
+                  if part and "\n" not in part and "\r" not in part:
+                      print("::add-mask::" + part.replace("%", "%25"))
+          PY
+
+      - name: Fail on purpose (alert test)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_alert }}
+        run: |
+          echo test-alert
+          exit 1
+
+      - name: Build MarineRadar
+        id: build_marine
+        working-directory: scripts/webtraffic
+        env:
+          WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_API_KEY }}
+          CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+          REPORT_DATE: ${{ steps.dates.outputs.report_date }}
+          WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
+        run: |
+          if [ -z "$WEBTRAFFIC_POSTHOG_API_KEY" ]; then
+            echo posthog-key-missing >&2
+            exit 1
+          fi
+          python3 wt_main.py --report-date "$REPORT_DATE" --through-today "$REPORT_DATE" \
+            --site marine --out out --deadline-minutes 30
+          cp out/build-results.json "out/build-results-marine.json"
+
+      - name: Build TravelAnimator
+        id: build_travel
+        if: ${{ !cancelled() && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) }}
+        working-directory: scripts/webtraffic
+        env:
+          WEBTRAFFIC_POSTHOG_API_KEY: ${{ secrets.WEBTRAFFIC_POSTHOG_API_KEY }}
+          CLAUDE_API_KEY: ${{ secrets.CLAUDE_API_KEY }}
+          REPORT_DATE: ${{ steps.dates.outputs.report_date }}
+          WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
+        run: |
+          python3 wt_main.py --report-date "$REPORT_DATE" --through-today "$REPORT_DATE" \
+            --site travel --out out --deadline-minutes 30
+          cp out/build-results.json "out/build-results-travel.json"
+
+      - name: Pack the preview
+        if: ${{ !cancelled() && inputs.dry_run }}
+        run: seal-pack preview-web-traffic scripts/webtraffic/out
+      - name: Upload the preview
+        if: ${{ !cancelled() && inputs.dry_run }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: preview-web-traffic
+          path: ${{ runner.temp }}/seal/art/preview-web-traffic/
+          retention-days: 7
+          if-no-files-found: error
+
+      # Lateness never fails delivery: a late build sends at once with its own date.
+      - name: Hold until 05:55 Pacific
+        id: hold
+        if: ${{ !cancelled() && github.event_name == 'schedule' && steps.dates.outputs.mode == 'real' }}
+        env:
+          REPORT_DATE: ${{ steps.dates.outputs.report_date }}
+        run: python3 scripts/common/hold.py --report-date "$REPORT_DATE" --tz America/Los_Angeles --target 05:55
+
+      - name: Check MarineRadar has not gone out already
+        id: dedupe_marine
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_marine.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_DATE: ${{ steps.dates.outputs.report_date }}
+        run: python3 scripts/webtraffic/wt_workflow.py dedupe --site marine
+      - name: ${{ steps.dates.outputs.send_step_marine }}
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_marine.outcome == 'success' && steps.dedupe_marine.outcome == 'success' && steps.dedupe_marine.outputs.sent == 'False' }}
+        working-directory: scripts/webtraffic
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          REPORT_DATE: ${{ steps.dates.outputs.report_date }}
+          MODE: ${{ steps.dates.outputs.mode }}
+          RUN_ID: ${{ github.run_id }}
+          WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
+        run: |
+          RECIPIENT=$(python3 wt_workflow.py recipient)
+          FLAGS=()
+          if [ "$MODE" = real ] && [ "$EVENT" = workflow_dispatch ]; then FLAGS+=(--recovery); fi
+          python3 wt_send.py --site marine --report-date "$REPORT_DATE" --event "$EVENT" \
+            --run-id "$RUN_ID" --out out --to "$RECIPIENT" "${FLAGS[@]}"
+
+      - name: Check TravelAnimator has not gone out already
+        id: dedupe_travel
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_travel.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_DATE: ${{ steps.dates.outputs.report_date }}
+        run: python3 scripts/webtraffic/wt_workflow.py dedupe --site travel
+      - name: ${{ steps.dates.outputs.send_step_travel }}
+        if: ${{ !cancelled() && !inputs.dry_run && steps.dates.outcome == 'success' && !(github.event_name == 'workflow_dispatch' && inputs.test_alert) && (steps.hold.outcome == 'success' || steps.hold.outcome == 'skipped') && steps.build_travel.outcome == 'success' && steps.dedupe_travel.outcome == 'success' && steps.dedupe_travel.outputs.sent == 'False' }}
+        working-directory: scripts/webtraffic
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          REPORT_DATE: ${{ steps.dates.outputs.report_date }}
+          MODE: ${{ steps.dates.outputs.mode }}
+          RUN_ID: ${{ github.run_id }}
+          WT_TEST_NUMBER: ${{ steps.dates.outputs.mode == 'test' && github.run_number || '' }}
+        run: |
+          RECIPIENT=$(python3 wt_workflow.py recipient)
+          FLAGS=()
+          if [ "$MODE" = real ] && [ "$EVENT" = workflow_dispatch ]; then FLAGS+=(--recovery); fi
+          python3 wt_send.py --site travel --report-date "$REPORT_DATE" --event "$EVENT" \
+            --run-id "$RUN_ID" --out out --to "$RECIPIENT" "${FLAGS[@]}"
+
+      # The pair's marker, and what the timing gate matches. It runs only for a
+      # real delivery and only when BOTH sites are done, so a half-delivered day
+      # is never recorded as delivered.
+      - name: ${{ steps.dates.outputs.send_step_pair }}
+        if: ${{ !inputs.dry_run && steps.dates.outputs.mode == 'real' && steps.build_marine.outcome == 'success' && steps.build_travel.outcome == 'success' }}
+        run: echo delivered
+      - name: Note degraded sources
+        id: degraded
+        if: ${{ always() }}
+        working-directory: scripts/webtraffic
+        run: |
+          LIST=$(python3 -c "
+          import json, pathlib
+          rows = [r for p in sorted(pathlib.Path('out').glob('build-results-*.json'))
+                  for r in json.loads(p.read_text())]
+          print(','.join(f\"{r['site']}:{'/'.join(r['degraded'])}\" for r in rows if r.get('degraded')))
+          ")
+          echo "list=$LIST" >> "$GITHUB_OUTPUT"
+
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  notify:
+    needs: [gate, gate2, email]
+    if: ${{ always() && (failure() || needs.email.outputs.degraded != '') }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            scripts/common
+            scripts/webtraffic
+          sparse-checkout-cone-mode: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: pip install --quiet requests==2.34.2
+      - name: Alert on Telegram
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKEN: ${{ secrets.INSTALLPAID_TELEGRAM_TOKEN }}
+          CHAT: ${{ secrets.INSTALLPAID_TELEGRAM_CHAT }}
+          REPORT_DATE: ${{ needs.email.outputs.report_date || needs.gate2.outputs.report_date || needs.gate.outputs.report_date }}
+          DEGRADED: ${{ needs.email.outputs.degraded }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/webtraffic/wt_workflow.py notify
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1

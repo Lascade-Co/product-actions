@@ -1,0 +1,54 @@
+[
+  {
+    "key": "marine",
+    "name": "MarineRadar",
+    "host": "www.marineradar.com",
+    "posthog_project": "123297",
+    "gsc_property": "sc-domain:marineradar.com",
+    "content_types": {
+      "Vessels": [
+        "vessel",
+        "vessels",
+        "vessel-directory",
+        "vessel-type"
+      ],
+      "Ports": [
+        "port",
+        "ports"
+      ],
+      "Hub": [
+        "hub"
+      ],
+      "Flags": [
+        "flag",
+        "flags"
+      ],
+      "Lighthouses": [
+        "lighthouse",
+        "lighthouses"
+      ],
+      "Trends": [
+        "trends"
+      ],
+      "Download": [
+        "download"
+      ]
+    },
+    "entity_roots": [
+      "vessel",
+      "vessels",
+      "port",
+      "ports",
+      "lighthouse",
+      "lighthouses"
+    ]
+  },
+  {
+    "key": "travel",
+    "name": "TravelAnimator",
+    "host": "www.travelanimator.com",
+    "posthog_project": "107752",
+    "gsc_property": "sc-domain:travelanimator.com",
+    "content_types": {}
+  }
+]
