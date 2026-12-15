@@ -1,14 +1,15 @@
 name: Daily web traffic
 
+# No `schedule:` block: GitHub's own crons run hours late, so the morning run is
+# started from outside, as the other reports are. An external trigger MUST pass
+# `recovery: true`. Without it a dispatch is a test send: the subject is tagged
+# `[Test N]`, the per-site dedupe looks for a test marker only, so a second
+# trigger mails the same morning again, and the pair marker is never written.
+# With it the run is a real delivery, the timing gates pass straight through
+# (nothing to wait for; the trigger chose the time), the dedupe steps match the
+# real markers so a repeat trigger sends nothing, and a blank `report_date`
+# takes the newest Pacific day past 05:00.
 on:
-  schedule:
-    # GitHub delays scheduled runs by hours, so fire three times the evening
-    # before; both gates hold each run until 05:05 America/Los_Angeles, the
-    # hold releases at 05:55, and later runs exit at dedupe. The minute is
-    # unshared so these do not queue behind the other morning reports.
-    - cron: '47 3 * * *'
-    - cron: '47 6 * * *'
-    - cron: '47 9 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
