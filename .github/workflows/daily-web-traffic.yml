@@ -1,9 +1,14 @@
 name: Daily web traffic
 
-# No `schedule:` block on purpose. The crons are a separate pull request, made
-# only after a hand-dispatched test send has been approved, so merging this one
-# can never start a daily send by itself.
 on:
+  schedule:
+    # GitHub delays scheduled runs by hours, so fire three times the evening
+    # before; both gates hold each run until 05:05 America/Los_Angeles, the
+    # hold releases at 05:55, and later runs exit at dedupe. The minute is
+    # unshared so these do not queue behind the other morning reports.
+    - cron: '47 3 * * *'
+    - cron: '47 6 * * *'
+    - cron: '47 9 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
