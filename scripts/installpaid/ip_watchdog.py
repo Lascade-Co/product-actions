@@ -15,6 +15,7 @@ import datetime as dt
 import os
 import sys
 
+import audience
 import gate as G
 from ip_editions import EDITIONS, get_edition
 
@@ -50,6 +51,8 @@ def decide(now, edition="pt", phase="deliver"):
     today = local.date()
     if not (start <= local.time() < end):
         return False, today, "outside the watch window"
+    if audience.silenced("install_paid", edition, today):
+        return False, today, f"{setting.label} edition dormant for {today}"
     try:
         if G.already_sent(today, now, workflow="daily-install-paid.yml", sent_step=setting.sent_step):
             return False, today, f"{setting.label} edition accepted for {today}"

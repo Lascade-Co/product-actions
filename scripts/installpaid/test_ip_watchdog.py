@@ -59,6 +59,32 @@ class TestWatchdogEditions:
         monkeypatch.setattr(W, "alerted_today", lambda *a, **k: False)
         assert W.decide(utc(stamp), edition=edition, phase=phase)[0] is want
 
+    @pytest.mark.parametrize("day,pt_alert", [
+        ("2026-12-19", "true"), ("2026-12-20", "false"),
+        ("2027-01-03", "false"), ("2027-01-04", "true"),
+    ])
+    @pytest.mark.parametrize("edition,phase,time", [
+        ("pt", "prep", "13:30"), ("pt", "deliver", "14:15"),
+        ("ist", "prep", "00:00"), ("ist", "deliver", "00:45"),
+    ])
+    def test_missed_delivery_during_ist_move(self, monkeypatch, tmp_path, day, pt_alert, edition, phase, time):
+        output = tmp_path / "outputs"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        monkeypatch.setenv("NOW", f"{day}T{time}:00+00:00")
+        expected = pt_alert if edition == "pt" else "true"
+
+        def no_history(*args, **kwargs):
+            if expected == "false":
+                pytest.fail("dormant edition should skip history checks")
+            return False
+
+        monkeypatch.setattr(W.G, "already_sent", no_history)
+        monkeypatch.setattr(W, "alerted_today", no_history)
+        assert W.main(["--edition", edition, "--phase", phase]) == 0
+        values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert values["alert"] == expected
+        assert values["date"] == day
+
     @pytest.mark.parametrize("season", ["2026-07-01", "2026-12-01"])
     def test_every_cron_in_both_dst_seasons(self, monkeypatch, season):
         from ip_editions import resolve_watchdog_schedule
