@@ -35,6 +35,39 @@ class TestDailyWorkflow:
         assert "scripts/common/gate.py" in text and "--target 05:05" in text
         assert "catchup" not in text
 
+    def test_settings_date_reaches_both_gates_build_and_sender(self):
+        jobs = DAILY["jobs"]
+        for name, source in (("gate", "${{ steps.settings.outputs.report_date }}"),
+                             ("gate2", "${{ needs.gate.outputs.report_date }}")):
+            gate = next(step for step in jobs[name]["steps"] if step.get("id") == "gate")
+            assert jobs[name]["outputs"]["report_date"] == source
+            assert gate["env"]["REPORT_DATE"] == source
+            assert '--report-date "$REPORT_DATE"' in gate["run"]
+        steps = jobs["email"]["steps"]
+        dates = next(step for step in steps if step.get("id") == "dates")
+        assert dates["env"]["REPORT_DATE"] == "${{ needs.gate2.outputs.report_date }}"
+        for script in ("ip_main.py", "ip_send.py"):
+            step = next(step for step in steps if script in step.get("run", ""))
+            assert step["env"]["REPORT_DATE"] == "${{ steps.dates.outputs.report_date }}"
+            assert '--report-date "$REPORT_DATE"' in step["run"]
+
+    def test_blank_recovery_keeps_the_gate_date_across_ist_cutoff(self, monkeypatch, capsys):
+        import ip_workflow
+
+        before = "2026-12-19T23:29:00Z"
+        for key, value in (("EVENT", "workflow_dispatch"), ("INPUT_EDITION", "ist"),
+                           ("INPUT_DATE", ""), ("REPORT_DATE", ""), ("RECOVERY", "true"),
+                           ("GITHUB_RUN_ATTEMPT", "1"), ("GITHUB_REF", "refs/heads/main"),
+                           ("NOW", before), ("RUN_CREATED_AT", before)):
+            monkeypatch.setenv(key, value)
+        assert ip_workflow.main(["settings"]) == 0
+        settings = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+        assert settings["report_date"] == "2026-12-19"
+        monkeypatch.setenv("REPORT_DATE", settings["report_date"])
+        monkeypatch.setenv("NOW", "2026-12-19T23:31:00Z")
+        assert ip_workflow.main(["settings"]) == 0
+        assert "report_date=2026-12-19\n" in capsys.readouterr().out
+
     def test_hold_runs_between_build_and_dedupe_then_deliver(self):
         steps = [step.get("name", "") for step in DAILY["jobs"]["email"]["steps"]]
         build = steps.index("Build the email")

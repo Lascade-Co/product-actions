@@ -67,7 +67,7 @@ jobs:
     timeout-minutes: 350
     outputs:
       proceed: ${{ steps.gate.outputs.proceed }}
-      report_date: ${{ github.event_name == 'schedule' && steps.gate.outputs.report_date || steps.settings.outputs.report_date }}
+      report_date: ${{ steps.settings.outputs.report_date }}
       edition: ${{ steps.settings.outputs.edition }}
       timezone: ${{ steps.settings.outputs.timezone }}
       sent_step: ${{ steps.settings.outputs.sent_step }}
@@ -92,9 +92,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ZONE: ${{ steps.settings.outputs.timezone }}
           SENT_STEP: ${{ steps.settings.outputs.sent_step }}
+          REPORT_DATE: ${{ steps.settings.outputs.report_date }}
         run: |
           python3 scripts/common/gate.py --phase 1 --event "$EVENT" --workflow daily-install-paid.yml \
-            --sent-step "$SENT_STEP" --tz "$ZONE" --target 05:05
+            --sent-step "$SENT_STEP" --tz "$ZONE" --target 05:05 --report-date "$REPORT_DATE"
 
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
@@ -106,7 +107,7 @@ jobs:
     timeout-minutes: 350
     outputs:
       proceed: ${{ steps.gate.outputs.proceed }}
-      report_date: ${{ steps.gate.outputs.report_date }}
+      report_date: ${{ needs.gate.outputs.report_date }}
       edition: ${{ needs.gate.outputs.edition }}
     steps:
       - name: Seal job output
@@ -164,7 +165,7 @@ jobs:
         id: dates
         env:
           GH_TOKEN: ${{ github.token }}
-          REPORT_DATE: ${{ github.event_name == 'schedule' && needs.gate2.outputs.report_date || inputs.report_date }}
+          REPORT_DATE: ${{ needs.gate2.outputs.report_date }}
         run: python3 scripts/installpaid/ip_workflow.py settings
       - name: Fail on purpose (alert test)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_alert }}
