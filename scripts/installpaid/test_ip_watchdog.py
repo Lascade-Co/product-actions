@@ -8,8 +8,11 @@ from pathlib import Path
 
 import pytest
 
-HERE = Path(__file__).resolve().parent
 import ip_watchdog as W
+from audience import HANDOVER, START
+
+HERE = Path(__file__).resolve().parent
+DAY = dt.timedelta(days=1)
 
 
 def utc(value):
@@ -60,8 +63,8 @@ class TestWatchdogEditions:
         assert W.decide(utc(stamp), edition=edition, phase=phase)[0] is want
 
     @pytest.mark.parametrize("day,pt_alert", [
-        ("2026-12-19", "true"), ("2026-12-20", "false"),
-        ("2027-01-03", "false"), ("2027-01-04", "true"),
+        (START - DAY, "true"), (START, "false"),
+        (HANDOVER - DAY, "false"), (HANDOVER, "true"),
     ])
     @pytest.mark.parametrize("edition,phase,time", [
         ("pt", "prep", "13:30"), ("pt", "deliver", "14:15"),
@@ -83,7 +86,7 @@ class TestWatchdogEditions:
         assert W.main(["--edition", edition, "--phase", phase]) == 0
         values = dict(line.split("=", 1) for line in output.read_text().splitlines())
         assert values["alert"] == expected
-        assert values["date"] == day
+        assert values["date"] == day.isoformat()
 
     @pytest.mark.parametrize("season", ["2026-07-01", "2026-12-01"])
     def test_every_cron_in_both_dst_seasons(self, monkeypatch, season):

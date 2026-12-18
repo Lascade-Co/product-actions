@@ -1,5 +1,6 @@
 """Resend delivery payload, frozen-envelope, and public-log safety tests."""
 import contextlib
+from datetime import timedelta
 import hashlib
 import io
 import json
@@ -9,7 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import audience
 import delivery
+
+DAY = timedelta(days=1)
 
 
 @contextlib.contextmanager
@@ -46,26 +50,26 @@ class DeliveryTests(unittest.TestCase):
 
     def test_digest_envelopes_at_ist_move_boundaries(self):
         config = delivery.load_config()["digests"]
-        cherian = ["cherian@lascade.com"]
-        for digest in ("revenue", "reviews", "survey_marine", "survey_measure", "survey_geo",
-                       "conversion", "container_credits"):
+        cherian = [audience.MOVE]
+        for digest in sorted(audience.REPORTS - {"install_paid"}):
             team = config[digest]["recipients"]["ist"]
             for date, pt, ist in (
-                ("2026-12-18", cherian, team),
-                ("2026-12-19", cherian, team),
-                ("2026-12-20", [], team + cherian),
-                ("2027-01-03", [], team + cherian),
-                ("2027-01-04", cherian, team + cherian),  # Deliberate handover overlap.
-                ("2027-01-05", cherian, team),
+                (audience.START - 2 * DAY, cherian, team),
+                (audience.START - DAY, cherian, team),
+                (audience.START, [], team + cherian),
+                (audience.HANDOVER - DAY, [], team + cherian),
+                (audience.HANDOVER, cherian, team + cherian),  # Deliberate handover overlap.
+                (audience.HANDOVER + DAY, cherian, team),
             ):
                 for edition, expected in (("pt", pt), ("ist", ist)):
                     with self.subTest(digest=digest, date=date, edition=edition):
-                        self._assert_digest_envelope(digest, edition, date, expected, f"{digest}/{edition}/{date}")
+                        self._assert_digest_envelope(digest, edition, date.isoformat(), expected,
+                                                     f"{digest}/{edition}/{date}")
 
     def test_explicit_test_envelopes_bypass_ist_move(self):
         for edition in ("pt", "ist"):
             with self.subTest(edition=edition):
-                self._assert_digest_envelope("revenue", edition, "2026-12-20", ["test@example.com"],
+                self._assert_digest_envelope("revenue", edition, audience.START.isoformat(), ["test@example.com"],
                                              f"revenue/{edition}/test/42", test_to="test@example.com")
 
     def test_transport_encodes_subject_and_test_recipient_without_logging_content(self):

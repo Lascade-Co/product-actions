@@ -6,8 +6,10 @@ import pytest
 import yaml
 
 import workflow as W
+from audience import HANDOVER, START
 
 ROOT = Path(__file__).resolve().parents[2]
+DAY = dt.timedelta(days=1)
 
 
 def load(name):
@@ -66,11 +68,12 @@ class TestDailyWorkflow:
             assert '--report-date "$REPORT_DATE"' in step["run"]
 
     def test_blank_recovery_keeps_the_gate_date_across_ist_cutoff(self, monkeypatch, capsys):
-        gate = settings(monkeypatch, capsys, "2026-12-19T23:29:00Z", INPUT_EDITION="ist", RECOVERY="true")
-        assert gate["report_date"] == "2026-12-19"
-        email = settings(monkeypatch, capsys, "2026-12-19T23:31:00Z", INPUT_EDITION="ist", RECOVERY="true",
+        previous = (START - DAY).isoformat()
+        gate = settings(monkeypatch, capsys, f"{previous}T23:29:00Z", INPUT_EDITION="ist", RECOVERY="true")
+        assert gate["report_date"] == previous
+        email = settings(monkeypatch, capsys, f"{previous}T23:31:00Z", INPUT_EDITION="ist", RECOVERY="true",
                          REPORT_DATE=gate["report_date"])
-        assert email["report_date"] == "2026-12-19"
+        assert email["report_date"] == previous
 
     def test_dormant_editions_skip_both_gates_and_email_without_failure(self):
         jobs = DAILY["jobs"]
@@ -84,19 +87,19 @@ class TestDailyWorkflow:
         assert jobs["notify"]["if"] == "${{ failure() }}"
 
     @pytest.mark.parametrize("day,pt_dormant", [
-        ("2026-12-18", False), ("2026-12-19", False), ("2026-12-20", True),
-        ("2027-01-03", True), ("2027-01-04", False), ("2027-01-05", False),
+        (START - 2 * DAY, False), (START - DAY, False), (START, True),
+        (HANDOVER - DAY, True), (HANDOVER, False), (HANDOVER + DAY, False),
     ])
     @pytest.mark.parametrize("cron", [item["cron"] for item in DAILY["on"]["schedule"]])
     def test_each_cron_uses_the_edition_report_day(self, monkeypatch, capsys, day, pt_dormant, cron):
         minute, hour = map(int, cron.split()[:2])
         edition = "pt" if minute == 41 else "ist"
         # IST preparation starts the previous UTC evening.
-        date = dt.date.fromisoformat(day) - dt.timedelta(days=edition == "ist")
+        date = day - DAY if edition == "ist" else day
         now = f"{date}T{hour:02d}:{minute:02d}:00Z"
         gate = settings(monkeypatch, capsys, now, EVENT="schedule", SCHEDULE=cron)
         assert gate["edition"] == edition
-        assert gate["report_date"] == day
+        assert gate["report_date"] == day.isoformat()
         assert gate["dormant"] == ("true" if edition == "pt" and pt_dormant else "false")
 
     @pytest.mark.parametrize("inputs,dormant", [
@@ -106,7 +109,7 @@ class TestDailyWorkflow:
         ({"RECOVERY": "true", "INPUT_EDITION": "ist"}, "false"),
     ])
     def test_only_real_pt_dispatches_sleep(self, monkeypatch, capsys, inputs, dormant):
-        gate = settings(monkeypatch, capsys, "2026-12-21T00:00:00Z", INPUT_DATE="2026-12-20", **inputs)
+        gate = settings(monkeypatch, capsys, f"{START + DAY}T00:00:00Z", INPUT_DATE=START.isoformat(), **inputs)
         assert gate["dormant"] == dormant
 
     def test_hold_runs_between_build_and_dedupe_then_deliver(self):
