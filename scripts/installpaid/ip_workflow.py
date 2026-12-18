@@ -6,6 +6,7 @@ import datetime as dt
 import os
 import sys
 
+import audience
 import dates
 import gate as G
 import workflow
@@ -86,11 +87,16 @@ def main(argv=None):
                 date, now, workflow="daily-install-paid.yml", sent_step=edition.sent_step)
             G.emit(sent=str(accepted))
         else:
-            guard(edition, date, mode, latest, now)
-            if edition.name == "ist" and mode == "test" and os.environ.get("DRY_RUN") != "true":
+            dry_run = os.environ.get("DRY_RUN") == "true"
+            dormant = (mode in ("real", "forced") and not dry_run
+                       and audience.silenced("install_paid", edition.name, date))
+            if not dormant:
+                guard(edition, date, mode, latest, now)
+            if edition.name == "ist" and mode == "test" and not dry_run:
                 raise ValueError("IST tests must be dry runs")
             G.emit(edition=edition.name, timezone=edition.timezone, sent_step=edition.sent_step,
-                   report_date=date, mode=mode, send_step=delivery_step(edition.name, date, mode))
+                   report_date=date, mode=mode, send_step=delivery_step(edition.name, date, mode),
+                   dormant=str(dormant).lower())
         return 0
     except G.DedupeUnavailable:
         if args.command == "dedupe" and os.environ.get("EVENT", "schedule") == "schedule":

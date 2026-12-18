@@ -66,7 +66,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     outputs:
-      proceed: ${{ steps.gate.outputs.proceed }}
+      proceed: ${{ steps.settings.outputs.dormant == 'true' && 'false' || steps.gate.outputs.proceed }}
       report_date: ${{ steps.settings.outputs.report_date }}
       edition: ${{ steps.settings.outputs.edition }}
       timezone: ${{ steps.settings.outputs.timezone }}
@@ -88,6 +88,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/installpaid/ip_workflow.py settings
       - id: gate
+        if: steps.settings.outputs.dormant != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ZONE: ${{ steps.settings.outputs.timezone }}

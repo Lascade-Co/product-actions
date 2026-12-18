@@ -3,6 +3,9 @@ import json
 
 import pytest
 
+CHERIAN = "cherian@lascade.com"
+FASNA = "fasna@lascade.com"
+
 
 def sources(out):
     for name, value in (("email-A.html", "<p>private synthetic body</p>"),
@@ -32,13 +35,35 @@ class TestSender:
 
     def test_no_scheduled_at_in_payload(self, tmp_path):
         import ip_send as send
-        from ip_editions import get_edition
         sources(tmp_path)
-        body = send.build_payload(tmp_path, "pt")
+        body = send.build_payload(tmp_path, "pt", "2030-01-12")
         assert "scheduled_at" not in body
         assert set(body) == {"from", "to", "subject", "html", "text"}
-        assert body["to"] == [get_edition("pt").recipient]
+        assert body["to"] == [CHERIAN]
         assert body["subject"] == "private synthetic subject"
+
+    @pytest.mark.parametrize("day,pt,ist", [
+        ("2026-12-18", [CHERIAN], [FASNA]),
+        ("2026-12-19", [CHERIAN], [FASNA]),
+        ("2026-12-20", [], [FASNA, CHERIAN]),
+        ("2027-01-03", [], [FASNA, CHERIAN]),
+        ("2027-01-04", [CHERIAN], [FASNA, CHERIAN]),  # Deliberate handover overlap.
+        ("2027-01-05", [CHERIAN], [FASNA]),
+    ])
+    def test_scheduled_envelopes_at_ist_move_boundaries(self, tmp_path, monkeypatch, day, pt, ist):
+        import ip_send as send
+        sources(tmp_path)
+        for edition, expected in (("pt", pt), ("ist", ist)):
+            code, calls = run_cli(send, tmp_path, monkeypatch, event="schedule", edition=edition, day=day)
+            if not expected:
+                assert code == 1 and calls == []
+                assert not list(tmp_path.glob("frozen-*.json"))
+                continue
+            assert code == 0
+            (path, _), = calls
+            envelope = json.loads(path.read_text())
+            assert envelope["key"] == f"install-paid-{edition}-{day}-scheduled"
+            assert json.loads(envelope["body"])["to"] == expected
 
     def test_sender_has_no_deadline_or_schedule_surface(self):
         import ip_send as send
@@ -68,22 +93,24 @@ class TestSender:
     @pytest.mark.parametrize("flag", ["--recovery", "--force-resend"])
     def test_cli_permits_ist_recovery_and_force_with_edition_key(self, tmp_path, monkeypatch, flag):
         import ip_send as send
-        from ip_editions import get_edition
         sources(tmp_path)
         code, calls = run_cli(send, tmp_path, monkeypatch, flag, edition="ist")
         assert code == 0
         envelope = json.loads(open(calls[0][0]).read())
         assert envelope["key"] == "install-paid-ist-2030-01-12-manual-synthetic"
         body = json.loads(envelope["body"])
-        assert body["to"] == [get_edition("ist").recipient]
+        assert body["to"] == [FASNA]
         assert not body["subject"].startswith("[Test")
 
     def test_cli_tags_plain_manual_pt_subject_without_changing_source(self, tmp_path, monkeypatch):
         import ip_send as send
         sources(tmp_path)
-        code, calls = run_cli(send, tmp_path, monkeypatch, "--test-tag", "example")
+        code, calls = run_cli(send, tmp_path, monkeypatch, "--test-tag", "example", day="2026-12-20")
         assert code == 0
-        body = json.loads(json.loads(open(calls[0][0]).read())["body"])
+        envelope = json.loads(calls[0][0].read_text())
+        assert envelope["key"] == "install-paid-pt-2026-12-20-manual-synthetic"
+        body = json.loads(envelope["body"])
+        assert body["to"] == [CHERIAN]
         assert body["subject"] == "[Test example] private synthetic subject"
         assert (tmp_path / "subject-A.txt").read_text() == "private synthetic subject\n"
 

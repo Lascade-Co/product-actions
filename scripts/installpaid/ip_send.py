@@ -13,16 +13,22 @@ import os
 from pathlib import Path
 import sys
 
+import audience
 import delivery
 from ip_editions import EDITIONS, get_edition, safe_suffix
 
 FROM = "Lascade Product <noreply@metrics.lascade.com>"
 
 
-def build_payload(out, edition, test_tag=None):
+def build_payload(out, edition, report_date, test_tag=None):
     """The Resend body for this edition, built from the rendered email files."""
     out = Path(out)
-    body = {"from": FROM, "to": [get_edition(edition).recipient],
+    recipients = [get_edition(edition).recipient]
+    if test_tag is None:
+        recipients = audience.recipients("install_paid", edition, report_date, recipients)
+        if not recipients:
+            raise delivery.DeliveryError("No recipients configured")
+    body = {"from": FROM, "to": recipients,
             "html": (out / "email-A.html").read_text(),
             "text": (out / "email-A.txt").read_text(),
             "subject": (out / "subject-A.txt").read_text().rstrip("\n")}
@@ -57,7 +63,7 @@ def main(argv=None):
         tag = (args.test_tag or args.run_id) if plain_test else None
         path = args.out / f"frozen-{edition.payload_name(args.report_date, args.run_id)}"
         if not path.exists():
-            delivery.freeze_envelope(path, key, build_payload(args.out, args.edition, tag))
+            delivery.freeze_envelope(path, key, build_payload(args.out, args.edition, args.report_date, tag))
         delivery.send_frozen(path, api_key)
         print("accepted")
         return 0
