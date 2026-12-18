@@ -26,6 +26,7 @@ from pathlib import Path
 import sys
 from zoneinfo import ZoneInfo
 
+import audience
 import gate as G
 
 
@@ -224,6 +225,7 @@ def settings(env=None, now=None):
         supplied_date = dt.date.fromisoformat(supplied)
         if supplied_date.isoformat() != supplied:
             raise ValueError("report date must be YYYY-MM-DD")
+    reports = (digest,) if digest else WORKFLOWS[workflow][2]
     matrix = []
     for local_edition in editions:
         local_zone = config["editions"][local_edition]["tz"]
@@ -236,12 +238,17 @@ def settings(env=None, now=None):
         else:
             report_date = latest_report_date
         if mode == "real":
+            # A recovery can be past the IST cutoff but still in the future
+            # for PT. Only live editions need to pass the delivery guard.
+            if all(audience.silenced(report, local_edition, report_date) for report in reports):
+                continue
             guard_real_run({**env, "EVENT": event}, report_date, latest_report_date, now)
         matrix.append({"edition": local_edition, "report_date": report_date.isoformat()})
     date = matrix[0]["report_date"] if len(matrix) == 1 else supplied
     return {
         "edition": edition,
         "editions": json.dumps(matrix, separators=(",", ":")),
+        "dormant": "false" if matrix else "true",
         "timezone": zone,
         "report_date": date,
         "sent_step": f"Delivered {edition.upper()} for ",
