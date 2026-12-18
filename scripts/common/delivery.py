@@ -20,6 +20,8 @@ import time
 
 import requests
 
+import audience
+
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "data" / "email_config.json"
 SEND_URL = "https://api.resend.com/emails"
 
@@ -189,8 +191,10 @@ def send_digest(digest, edition, subject, html, test_to="", config=None, report_
     upstream text."""
     config = config if config is not None else load_config()
     digest_config = config["digests"][digest]
-    recipients = ([addr.strip() for addr in test_to.split(",") if addr.strip()]
-                  if test_to else digest_config["recipients"][edition])
+    if test_to:
+        recipients = [addr.strip() for addr in test_to.split(",") if addr.strip()]
+    else:
+        recipients = audience.recipients(digest, edition, report_date, digest_config["recipients"][edition])
     if not recipients:
         raise DeliveryError("No recipients configured")
     api_key = os.environ.get("RESEND_API_KEY", "")

@@ -1,11 +1,22 @@
 """Workflow lint for the delivery guarantees that execute on GitHub runners."""
+import contextlib
+import datetime as dt
+import io
+import json
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import yaml
 
+import audience
+import workflow as digest_workflow
+
 
 ROOT = Path(__file__).resolve().parents[2]
+CALLERS = {"revenue": (45, 11), "reviews": (47, 13), "survey": (49, 15),
+           "conversion": (51, 17), "container-credits": (53, 19)}
 
 
 def workflow(name):
@@ -57,7 +68,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(self.reusable["env"]["REPORT_DATE"], "${{ inputs.report_date }}")
 
     def test_callers_dispatch_same_branch_and_manual_both_fans_out(self):
-        for name, pt, ist in [("revenue",45,11), ("reviews",47,13), ("survey",49,15), ("conversion",51,17)]:
+        for name, (pt, ist) in CALLERS.items():
             with self.subTest(name=name):
                 caller = workflow(f"daily-{name}.yml")
                 self.assertEqual([s["cron"] for s in caller["on"]["schedule"]],
@@ -79,7 +90,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_settings_can_query_the_current_runs_creation_time(self):
         self.assertEqual(self.reusable["env"].get("GH_TOKEN"), "${{ github.token }}")
-        for name in ["revenue", "reviews", "survey", "conversion"]:
+        for name in CALLERS:
             with self.subTest(name=name):
                 caller = workflow(f"daily-{name}.yml")
                 settings = next(step for step in caller["jobs"]["gate"]["steps"]
@@ -87,12 +98,18 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertEqual(settings.get("env", {}).get("GH_TOKEN"), "${{ github.token }}")
 
     def test_timing_gates_use_the_report_day_frozen_before_sleep(self):
-        for name in ["revenue", "reviews", "survey", "conversion"]:
+        for name in CALLERS:
             with self.subTest(name=name):
                 jobs = workflow(f"daily-{name}.yml")["jobs"]
                 self.assertEqual(jobs["gate"]["outputs"]["report_date"],
                                  "${{ steps.settings.outputs.report_date }}")
                 first = next(step for step in jobs["gate"]["steps"] if step.get("id") == "timing")
+                self.assertEqual(first["if"], "steps.settings.outputs.dormant != 'true'")
+                self.assertEqual(jobs["gate"]["outputs"]["proceed"],
+                                 "${{ steps.settings.outputs.dormant == 'true' && 'false' || steps.timing.outputs.proceed }}")
+                self.assertEqual(jobs["gate2"]["if"], "needs.gate.outputs.proceed == 'true'")
+                self.assertEqual(jobs["gate2"]["outputs"]["proceed"], "${{ steps.timing.outputs.proceed }}")
+                self.assertEqual(jobs["email"]["if"], "needs.gate2.outputs.proceed == 'true'")
                 self.assertEqual(first["env"].get("REPORT_DATE"), "${{ steps.settings.outputs.report_date }}")
                 self.assertIn('--report-date "$REPORT_DATE"', first["run"])
                 second = next(step for step in jobs["gate2"]["steps"] if step.get("id") == "timing")
@@ -149,6 +166,81 @@ class WorkflowContractTests(unittest.TestCase):
                 envs.extend(step.get("env", {}) for step in job.get("steps", []))
             for env in envs:
                 self.assertNotIn("${{ inputs.to }}", env.values())
+
+
+class AudienceGateTests(unittest.TestCase):
+    def settings(self, now, **overrides):
+        env = {"NOW": now, "RUN_CREATED_AT": now, "GITHUB_RUN_ATTEMPT": "1",
+               "GITHUB_REF": "refs/heads/main", "WORKFLOW": "daily-revenue.yml",
+               "EVENT": "workflow_dispatch", "INPUT_EDITION": "both", "RECOVERY": "true",
+               **overrides}
+        output = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(output):
+            self.assertEqual(digest_workflow.main(["settings"]), 0)
+        return dict(line.split("=", 1) for line in output.getvalue().splitlines())
+
+    def test_recovery_filters_dormant_pt_before_checking_future_dates(self):
+        # 05:30 IST on Dec 20 is still Dec 19 in California.
+        now = "2026-12-20T00:00:00Z"
+        both = self.settings(now, INPUT_DATE="2026-12-20")
+        self.assertEqual(both["dormant"], "false")
+        self.assertEqual(both["report_date"], "2026-12-20")
+        self.assertEqual(json.loads(both["editions"]), [{"edition": "ist", "report_date": "2026-12-20"}])
+        pt = self.settings(now, INPUT_EDITION="pt", INPUT_DATE="2026-12-20")
+        self.assertEqual(pt["dormant"], "true")
+        self.assertEqual(json.loads(pt["editions"]), [])
+        # Without a supplied date the PT leg still targets the live Dec 19 report.
+        self.assertEqual(json.loads(self.settings(now)["editions"]), [
+            {"edition": "pt", "report_date": "2026-12-19"},
+            {"edition": "ist", "report_date": "2026-12-20"},
+        ])
+        next_day = self.settings("2026-12-21T00:00:00Z")
+        self.assertEqual(next_day["report_date"], "2026-12-21")
+        self.assertEqual(json.loads(next_day["editions"]), [{"edition": "ist", "report_date": "2026-12-21"}])
+
+    def test_dry_runs_and_explicit_tests_keep_both_editions(self):
+        for mode in ({"DRY_RUN": "true"}, {"TEST_MODE": "true"}, {"TEST_TO": "test@example.com"}):
+            with self.subTest(mode=mode):
+                result = self.settings("2026-12-21T00:00:00Z", INPUT_DATE="2026-12-20",
+                                       RECOVERY="false", **mode)
+                self.assertEqual(result["dormant"], "false")
+                self.assertEqual(json.loads(result["editions"]), [
+                    {"edition": "pt", "report_date": "2026-12-20"},
+                    {"edition": "ist", "report_date": "2026-12-20"},
+                ])
+
+    def scheduled_wave(self, filename, cron, edition, day, hour, dormant):
+        # IST waves run the previous UTC evening.
+        date = dt.date.fromisoformat(day) - dt.timedelta(days=edition == "ist")
+        now = f"{date}T{hour:02d}:{cron.split()[0]}:00Z"
+        gate = self.settings(now, EVENT="schedule", WORKFLOW=filename, SCHEDULE=cron)
+        self.assertEqual(gate["dormant"], "true" if dormant else "false")
+        matrix = json.loads(gate["editions"])
+        self.assertEqual(matrix, [] if dormant else [{"edition": edition, "report_date": day}])
+        return matrix
+
+    def test_each_cron_wave_covers_each_report_date_with_one_handover_overlap(self):
+        config = digest_workflow.load_config()["digests"]
+        for name in CALLERS:
+            filename = f"daily-{name}.yml"
+            caller = workflow(filename)
+            digests = json.loads(caller["jobs"]["email"]["with"]["digests"])
+            pt, ist = [s["cron"] for s in caller["on"]["schedule"]]
+            for day, expected in [("2026-12-18", ["pt"]), ("2026-12-19", ["pt"]),
+                                  ("2026-12-20", ["ist"]), ("2027-01-03", ["ist"]),
+                                  ("2027-01-04", ["pt", "ist"]), ("2027-01-05", ["pt"])]:
+                for pt_hour, ist_hour in zip((3, 6, 9), (13, 16, 19)):
+                    with self.subTest(caller=name, day=day, wave=pt_hour):
+                        matrix = self.scheduled_wave(filename, pt, "pt", day, pt_hour, "pt" not in expected)
+                        matrix += self.scheduled_wave(filename, ist, "ist", day, ist_hour, False)
+                        for digest in digests:
+                            received = []
+                            for entry in matrix:
+                                edition = entry["edition"]
+                                default = config[digest]["recipients"][edition]
+                                recipients = audience.recipients(digest, edition, entry["report_date"], default)
+                                received.extend(edition for address in recipients if address == audience.MOVE)
+                            self.assertEqual(received, expected, digest)
 
 
 if __name__ == "__main__":

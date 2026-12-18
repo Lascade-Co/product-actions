@@ -55,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     outputs:
-      proceed: ${{ steps.timing.outputs.proceed }}
+      proceed: ${{ steps.settings.outputs.dormant == 'true' && 'false' || steps.timing.outputs.proceed }}
       editions: ${{ steps.settings.outputs.editions }}
       report_date: ${{ steps.settings.outputs.report_date }}
       timezone: ${{ steps.settings.outputs.timezone }}
@@ -77,6 +77,7 @@ jobs:
         run: python3 scripts/common/workflow.py settings
       - name: First timing gate
         id: timing
+        if: steps.settings.outputs.dormant != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ZONE: ${{ steps.settings.outputs.timezone }}
