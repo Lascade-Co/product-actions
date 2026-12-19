@@ -39,8 +39,15 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="UTC")
 
     products = {cfg["id"]: {"revenue": 0.0, "count": 0} for cfg in products_config}
 
+    # The revenue chart returns three tiers: `revenue` (gross), `proceeds`
+    # (after store commission) and `net_revenue` (after commission and taxes).
+    # This digest calls the figure "net revenue" in the email it sends, and the
+    # Lascade rule makes net_revenue the canonical revenue figure everywhere,
+    # so read that tier. Reading `revenue` overstated the number against both
+    # its own label and Dashlytics, which reads `net_revenue` from this same
+    # chart_id on this same endpoint.
     for chart_id, field, key in [
-        ("revenue", "revenue", "revenue"),
+        ("revenue", "net_revenue", "revenue"),
         ("non_subscriptions", "common", "count"),
     ]:
         payload = {
