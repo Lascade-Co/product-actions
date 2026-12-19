@@ -29,7 +29,8 @@ _META = f"https://graph.facebook.com/{META_VERSION}"
 _GOOGLE = f"https://googleads.googleapis.com/{GOOGLE_VERSION}"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _APPLE_TOKEN_URL = "https://appleid.apple.com/auth/oauth2/token"
-_APPLE_API = "https://api.searchads.apple.com/api/v5"
+# Apple Ads Platform API. Campaign Management API v5 is sunset on 2027-01-26.
+_APPLE_API = "https://api.ads.apple.com/v1"
 APPLE = "Apple Search Ads"
 _MICROS = Decimal("1000000")
 _TIMEOUT = 120
@@ -243,7 +244,7 @@ def fetch_google(creds: dict, start: date, end: date, post: Callable = _post_jso
 
 # -------------------------------------------------------- Apple Search Ads
 
-_APPLE_PAGE = 1000
+_APPLE_PAGE = 100
 
 
 def _apple_secret(creds: dict) -> str:
@@ -262,37 +263,47 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
         token = post(_APPLE_TOKEN_URL, None, {}, data={
             "grant_type": "client_credentials", "client_id": creds["client_id"],
             "client_secret": _apple_secret(creds), "scope": "searchadsorg"})["access_token"]
-        headers = {"Authorization": f"Bearer {token}", "X-AP-Context": f"orgId={org}"}
-        acls = get(f"{_APPLE_API}/acls", headers).get("data") or []
-        tz = next((str(o["timeZone"]) for o in acls if str(o.get("orgId")) == org and o.get("timeZone")), None)
-        if not tz:  # day_closed needs the org's real zone
-            return Unavailable(f"{APPLE}: org timezone unavailable")
+        auth = {"Authorization": f"Bearer {token}"}
+        # The old v5 org and its App Store ad account share one id. Match it exactly: the org's
+        # other accounts (Search Ads Basic) were never in this report and must not slip in.
+        acls = get(f"{_APPLE_API}/acls", auth)["result"]["acls"]
+        if not isinstance(acls, list):
+            raise FetchError(f"{APPLE} malformed response")
+        account = next((str(a["adAccount"]["id"]) for a in acls
+                        if str((a.get("adAccount") or {}).get("id")) == org), None)
+        if not account:
+            return Unavailable(f"{APPLE}: ad account unavailable")
+        headers = {**auth, "X-AP-Context": f"adAccountId={account}"}
+        tz = get(f"{_APPLE_API}/ad-accounts/{account}", headers)["result"].get("timezone")
+        if not tz:  # day_closed needs the account's real zone
+            return Unavailable(f"{APPLE}: ad account timezone unavailable")
         rows, offset = [], 0
         while True:
-            payload = post(f"{_APPLE_API}/reports/campaigns", {
-                "startTime": start.isoformat(), "endTime": end.isoformat(), "timeZone": "ORTZ",
-                "granularity": "DAILY", "returnRowTotals": False, "returnGrandTotals": False,
-                "selector": {"orderBy": [{"field": "localSpend", "sortOrder": "DESCENDING"}],
-                             "pagination": {"offset": offset, "limit": _APPLE_PAGE}}}, headers)
+            # No sorting: Apple then orders by campaign id, which keeps pages stable.
+            payload = post(f"{_APPLE_API}/reports/apps/campaigns/query", {
+                "timeRange": {"start": start.isoformat(), "end": end.isoformat(),
+                              "timeZone": "ORTZ", "granularity": "DAILY"},
+                "fields": ["localSpend", "totalInstalls"],
+                "pagination": {"offset": offset, "pageSize": _APPLE_PAGE}}, headers)
             # A truncated or reshaped response must fail the channel, never read as "nothing spent".
-            page = payload["data"]["reportingDataResponse"]["row"]
-            total = payload["pagination"]["totalResults"]
+            page = payload["result"]["rows"]
+            total = payload["pagination"]["totalCount"]
             if not isinstance(page, list) or not isinstance(total, int) or isinstance(total, bool):
                 raise FetchError(f"{APPLE} malformed response")
             if not page and offset < total:
                 raise FetchError(f"{APPLE} malformed response")
             for r in page:
                 meta = r["metadata"]
-                for g in r.get("granularity") or []:
-                    if "localSpend" not in g:  # Apple sends idle days as {"date": ...} only
+                for g in r.get("granularMetrics") or []:
+                    if "localSpend" not in g:  # an idle day may come as {"date": ...} only
                         continue
                     spend = _dec(g["localSpend"]["amount"])
                     # Missing totalInstalls is 0 only because this request succeeded.
                     installs = _dec(g.get("totalInstalls"))
                     if spend == 0 and installs == 0:
                         continue
-                    rows.append(Row(APPLE, org, tz, g["localSpend"]["currency"], str(meta["campaignId"]),
-                                    meta.get("campaignName", ""), date.fromisoformat(g["date"]), spend, installs))
+                    rows.append(Row(APPLE, account, tz, g["localSpend"]["currency"], str(meta["id"]),
+                                    meta.get("name", ""), date.fromisoformat(g["date"]), spend, installs))
             offset += len(page)
             if offset >= total:
                 return rows
