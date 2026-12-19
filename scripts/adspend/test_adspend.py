@@ -496,7 +496,12 @@ ASA_CREDS = {"client_id": "SEARCHADS.x", "team_id": "SEARCHADS.t", "key_id": "ki
              "private_key": _ec_pem()}
 
 
-def _asa_fakes(report_pages, acls=None, token_error=None, report_error=None):
+ACCOUNT = {"result": {"id": 9, "name": "Lascade LLC", "orgId": 9, "timezone": "Asia/Dubai", "currency": "USD"}}
+ACLS = {"result": {"acls": [{"adAccount": {"id": 5, "name": "Search Ads Basic", "orgId": 9}, "roles": ["API Read Only"]},
+                            {"adAccount": {"id": 9, "name": "Lascade LLC", "orgId": 9}, "roles": ["API Read Only"]}]}}
+
+
+def _asa_fakes(report_pages, acls=None, account=None, token_error=None, report_error=None):
     calls = {"post": [], "get": []}
 
     def post(url, body, headers, data=None):
@@ -511,46 +516,58 @@ def _asa_fakes(report_pages, acls=None, token_error=None, report_error=None):
 
     def get(url, headers):
         calls["get"].append((url, headers))
-        return {"data": [{"orgId": 9, "timeZone": "Asia/Dubai"}] if acls is None else acls}
+        if url.endswith("/acls"):
+            return ACLS if acls is None else acls
+        return ACCOUNT if account is None else account
     return post, get, calls
 
 
 def _asa_page(items, total, offset=0):
-    return {"data": {"reportingDataResponse": {"row": items}},
-            "pagination": {"totalResults": total, "startIndex": offset, "itemsPerPage": 1}}
+    return {"result": {"rows": items}, "pagination": {"totalCount": total, "offset": offset, "pageSize": 1}}
 
 
 def _asa_item(cid, name, days):
-    return {"metadata": {"campaignId": cid, "campaignName": name},
-            "granularity": [{"date": dt, "localSpend": {"amount": amt, "currency": "USD"},
-                             **({"totalInstalls": inst} if inst is not None else {})}
-                            for dt, amt, inst in days]}
+    return {"metadata": {"id": cid, "name": name, "adAccountId": 9},
+            "granularMetrics": [{"date": dt, "localSpend": {"amount": amt, "currency": "USD"},
+                                 **({"totalInstalls": inst} if inst is not None else {})}
+                                for dt, amt, inst in days]}
 
 
 def test_fetch_apple_pages_and_parses():
     import jwt
     item = _asa_item(7, "TA - TIER 1 - BRAND - EXACT",
                      [("2026-09-21", "10.5", 2), ("2026-09-22", "12.60", None), ("2026-09-20", "0", 0)])
-    item["granularity"].append({"date": "2026-09-19"})        # idle day: date only
+    item["granularMetrics"].append({"date": "2026-09-19"})    # idle day: date only
     pages = [_asa_page([item], 2),
-             _asa_page([_asa_item(8, "AR - X", [("2026-09-22", "4", 1)])], 2)]
+             _asa_page([_asa_item(8, "AR - X", [("2026-09-22", "4", 1)])], 2, 1)]
     post, get, calls = _asa_fakes(pages)
     rows = f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get)
-    assert [(r.channel, r.timezone, r.currency, r.campaign_id, r.day, r.spend, r.installs) for r in rows] == [
-        ("Apple Search Ads", "Asia/Dubai", "USD", "7", date(2026, 9, 21), D("10.5"), D(2)),
-        ("Apple Search Ads", "Asia/Dubai", "USD", "7", date(2026, 9, 22), D("12.60"), D(0)),
-        ("Apple Search Ads", "Asia/Dubai", "USD", "8", date(2026, 9, 22), D(4), D(1))]   # zero-zero day skipped
+    assert [(r.channel, r.account_id, r.timezone, r.currency, r.campaign_id, r.campaign, r.day, r.spend, r.installs)
+            for r in rows] == [
+        ("Apple Search Ads", "9", "Asia/Dubai", "USD", "7", "TA - TIER 1 - BRAND - EXACT", date(2026, 9, 21), D("10.5"), D(2)),
+        ("Apple Search Ads", "9", "Asia/Dubai", "USD", "7", "TA - TIER 1 - BRAND - EXACT", date(2026, 9, 22), D("12.60"), D(0)),
+        ("Apple Search Ads", "9", "Asia/Dubai", "USD", "8", "AR - X", date(2026, 9, 22), D(4), D(1))]   # zero-zero day skipped
     token_url, _, _, form = calls["post"][0]
     assert form["grant_type"] == "client_credentials" and form["scope"] == "searchadsorg"
     claims = jwt.decode(form["client_secret"], options={"verify_signature": False})
     assert claims["iss"] == "SEARCHADS.t" and claims["sub"] == "SEARCHADS.x" and claims["aud"] == "https://appleid.apple.com"
     assert jwt.get_unverified_header(form["client_secret"])["kid"] == "kid"
-    (_, b1, h1, _), (_, b2, _, _) = calls["post"][1], calls["post"][2]
-    assert h1["X-AP-Context"] == "orgId=9" and h1["Authorization"] == "Bearer T"
-    assert b1["timeZone"] == "ORTZ" and b1["granularity"] == "DAILY" and b1["startTime"] == "2026-09-08"
-    assert b1["returnGrandTotals"] is False and b1["returnRowTotals"] is False
-    assert b1["selector"]["orderBy"][0]["field"] == "localSpend"   # Apple 400s without orderBy
-    assert b1["selector"]["pagination"]["offset"] == 0 and b2["selector"]["pagination"]["offset"] == 1
+    (acl_url, acl_h), (acct_url, acct_h) = calls["get"]
+    assert acl_url == "https://api.ads.apple.com/v1/acls" and "X-AP-Context" not in acl_h
+    assert acct_url == "https://api.ads.apple.com/v1/ad-accounts/9" and acct_h["X-AP-Context"] == "adAccountId=9"
+    (u1, b1, h1, _), (_, b2, _, _) = calls["post"][1], calls["post"][2]
+    assert u1 == "https://api.ads.apple.com/v1/reports/apps/campaigns/query"
+    assert h1["X-AP-Context"] == "adAccountId=9" and h1["Authorization"] == "Bearer T"
+    assert b1["timeRange"] == {"start": "2026-09-08", "end": AD.isoformat(), "timeZone": "ORTZ", "granularity": "DAILY"}
+    assert set(b1["fields"]) == {"localSpend", "totalInstalls"}
+    assert b1["pagination"]["offset"] == 0 and b2["pagination"]["offset"] == 1
+
+
+def test_fetch_apple_uses_only_the_matching_ad_account():
+    # Search Ads Basic sits under the same org; only the account whose id is the configured org counts.
+    post, get, _ = _asa_fakes([], acls={"result": {"acls": [{"adAccount": {"id": 5, "orgId": 9}}]}})
+    out = f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get)
+    assert isinstance(out, Unavailable) and out.reason == "Apple Search Ads: ad account unavailable"
 
 
 def test_fetch_apple_failures_are_sanitized():
@@ -559,21 +576,26 @@ def test_fetch_apple_failures_are_sanitized():
         out = f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get)
         assert isinstance(out, Unavailable) and out.reason.startswith("Apple Search Ads HTTP 40")
         assert ASA_CREDS["private_key"][40:60] not in out.reason
-    post, get, _ = _asa_fakes([], acls=[{"orgId": 1, "timeZone": "Asia/Dubai"}])
+    post, get, _ = _asa_fakes([], account={"result": {"id": 9}})
     out = f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get)
     assert isinstance(out, Unavailable) and "timezone" in out.reason
-    ok_empty = {"data": {"reportingDataResponse": {"row": []}}, "pagination": {"totalResults": 0}}
+    for bad_acls in ({"data": []}, {"result": {"acls": "x"}}):                            # v5-shaped or reshaped ACLs
+        post, get, _ = _asa_fakes([], acls=bad_acls)
+        out = f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get)
+        assert isinstance(out, Unavailable) and out.reason == "Apple Search Ads malformed response", bad_acls
+    ok_empty = {"result": {"rows": []}, "pagination": {"totalCount": 0}}
     post, get, _ = _asa_fakes([ok_empty])
     assert f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get) == []   # genuinely empty = fetched, nothing spent
     bad_pages = [{"unexpected": 1},                                                      # no envelope
-                 {"data": {"reportingDataResponse": {"row": []}}},                       # no pagination
-                 {"data": {"reportingDataResponse": {"row": []}}, "pagination": {"totalResults": "x"}},
-                 {"data": {"reportingDataResponse": {"row": []}}, "pagination": {"totalResults": 5}}]  # empty page before total
+                 {"data": {"reportingDataResponse": {"row": []}}, "pagination": {"totalResults": 0}},  # old v5 shape
+                 {"result": {"rows": []}},                                               # no pagination
+                 {"result": {"rows": []}, "pagination": {"totalCount": "x"}},
+                 {"result": {"rows": []}, "pagination": {"totalCount": 5}}]              # empty page before total
     for page in bad_pages:
         post, get, _ = _asa_fakes([page])
         out = f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get)
         assert isinstance(out, Unavailable) and out.reason == "Apple Search Ads malformed response", page
-    post, get, _ = _asa_fakes([{"data": {"reportingDataResponse": {"row": [{"metadata": {"campaignId": 1}, "granularity": [{"date": "2026-09-22", "localSpend": {"amount": "1"}}]}]}}}])
+    post, get, _ = _asa_fakes([{"result": {"rows": [{"metadata": {"id": 1}, "granularMetrics": [{"date": "2026-09-22", "localSpend": {"amount": "1"}}]}]}}])
     assert isinstance(f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get), Unavailable)
 
 
