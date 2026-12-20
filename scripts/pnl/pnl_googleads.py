@@ -10,13 +10,13 @@ API version, and all this needs is two queries.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Callable, Optional
 
 import requests
 
-from pnl_ad_days import closed_through, published_through
+from pnl_ad_days import closed_through
 from pnl_fx import RateTable, convert_all
 from pnl_money import Amount, SourceValue, Unavailable, to_decimal
 
@@ -25,6 +25,10 @@ _BASE = f"https://googleads.googleapis.com/{API_VERSION}"
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _MICROS = Decimal("1000000")
 _TIMEOUT = 120
+# Google targets hourly cost refreshes (support.google.com/google-ads/answer/2544985).
+# Allow three refreshes after each local midnight. Segmented reports suppress
+# zero-cost rows, so a child's last spend date cannot indicate readiness.
+_COST_LAG = timedelta(hours=3)
 
 CHILDREN_QUERY = """
     SELECT customer_client.id, customer_client.currency_code, customer_client.time_zone
@@ -134,7 +138,7 @@ def fetch_google_ads_daily(
     *,
     now: datetime | None = None,
 ):
-    """Spend through the last published day common to all eligible accounts."""
+    """Spend through the last day past the cost refresh lag for every account."""
     manager = str(creds["login_customer_id"])
     skip = {str(value) for value in creds.get("skip_customer_ids", [])}
     try:
@@ -158,17 +162,18 @@ def fetch_google_ads_daily(
         if not accounts:
             return Unavailable("Google Ads: the MCC returned no eligible child accounts")
 
+        ready = today
         if now is not None:
             today = closed_through(today, now, zones)
             if isinstance(today, Unavailable):
                 return today
+            ready = closed_through(today, now.astimezone(timezone.utc) - _COST_LAG, zones)
+            if isinstance(ready, Unavailable):
+                return Unavailable("no published ad days for one or more accounts")
         start = today.replace(day=1)
         query = DAILY_COST_QUERY.format(start=start.isoformat(), end=today.isoformat())
         by_day = {}
-        account_days = []
         for customer_id, fallback_currency in accounts:
-            days = set()
-            account_days.append(days)
             for row in search(token, customer_id, query):
                 day_text = row.get("segments", {}).get("date")
                 if not day_text:
@@ -180,17 +185,13 @@ def fetch_google_ads_daily(
                 if cost is None or not start <= current <= today:
                     return Unavailable("incomplete daily spend")
                 micros = to_decimal(cost)
-                days.add(current)
                 code = row.get("customer", {}).get("currencyCode") or fallback_currency
                 bucket = by_day.setdefault(current, {})
                 bucket[code] = bucket.get(code, Decimal("0")) + micros / _MICROS
 
-        today = published_through(today, account_days)
-        if isinstance(today, Unavailable):
-            return today
         dates = [
             start + timedelta(days=index)
-            for index in range((today - start).days + 1)
+            for index in range((ready - start).days + 1)
         ]
         result = {}
         blocked_codes = set()

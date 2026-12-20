@@ -4,7 +4,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 from datetime import date, timedelta, timezone
+import json
 import os
+import subprocess
 import sys
 import time
 
@@ -13,7 +15,7 @@ import workflow
 
 START, END = date(2026, 12, 20), date(2027, 1, 4)
 # The legacy job already posted the 20th's card without a dated Actions
-# step. There is no sealed pair for that morning and no email receipt.
+# step. Intentionally no email or backfill on Dec 20. Start both on Dec 21.
 LEGACY_RECEIPTS = {START: {"telegram"}}
 FIRST_LIVE = date(2026, 12, 21)
 IST, PT = "Asia/Kolkata", "America/Los_Angeles"
@@ -21,6 +23,7 @@ SCHEDULES = {"23 7,8,13,16,19 * * *": IST, "11 2,5,8,20,21 * * *": PT}
 WORKFLOW = "daily-marketing-net.yml"
 LABEL = "marketing net"
 CHANNELS = ("email", "telegram")
+STANDBY_LEAD = timedelta(hours=5)
 BUILD = "05:05"
 RELEASE = "06:00"
 
@@ -113,6 +116,30 @@ def attempt_step(day, channel):
     return f"Attempt marketing net {channel} for {day}"
 
 
+def stopped_step(day, channel):
+    return f"No transport marketing net {channel} for {day}"
+
+
+def coverage_step(day, role):
+    return f"Cover marketing net {role} for {day}"
+
+
+def elect(day, env, now):
+    """Reserve at most two waits under the short, per-morning election lock."""
+    if env["EVENT"] != "schedule":
+        return {"role": "manual"}
+    guard(day, env, now)
+    check_schedule(day, env, now)
+    slots = history(day, env["GITHUB_REPOSITORY"]).slots
+    if "primary" not in slots:
+        role = "primary"
+    elif "standby" not in slots and gate.target_for(day, zone_for(day), BUILD) - now <= STANDBY_LEAD:
+        role = "standby"
+    else:
+        return {"role": ""}
+    return {"role": role, "marker": coverage_step(day, role)}
+
+
 def receipt(day, channel):
     return workflow.step_name(LABEL, channel, day, "real")
 
@@ -122,16 +149,50 @@ class History:
     snapshot: str = ""
     attempted: dict = field(default_factory=dict)
     accepted: set = field(default_factory=set)
+    slots: set = field(default_factory=set)
+    interrupted: bool = False
+    had_attempt: bool = False
+
+
+def _read_job(result, day, run_id, job):
+    """Only an explicit pre-POST stop can clear this job's own attempt."""
+    steps = {step["name"]: step.get("conclusion") for step in job.get("steps") or []}
+    succeeded = {name for name, status in steps.items() if status == "success"}
+    for role in ("primary", "standby"):
+        if coverage_step(day, role) in succeeded and job.get("conclusion") not in ("failure", "cancelled"):
+            result.slots.add(role)
+    completed = job.get("status") == "completed" or bool(job.get("conclusion"))
+    for channel in CHANNELS:
+        send = receipt(day, channel)
+        attempt = attempt_step(day, channel)
+        if send in succeeded:
+            result.accepted.add(channel)
+        # The job name survives an omitted or truncated steps list. Include
+        # the previous matrix naming format during rollout.
+        delivery = job.get("name") in (f"Marketing net {channel} for {day}", f"deliver ({channel})", "deliver")
+        incomplete = (completed and delivery and job.get("conclusion") != "skipped"
+                      and not (steps.get("Attempt disabled") == steps.get("Delivery disabled") == "skipped")
+                      and (not steps.get(attempt) or not steps.get(send)))
+        if attempt in succeeded:
+            result.had_attempt = True
+        if incomplete or (attempt in succeeded and stopped_step(day, channel) not in succeeded):
+            result.attempted[channel] = max(int(run_id), result.attempted.get(channel, 0))
+    upload = snapshot_step(day)
+    if upload in succeeded:
+        if result.snapshot not in ("", run_id):
+            raise gate.DedupeUnavailable()
+        result.snapshot = run_id
+    elif build_step(day) in succeeded or steps.get(upload) in ("failure", "cancelled"):
+        if not completed:
+            raise gate.DedupeUnavailable()
+        return True
+    return False
 
 
 def history(day, repo, fetch=gate.gh_json):
-    """One bounded scan of trusted runs, including failed jobs and prior attempts.
-
-    Only a successful dated upload owns the snapshot. Never substitute a
-    similarly named preview, an untrusted artifact or a fresh build on recovery.
-    """
+    """Read trusted dated steps and verify artifacts after interrupted uploads."""
     result = History(accepted=set(LEGACY_RECEIPTS.get(day, ())))
-    built = set()
+    interrupted = set()
     fetch = gate.budgeted_fetch(fetch)
     since = day - timedelta(days=3)
     path = f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?created=>={since}T00:00:00Z"
@@ -143,38 +204,32 @@ def history(day, repo, fetch=gate.gh_json):
             for attempt in range(1, int(run.get("run_attempt", 1)) + 1):
                 jobs = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
                 for job in gate.paginated(fetch, jobs, "jobs"):
-                    for step in job.get("steps") or []:
-                        name = step["name"]
-                        conclusion = step.get("conclusion")
-                        if name == snapshot_step(day) and conclusion != "skipped":
-                            if conclusion != "success" or result.snapshot not in ("", run_id):
-                                raise gate.DedupeUnavailable()
-                            result.snapshot = run_id
-                        if conclusion != "success":
-                            continue
-                        if name == build_step(day):
-                            built.add(run_id)
-                        for channel in CHANNELS:
-                            if name == receipt(day, channel):
-                                result.accepted.add(channel)
-                            if name == attempt_step(day, channel):
-                                # A reconciliation is bound to the most recent attempt.
-                                result.attempted[channel] = max(int(run_id), result.attempted.get(channel, 0))
-        # A runner lost after rendering but before upload must not let a
-        # later trigger substitute newer figures for that original build.
-        if built and built != {result.snapshot}:
-            raise gate.DedupeUnavailable()
+                    if _read_job(result, day, run_id, job):
+                        interrupted.add(run_id)
+        # The runner may have lost the upload acknowledgement. Always prefer
+        # the finalized sealed artifact, never a similarly named dry run.
+        for run_id in interrupted:
+            path = f"repos/{repo}/actions/runs/{run_id}/artifacts"
+            for artifact in gate.paginated(fetch, path, "artifacts"):
+                if artifact["name"] != "marketing-net-message" or artifact["expired"]:
+                    continue
+                if artifact["size_in_bytes"] > 0:
+                    if result.snapshot not in ("", run_id):
+                        raise gate.DedupeUnavailable()
+                    result.snapshot = run_id
+        result.interrupted = bool(interrupted) and not result.snapshot
     except Exception:
         raise gate.DedupeUnavailable("Cannot verify marketing net delivery history") from None
     return result
 
 
 def snapshot(day, env, now):
-    """Called inside the date's build lock. Recovery may only read."""
+    """Replace a lost upload only inside the date lock, before any send."""
     guard(day, env, now)
     check_schedule(day, env, now)
     previous = history(day, env["GITHUB_REPOSITORY"])
-    if not previous.snapshot and (env["EVENT"] != "schedule" or previous.attempted or previous.accepted):
+    no_build = env["EVENT"] != "schedule" and not previous.interrupted
+    if not previous.snapshot and (no_build or previous.had_attempt or previous.attempted or previous.accepted):
         raise workflow.SettingsError("No recoverable sealed snapshot; refusing to rebuild")
     return {"build": str(not previous.snapshot).lower(),
             "run_id": previous.snapshot or env["GITHUB_RUN_ID"],
@@ -196,27 +251,50 @@ def pending(day, channel, env, now):
                         and env.get("CONFIRMED_MISSING") == f"{channel}:{attempt}"):
         raise workflow.SettingsError(f"Reconcile {channel} attempt in run {attempt} before retrying")
     return {"send": "true", "attempt_step": attempt_step(day, channel),
-            "send_step": receipt(day, channel)}
+            "send_step": receipt(day, channel), "stopped_step": stopped_step(day, channel)}
+
+
+def _fetch_jobs(path, deadline):
+    remaining = (deadline - gate.now_utc()).total_seconds()
+    if remaining <= 0:
+        raise TimeoutError()
+    response = subprocess.run(["gh", "api", path], capture_output=True, check=True,
+                              timeout=min(8, remaining))
+    return json.loads(response.stdout)
+
+
+def _verify_marker(env, marker, deadline):
+    """Do not release a lock or start a POST on an unobservable marker."""
+    path = f"repos/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}/attempts/1/jobs"
+    for _ in range(60):
+        if gate.now_utc() >= deadline:
+            break
+        try:
+            for job in gate.paginated(lambda url: _fetch_jobs(url, deadline), path, "jobs"):
+                if any(step["name"] == marker and step["conclusion"] == "success"
+                       for step in job.get("steps") or []):
+                    return
+        except (OSError, subprocess.SubprocessError, ValueError, gate.DedupeUnavailable):
+            pass
+        remaining = (deadline - gate.now_utc()).total_seconds()
+        if remaining > 0:
+            time.sleep(min(2, remaining))
+    raise workflow.SettingsError("Delivery attempt could not be verified")
 
 
 def verify_attempt(day, channel, env):
-    """Require the previous Actions step to be durable before issuing the POST."""
+    """Poll from 05:58 until two seconds before release, or 118s on recovery."""
     if env["GITHUB_RUN_ATTEMPT"] != "1":
         raise workflow.SettingsError("Refusing a rerun")
-    path = f"repos/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}/attempts/1/jobs"
-    for retry in range(6):
-        if retry:
-            time.sleep(2)
-        for job in gate.paginated(gate.gh_json, path, "jobs"):
-            if any(step["name"] == attempt_step(day, channel) and step["conclusion"] == "success"
-                   for step in job.get("steps") or []):
-                return
-    raise workflow.SettingsError("Delivery attempt could not be verified")
+    deadline = gate.now_utc() + timedelta(seconds=118)
+    if env["EVENT"] == "schedule":
+        deadline = min(deadline, release(day) - timedelta(seconds=2))
+    _verify_marker(env, attempt_step(day, channel), deadline)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("settings", "snapshot", "pending"))
+    parser.add_argument("command", choices=("settings", "elect", "confirm", "wait", "snapshot", "pending"))
     parser.add_argument("--channel", choices=CHANNELS)
     args = parser.parse_args()
     env = os.environ
@@ -224,8 +302,12 @@ def main():
         now = gate.now_utc()
         if args.command == "settings":
             values = settings(env, now)
-            if env["EVENT"] == "schedule" and values["dormant"] == "false":
-                arm(date.fromisoformat(values["report_date"]), now)
+        elif args.command == "elect":
+            values = elect(date.fromisoformat(env["REPORT_DATE"]), env, now)
+        elif args.command == "confirm":
+            return _verify_marker(env, env["MARKER"], now + timedelta(seconds=60))
+        elif args.command == "wait":
+            return arm(date.fromisoformat(env["REPORT_DATE"]), now)
         elif args.command == "snapshot":
             values = snapshot(date.fromisoformat(env["REPORT_DATE"]), env, now)
         else:

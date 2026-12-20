@@ -1,6 +1,7 @@
 """Exercise the workflow's real cron expressions, gates and local release offline."""
 import random
 from datetime import date, datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -26,7 +27,15 @@ def test_email_is_opt_in_on_dispatch_only():
         assert inputs[flag]["default"] == "false"
     jobs = WORKFLOW["jobs"]
     assert WORKFLOW["permissions"]["actions"] == "read"
-    assert jobs["arm"]["timeout-minutes"] == "350"
+    assert jobs["arm"]["timeout-minutes"] == jobs["elect"]["timeout-minutes"] == "5"
+    assert jobs["elect"]["concurrency"] == {
+        "group": "marketing-net-elect-${{ needs.arm.outputs.mode }}-${{ needs.arm.outputs.report_date }}",
+        "cancel-in-progress": "false",
+    }
+    assert jobs["bridge"]["timeout-minutes"] == "350"
+    assert jobs["bridge"]["if"] == "needs.elect.outputs.role != ''"
+    assert jobs["gate"]["needs"] == ["arm", "bridge"]
+    assert jobs["gate2"]["needs"] == ["arm", "gate"]
     for phase, name in enumerate(("gate", "gate2"), 1):
         job = jobs[name]
         assert int(job["timeout-minutes"]) == 350
@@ -61,7 +70,8 @@ def test_email_is_opt_in_on_dispatch_only():
     assert upload["with"]["if-no-files-found"] == "error"
     assert upload["with"]["retention-days"] == "7"
     assert job["outputs"]["snapshot_run"] == "${{ steps.snapshot.outputs.run_id }}"
-    assert "appstore-validated-v1-" in PATH.read_text()
+    assert "actions/cache" not in PATH.read_text()
+    assert ".appstore-cache" not in PATH.read_text()
 
     channel = jobs["deliver"]
     assert channel["needs"] == ["arm", "post"]
@@ -85,6 +95,10 @@ def test_email_is_opt_in_on_dispatch_only():
         assert step["if"] == "steps.pending.outputs.send == 'true'"
     assert '--send "$CHANNEL"' in send["run"]
     assert "matrix.channel == 'email' && secrets.RESEND_API_KEY" in send["env"]["RESEND_API_KEY"]
+    stop = next(s for s in steps if "outputs.stopped_step" in s.get("name", ""))
+    assert "steps.transport.outputs.no_transport == 'true'" in stop["if"]
+    assert steps.index(send) < steps.index(stop) and send["id"] == "transport"
+    assert channel["name"] == "Marketing net ${{ matrix.channel }} for ${{ needs.arm.outputs.report_date }}"
     assert jobs["done"]["needs"] == ["arm", "deliver"]
     assert jobs["done"]["steps"][1]["name"] == "Deliver marketing net for ${{ needs.arm.outputs.report_date }}"
 
@@ -107,30 +121,48 @@ def scheduled(now, cron):
 @pytest.mark.parametrize("delay", [0, 488, 896, -544, "jan5", "independent", "drop-first", "drop-second"],
                          ids=["on-time", "22:08", "04:56-next", "04:56-early", "jan5-delayed",
                               "independent-drift-and-drops", "first-dropped", "second-dropped"])
-def test_every_morning_across_both_moves(monkeypatch, delay):
-    first = datetime(2026, 12, 18, tzinfo=timezone.utc)
-    last = datetime(2027, 1, 8, tzinfo=timezone.utc)
-    # Exercise the complete requested calendar independently from the rollout
-    # floor. The actual production start and legacy receipts are tested below.
-    monkeypatch.setattr(clock, "FIRST_LIVE", first.date())
+@pytest.mark.parametrize("begin,end,live", [
+    (date(2026, 12, 18), date(2027, 1, 8), date(2026, 12, 21)),
+    (date(2027, 3, 12), date(2027, 3, 16), date(2027, 3, 12)),
+    (date(2027, 11, 5), date(2027, 11, 9), date(2027, 11, 5)),
+], ids=["rollout", "spring-forward", "fall-back"])
+def test_every_morning_across_both_moves(monkeypatch, delay, begin, end, live):
+    first = datetime.combine(begin, datetime.min.time(), tzinfo=timezone.utc)
+    last = datetime.combine(end, datetime.min.time(), tzinfo=timezone.utc)
     rng = random.Random(42)
-    receipts = set()
-    delivered = []
-    histories = {}
-    monkeypatch.setattr(clock, "history", lambda day, repo: histories.setdefault(day, clock.History()))
+    delivered, posts = [], []
+    repo = "org/repo"
+    jobs = {}
+
+    def fetch(path):
+        if "/runs?" in path:
+            return {"workflow_runs": [
+                dict(id=run, head_branch="main", event="schedule", head_repository={"full_name": repo})
+                for run in jobs
+            ]}
+        return {"jobs": jobs[path.split("/runs/")[1].split("/")[0]]}
+
+    def record(run, name, *markers):
+        steps = [{"name": marker, "conclusion": "success"} for marker in markers]
+        jobs.setdefault(run, []).append({"name": name, "steps": steps, "conclusion": "success"})
+
+    monkeypatch.setattr(clock, "history", partial(clock.history, fetch=fetch))
+    monkeypatch.setattr(clock, "_fetch_jobs", lambda path, deadline: fetch(path))
+    monkeypatch.setattr(gate, "already_sent", partial(gate.already_sent, fetch=fetch, repo=repo))
+    monkeypatch.setattr(marketing_net, "snapshot_sender", lambda channel, day:
+                        lambda: posts.append((day, channel, gate.now_utc())))
     output = {}
     monkeypatch.setattr(gate, "emit", lambda **values: output.update(values))
-    monkeypatch.setattr(gate, "already_sent", lambda day, now, *, sent_step, workflow:
-                        f"{sent_step}{day}" in receipts)
 
     def advance(seconds):
         assert 0 <= seconds <= 340 * 60
         monkeypatch.setenv("NOW", (gate.now_utc() + timedelta(seconds=seconds)).isoformat())
 
     monkeypatch.setattr(gate.time, "sleep", advance)
-    # Overlap the starts as Actions does. All candidates may pass both gates
-    # before any can send. Serialize only the post jobs, ordered by readiness.
-    ready = []
+    # Elect in actual arrival order, then allow both winners through the
+    # gates before either can post. The date and channel locks serialize sends.
+    arrivals, ready = [], []
+    waits = {}
     for start, cron in cron_starts(first - timedelta(days=2), last + timedelta(days=1)):
         if delay == "jan5":
             minutes = 896 if start.date() == date(2027, 1, 5) else 0
@@ -145,8 +177,10 @@ def test_every_morning_across_both_moves(monkeypatch, delay):
             minutes = 896
         else:
             minutes = delay
-        now = start + timedelta(minutes=minutes)
-        env = scheduled(now, cron)
+        arrivals.append((start + timedelta(minutes=minutes), cron))
+
+    for run_id, (now, cron) in enumerate(sorted(arrivals), 1):
+        env = dict(scheduled(now, cron), GITHUB_RUN_ID=str(run_id))
         monkeypatch.setenv("NOW", now.isoformat())
         settings = clock.settings(env, gate.now_utc())
         if settings["dormant"] == "true":
@@ -155,7 +189,18 @@ def test_every_morning_across_both_moves(monkeypatch, delay):
         if not first.date() <= day <= last.date():
             continue
         zone = settings["timezone"]
-        clock.arm(day, now)
+        assert day >= live
+        choice = clock.elect(day, env, now)
+        role = choice["role"]
+        if not role:
+            continue
+        assert role not in clock.history(day, repo).slots
+        record(str(run_id), "elect", choice["marker"])
+        clock._verify_marker(env, choice["marker"], now + timedelta(seconds=60))
+        if role == "primary":
+            clock.arm(day, now)
+        else:
+            assert role == "standby" and "primary" in clock.history(day, repo).slots
         for phase in ("1", "2"):
             output.clear()
             gate.main(["--phase", phase, "--event", "schedule", "--workflow", clock.WORKFLOW,
@@ -165,38 +210,58 @@ def test_every_morning_across_both_moves(monkeypatch, delay):
                 break
             assert output["report_date"] == day
         else:
+            waited = gate.now_utc() - now
+            assert waited <= timedelta(hours=17 if role == "primary" else 5)
+            waits[day] = waits.get(day, timedelta()) + waited
             ready.append((gate.now_utc(), day, zone, env))
 
     for now, day, zone, env in sorted(ready, key=lambda item: item[0]):
         owner = clock.snapshot(day, env, now)
-        previous = histories[day]
+        previous = clock.history(day, repo)
         assert (owner["build"] == "true") == (not previous.snapshot)
-        previous.snapshot = owner["run_id"]
-        env["SNAPSHOT_RUN"] = previous.snapshot
+        run = env["GITHUB_RUN_ID"]
+        if owner["build"] == "true":
+            record(run, "post", owner["build_step"], owner["upload_step"])
+        env["SNAPSHOT_RUN"] = owner["run_id"]
         checks = {channel: clock.pending(day, channel, env, now) for channel in clock.CHANNELS}
         assert checks["email"]["send"] == checks["telegram"]["send"]
         if checks["email"]["send"] == "false":
             continue
-        monkeypatch.setenv("NOW", (now + timedelta(minutes=20)).isoformat())
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
         monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
-        hold.hold_until(day, zone, "05:58")
-        assert gate.now_utc() < clock.release(day)
-        hold.hold_until(day, zone, clock.RELEASE)
-        marketing_net.check_deadline(day)
-        delivered.append((day, gate.now_utc()))
         for channel, check in checks.items():
-            receipts.add(check["send_step"])
-            previous.accepted.add(channel)
-        receipts.add(clock.receipt(day, ""))
+            monkeypatch.setenv("NOW", (now + timedelta(minutes=20)).isoformat())
+            marketing_net.release_snapshot(channel, day, preflight=True)
+            assert gate.now_utc() < clock.release(day)
+            job = f"Marketing net {channel} for {day}"
+            record(run, job, check["attempt_step"])
+            marketing_net.release_snapshot(channel, day)
+            jobs[run][-1]["steps"].append({"name": check["send_step"], "conclusion": "success"})
+            waits[day] += gate.now_utc() - now - timedelta(minutes=20)
+        delivered.append((day, gate.now_utc()))
+        record(run, "done", clock.receipt(day, ""))
+        assert clock.history(day, repo).accepted == {"email", "telegram"}
 
-    assert len(delivered) == 22
+    assert posts == [(day, channel, actual) for day, actual in delivered for channel in clock.CHANNELS]
+    assert len(delivered) == (end - live).days + 1
+    assert max(waits.values()) <= timedelta(hours=23, minutes=50)
+    print("peak runner wait", max(waits.values()))
     for index, (day, actual) in enumerate(delivered):
-        assert day == first.date() + timedelta(days=index)
+        assert day == live + timedelta(days=index)
         ist = date(2026, 12, 20) <= day <= date(2027, 1, 4)
-        assert actual == datetime(day.year, day.month, day.day, 0 if ist else 14,
+        pt_hour = 13 if date(2027, 3, 14) <= day < date(2027, 11, 7) else 14
+        assert actual == datetime(day.year, day.month, day.day, 0 if ist else pt_hour,
                                   30 if ist else 0, tzinfo=timezone.utc)
-    assert dict(delivered)[date(2027, 1, 4)].isoformat() == "2027-01-04T00:30:00+00:00"
-    assert dict(delivered)[date(2027, 1, 5)].isoformat() == "2027-01-05T14:00:00+00:00"
+    if begin == date(2026, 12, 18):
+        assert len(delivered) == 19
+        assert clock.history(begin, repo).accepted == set()
+        assert clock.history(begin + timedelta(days=1), repo).accepted == set()
+        assert clock.history(clock.START, repo).accepted == {"telegram"}
+        assert dict(delivered)[date(2027, 1, 4)].isoformat() == "2027-01-04T00:30:00+00:00"
+        assert dict(delivered)[date(2027, 1, 5)].isoformat() == "2027-01-05T14:00:00+00:00"
+    if delay == 0:
+        assert all(clock.history(day, repo).slots == {"primary", "standby"} for day, _ in delivered)
 
 
 def test_pacific_release_tracks_daylight_time():
@@ -268,6 +333,10 @@ def test_transition_from_legacy_card_is_explicit_and_has_no_recovery_bypass():
             live.append(value["report_date"])
     assert min(live) == "2026-12-21"
     assert clock.release(clock.FIRST_LIVE).astimezone(timezone.utc).isoformat() == "2026-12-21T00:30:00+00:00"
+    # At 18:00 UTC on the 20th only the 19:23 IST-window cron remains.
+    remaining = [start for start, cron in cron_starts(first, first + timedelta(days=2))
+                 if start > now and clock.settings(scheduled(start, cron), start).get("report_date") == "2026-12-21"]
+    assert remaining == [datetime(2026, 12, 20, 19, 23, tzinfo=timezone.utc)]
 
 
 def test_snapshot_never_rebuilt_after_upload_even_if_no_receipts(monkeypatch):
@@ -330,7 +399,7 @@ def test_attempt_must_be_visible_before_network_send(monkeypatch):
     day = date(2027, 1, 5)
     env = recovery(day, datetime(2027, 1, 5, 15, tzinfo=timezone.utc))
     step = {"name": clock.attempt_step(day, "telegram"), "conclusion": "skipped"}
-    monkeypatch.setattr(gate, "gh_json", lambda path: {"jobs": [{"steps": [step]}]})
+    monkeypatch.setattr(clock, "_fetch_jobs", lambda path, deadline: {"jobs": [{"steps": [step]}]})
     monkeypatch.setattr(clock.time, "sleep", lambda seconds: None)
     with pytest.raises(workflow.SettingsError, match="could not be verified"):
         clock.verify_attempt(day, "telegram", env)
@@ -339,8 +408,11 @@ def test_attempt_must_be_visible_before_network_send(monkeypatch):
     with pytest.raises(workflow.SettingsError, match="could not be verified"):
         clock.verify_attempt(day, "email", env)
 
+
 @pytest.mark.parametrize("conclusion", ["cancelled", "failure", "skipped", None])
 def test_interrupted_snapshot_cannot_be_replaced(conclusion):
+    # Missing job completion and no verifiable artifacts list. A replacement
+    # remains forbidden until we can prove the upload is over and absent.
     day = date(2027, 1, 31)
     repo = "org/repo"
 
@@ -355,3 +427,132 @@ def test_interrupted_snapshot_cannot_be_replaced(conclusion):
 
     with pytest.raises(gate.DedupeUnavailable):
         clock.history(day, repo, fetch)
+
+
+# Keep the real scanner when passing each successive history to snapshot/pending.
+def scanned(day, jobs, artifacts=(), scan=clock.history):
+    repo = "org/repo"
+
+    def fetch(path):
+        if "/runs?" in path:
+            return {"workflow_runs": [dict(id=42, head_branch="main", event="schedule",
+                                           head_repository={"full_name": repo})]}
+        if "/42/artifacts?" in path:
+            return {"artifacts": list(artifacts)}
+        assert "/42/attempts/1/jobs" in path
+        return {"jobs": jobs}
+
+    return scan(day, repo, fetch)
+
+
+@pytest.mark.parametrize("outcome", ["cancelled", "failure", "skipped", None])
+def test_completed_interrupted_upload_requires_verified_absence_and_no_attempt(monkeypatch, outcome):
+    now = datetime(2027, 1, 31, 13, 5, tzinfo=timezone.utc)
+    day = now.date()
+    steps = [{"name": clock.build_step(day), "conclusion": "success"}]
+    if outcome:
+        steps.append({"name": clock.snapshot_step(day), "conclusion": outcome})
+    jobs = [{"status": "completed", "conclusion": "failure", "steps": steps}]
+    history = scanned(day, jobs)
+    monkeypatch.setattr(clock, "history", lambda *_: history)
+    scheduled_env = scheduled(now, "11 2,5,8,20,21 * * *")
+    later = now + timedelta(hours=2)
+    for env, at in ((scheduled_env, now), (recovery(day, later), later)):
+        assert clock.snapshot(day, env, at)["build"] == "true"
+        assert clock.snapshot(day, env, at)["run_id"] == env["GITHUB_RUN_ID"]
+    artifact = dict(name="marketing-net-message", size_in_bytes=512, expired=False)
+    history = scanned(day, jobs, [artifact])
+    assert clock.snapshot(day, scheduled_env, now)["build"] == "false"
+    assert clock.snapshot(day, scheduled_env, now)["run_id"] == "42"
+    jobs.append({"steps": [{"name": clock.attempt_step(day, "telegram"), "conclusion": "success"}]})
+    history = scanned(day, jobs)
+    for env, at in ((scheduled_env, now), (recovery(day, later), later)):
+        with pytest.raises(workflow.SettingsError, match="refusing to rebuild"):
+            clock.snapshot(day, env, at)
+
+
+@pytest.mark.parametrize("job_name", ["Marketing net telegram for 2027-01-05", "deliver (telegram)"])
+@pytest.mark.parametrize("details", [{}, {"steps": []}, {"steps": [{"name": "Checkout", "conclusion": "success"}]}])
+def test_missing_completed_channel_details_require_explicit_reconciliation(monkeypatch, job_name, details):
+    now = datetime(2027, 1, 5, 15, tzinfo=timezone.utc)
+    day = now.date()
+    history = scanned(day, [
+        {"steps": [{"name": clock.snapshot_step(day), "conclusion": "success"}]},
+        {"name": job_name, "status": "completed", "conclusion": "success", **details},
+    ])
+    monkeypatch.setattr(clock, "history", lambda *_: history)
+    env = recovery(day, now)
+    assert clock.pending(day, "email", env, now)["send"] == "true"
+    with pytest.raises(workflow.SettingsError, match="Reconcile telegram attempt in run 42"):
+        clock.pending(day, "telegram", env, now)
+    env["CONFIRMED_MISSING"] = "telegram:42"
+    assert clock.pending(day, "telegram", env, now)["send"] == "true"
+
+
+def test_attempt_visibility_can_lag_until_just_before_release(monkeypatch):
+    now = datetime(2027, 1, 5, 13, 58, tzinfo=timezone.utc)
+    day = now.date()
+    env = scheduled(now, "11 2,5,8,20,21 * * *")
+    monkeypatch.setenv("NOW", now.isoformat())
+
+    def advance(seconds):
+        monkeypatch.setenv("NOW", (gate.now_utc() + timedelta(seconds=seconds)).isoformat())
+
+    def fetch(path, deadline):
+        assert deadline == clock.release(day) - timedelta(seconds=2)
+        if gate.now_utc() < now + timedelta(seconds=116):
+            return {"jobs": []}
+        step = {"name": clock.attempt_step(day, "telegram"), "conclusion": "success"}
+        return {"jobs": [{"steps": [step]}]}
+
+    monkeypatch.setattr(clock, "_fetch_jobs", fetch)
+    monkeypatch.setattr(clock.time, "sleep", advance)
+    clock.verify_attempt(day, "telegram", env)
+    assert gate.now_utc() == now + timedelta(seconds=116)
+    with pytest.raises(workflow.SettingsError, match="could not be verified"):
+        clock.verify_attempt(day, "email", env)
+    assert gate.now_utc() == now + timedelta(seconds=118)
+
+
+def test_only_pretransport_failures_allow_retry(monkeypatch):
+    now = datetime(2027, 1, 5, 15, tzinfo=timezone.utc)
+    day = now.date()
+    channel = "telegram"
+    env = recovery(day, now)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("RECOVERY", "true")
+    calls = []
+    outputs = {}
+
+    def send():
+        calls.append("POST")
+        raise TimeoutError()
+
+    def unverified(*_):
+        raise workflow.SettingsError("No marker")
+
+    monkeypatch.setattr(gate, "emit", lambda **values: outputs.update(values))
+    monkeypatch.setattr(marketing_net, "snapshot_sender", lambda *_: send)
+    monkeypatch.setattr(clock, "verify_attempt", unverified)
+    with pytest.raises(workflow.SettingsError, match="No marker"):
+        marketing_net.release_snapshot(channel, day)
+    assert outputs == {"no_transport": "true"} and calls == []
+    steps = [
+        {"name": clock.attempt_step(day, channel), "conclusion": "success"},
+        {"name": clock.receipt(day, channel), "conclusion": "failure"},
+        {"name": clock.stopped_step(day, channel), "conclusion": "success"},
+    ]
+    jobs = [{"steps": [{"name": clock.snapshot_step(day), "conclusion": "success"}]},
+            {"name": f"Marketing net telegram for {day}", "conclusion": "failure", "steps": steps}]
+    previous = scanned(day, jobs)
+    monkeypatch.setattr(clock, "history", lambda *_: previous)
+    assert clock.pending(day, channel, env, now)["send"] == "true"
+    outputs.clear()
+    monkeypatch.setattr(clock, "verify_attempt", lambda *_: None)
+    with pytest.raises(TimeoutError):
+        marketing_net.release_snapshot(channel, day)
+    assert outputs == {} and calls == ["POST"]
+    steps[-1]["conclusion"] = "skipped"
+    previous = scanned(day, jobs)
+    with pytest.raises(workflow.SettingsError, match="Reconcile telegram"):
+        clock.pending(day, channel, env, now)

@@ -57,7 +57,7 @@ defaults:
 jobs:
   arm:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 5
     outputs:
       dormant: ${{ steps.settings.outputs.dormant }}
       report_date: ${{ steps.settings.outputs.report_date }}
@@ -80,9 +80,66 @@ jobs:
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
-  gate:
+  # Serialize only the election. One primary can bridge up to 17 hours,
+  # one standby can join within five hours of build. All other starts exit.
+  elect:
     needs: arm
     if: needs.arm.outputs.dormant == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: marketing-net-elect-${{ needs.arm.outputs.mode }}-${{ needs.arm.outputs.report_date }}
+      cancel-in-progress: false
+    outputs:
+      role: ${{ steps.choice.outputs.role }}
+    env:
+      REPORT_DATE: ${{ needs.arm.outputs.report_date }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/common
+      - name: Choose coverage
+        id: choice
+        run: python3 scripts/common/pnl_editions.py elect
+      - name: ${{ steps.choice.outputs.marker || 'No reservation' }}
+        if: steps.choice.outputs.marker != ''
+        run: echo "Reserved a wait"
+      - name: Check reservation before releasing the lock
+        if: steps.choice.outputs.marker != ''
+        env:
+          MARKER: ${{ steps.choice.outputs.marker }}
+        run: python3 scripts/common/pnl_editions.py confirm
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  bridge:
+    needs: [arm, elect]
+    if: needs.elect.outputs.role != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/common
+      - name: Wait until the two timing gates can take over
+        if: needs.elect.outputs.role == 'primary'
+        env:
+          REPORT_DATE: ${{ needs.arm.outputs.report_date }}
+        run: python3 scripts/common/pnl_editions.py wait
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  gate:
+    needs: [arm, bridge]
     runs-on: ubuntu-latest
     timeout-minutes: 350
     outputs:
@@ -203,16 +260,8 @@ jobs:
           secret-path: /
           export-type: env
 
-      - name: Restore the App Store day cache
-        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
-        # A published day is immutable, so without this a run on the 28th
-        # re-downloads 27 unchanging reports. Keyed per run so each saves a fresh
-        # entry; restore-keys pulls the newest prior one.
-        uses: actions/cache@v6
-        with:
-          path: .appstore-cache
-          key: appstore-validated-v1-${{ github.run_id }}
-          restore-keys: appstore-validated-v1-
+      # Keep App Store day files on this ephemeral runner only. Pull
+      # requests can restore shared base-branch Actions caches.
 
       # Payment keys live outside the root that daily-ad-spend imports, so they
       # are not exported into that job. They are NOT access-isolated from it:
@@ -269,6 +318,7 @@ jobs:
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
   deliver:
+    name: Marketing net ${{ matrix.channel }} for ${{ needs.arm.outputs.report_date }}
     needs: [arm, post]
     if: needs.arm.outputs.mode == 'real' && needs.post.outputs.snapshot_run != ''
     runs-on: ubuntu-latest
@@ -356,11 +406,15 @@ jobs:
 
       # Each channel's own delivery step is its receipt. No cross-channel wait.
       - name: ${{ steps.pending.outputs.send_step || 'Delivery disabled' }}
+        id: transport
         if: steps.pending.outputs.send == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RESEND_API_KEY: ${{ matrix.channel == 'email' && secrets.RESEND_API_KEY || '' }}
         run: python3 scripts/pnl/marketing_net.py --send "$CHANNEL" --delivery-date "$REPORT_DATE"
+      - name: ${{ steps.pending.outputs.stopped_step || 'No stop marker' }}
+        if: failure() && steps.transport.outcome == 'failure' && steps.transport.outputs.no_transport == 'true'
+        run: echo "Stopped before contacting provider"
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 

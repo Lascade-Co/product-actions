@@ -69,19 +69,27 @@ def test_phone_subject_with_exclusions_uses_the_comparable_difference():
     report, data = fixture(today, extra_sales=12000, extra_march_sales=15000,
                            exclusions=("Web (Stripe)", "Apple Search Ads"))
     subject, html, text = render(report, data, today)
-    assert subject == "Marketing net · 04 Aug — $12,028 · Comparable -$3,000 vs Mar"
+    assert subject == "Marketing net Tue 4 Aug $12,028 ($12,020—$3,000 below March)"
     assert len(subject) <= 60
     summary = "$12,028 net · Comparable net $12,020, $3,000 below March"
     assert E.open_body(f"Aug 1–4 · {summary}") in html
     assert summary in text.splitlines()
 
 
+def test_long_subject_preserves_the_exact_basis_and_difference():
+    today = date(2026, 8, 4)
+    report, data = fixture(today, extra_sales=120000, extra_march_sales=150001,
+                           exclusions=("Web (Stripe)", "Apple Search Ads"))
+    subject, _, _ = render(report, data, today)
+    assert subject == "Marketing net Tue 4 Aug $120,028 ($120,020—$30,001 below March)"
+
+
 @pytest.mark.parametrize("march_extra, expected", [
-    (0, "$20 matches March"),  # Only the comparable amount is level.
-    (-5, "+$5 vs Mar"),        # Both are above March.
-    (8, "-$8 vs Mar"),         # Only the headline equals March.
-    (3, "-$3 vs Mar"),         # Headline and comparison straddle March.
-    (10, "-$10 vs Mar"),       # Both are below March.
+    (0, "level with March"),  # Only the comparable amount is level.
+    (-5, "$5 above March"),   # Both are above March.
+    (8, "$8 below March"),    # Only the headline equals March.
+    (3, "$3 below March"),    # Headline and comparison straddle March.
+    (10, "$10 below March"),  # Both are below March.
 ])
 def test_subject_attributes_the_delta_to_the_comparable_basis(march_extra, expected):
     today = date(2026, 8, 4)
@@ -90,7 +98,7 @@ def test_subject_attributes_the_delta_to_the_comparable_basis(march_extra, expec
     # $28 minus $20 of Stripe revenue plus $12 of excluded ad spend = $20.
     assert report["comparison"]["current_net"] == Amount(Decimal(20))
     subject, _, _ = render(report, data, today)
-    assert subject == f"Marketing net · 04 Aug — $28 · Comparable {expected}"
+    assert subject == f"Marketing net Tue 4 Aug $28 ($20—{expected})"
     assert len(subject) <= 60
 
 

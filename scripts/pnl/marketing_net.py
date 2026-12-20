@@ -311,12 +311,70 @@ def prepare_telegram(report, chart_data, *, dry_run=False):
     return lambda: send_telegram(html, png, chart_images)
 
 
+def _encode_value(value):
+    if isinstance(value, Amount):
+        return {"usd": str(value.usd)}
+    if isinstance(value, Unavailable):
+        return {"reason": value.reason}
+    if isinstance(value, Decimal):
+        return {"decimal": str(value)}
+    if isinstance(value, date):
+        return {"date": value.isoformat()}
+    raise TypeError("Unsupported report value")
+
+
+def _decode_value(obj):
+    if obj.keys() == {"usd"}:
+        return Amount(Decimal(obj["usd"]))
+    if obj.keys() == {"reason"}:
+        return Unavailable(obj["reason"])
+    if obj.keys() == {"decimal"}:
+        return Decimal(obj["decimal"])
+    if obj.keys() == {"date"}:
+        return date.fromisoformat(obj["date"])
+    # JSON stringifies the integer day numbers in the chart series.
+    return {int(k) if k.isdigit() else k: v for k, v in obj.items()}
+
+
+def _prepare_channel(channel, day):
+    # Read a fresh copy for each renderer. Neither can change the other's
+    # inputs, even if it fails part way through preparing a message.
+    data = json.loads(Path("out/report.json").read_text(), object_hook=_decode_value)
+    if data["delivery_day"] != day:
+        raise ConfigError("Wrong snapshot date")
+    if channel == "email":
+        prepare_email(data["report"], data["charts"], day - timedelta(days=1), day)
+    else:
+        prepare_telegram(data["report"], data["charts"])
+
+
+def prepare_snapshot(report, charts, day):
+    """Seal the shared renderer inputs even if one or both templates fail."""
+    Path("out").mkdir(exist_ok=True, mode=0o700)
+    Path("out/delivery-date").write_text(day.isoformat())
+    Path("out/report.json").write_text(json.dumps({
+        "delivery_day": day, "report": report, "charts": charts,
+    }, default=_encode_value))
+    for channel in pnl_editions.CHANNELS:
+        try:
+            _prepare_channel(channel, day)
+        except Exception as exc:
+            # Preflight can retry this renderer from the sealed data. A
+            # missing file alone is never permission to replace a payload.
+            Path(f"out/retry-{channel}").touch()
+            print(f"{channel} preparation failed: {safe_reason(exc)}", file=sys.stderr)
+
+
 def snapshot_sender(channel, day):
-    """Read only the original unsealed payload, never credentials or source data from it."""
+    """Read the original payload and use credentials only from the environment."""
     import delivery
 
     if Path("out/delivery-date").read_text() != day.isoformat():
         raise ConfigError("Wrong snapshot date")
+    retry = Path(f"out/retry-{channel}")
+    if retry.exists():
+        _prepare_channel(channel, day)
+        retry.unlink()
     if channel == "email":
         _require(os.environ, ("RESEND_API_KEY",))
         path = "out/frozen-marketing-net-daily.json"
@@ -356,7 +414,7 @@ def check_deadline(day):
             raise ConfigError("Outside scheduled release minute")
 
 
-def release_snapshot(channel, day, *, preflight=False):
+def _before_transport(channel, day, preflight):
     send = snapshot_sender(channel, day)
     scheduled = os.environ["GITHUB_EVENT_NAME"] == "schedule"
     if not scheduled and not (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
@@ -376,7 +434,19 @@ def release_snapshot(channel, day, *, preflight=False):
             raise ConfigError("Overdue scheduled delivery requires explicit recovery")
         hold.hold_until(day, pnl_editions.zone_for(day), pnl_editions.RELEASE)
         check_deadline(day)
-    send()
+    return send
+
+
+def release_snapshot(channel, day, *, preflight=False):
+    try:
+        send = _before_transport(channel, day, preflight)
+    except Exception:
+        if not preflight:
+            gate.emit(no_transport="true")
+        raise
+    # No exception from here on can prove the provider did not accept it.
+    if send:
+        send()
 
 
 def main(argv=None) -> int:
@@ -401,10 +471,11 @@ def main(argv=None) -> int:
     report_day = delivery_day - timedelta(days=1)
     report, charts = collect(load_config(os.environ), report_day, now)
     if args.daily:
-        # Both transports use these exact bytes, including on manual recovery.
-        prepare_email(report, charts, report_day, delivery_day, dry_run=args.dry_run)
-        prepare_telegram(report, charts, dry_run=args.dry_run)
-        Path("out/delivery-date").write_text(delivery_day.isoformat())
+        if args.dry_run:
+            prepare_email(report, charts, report_day, delivery_day, dry_run=True)
+            prepare_telegram(report, charts, dry_run=True)
+        else:
+            prepare_snapshot(report, charts, delivery_day)
         return 0
     if args.email_only:
         send = prepare_email(report, charts, report_day, delivery_day, test=True, dry_run=args.dry_run)
