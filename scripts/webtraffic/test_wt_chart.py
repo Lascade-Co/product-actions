@@ -62,6 +62,41 @@ class Geometry(unittest.TestCase):
         self.assertEqual(K.mark_offset(0, 1000, K.HEIGHT), K.HEIGHT - K.MARK)
         self.assertIsNone(K.mark_offset(None, 1000, K.HEIGHT))
 
+    def test_all_negative_series_start_at_the_top_and_share_the_line_minimum(self):
+        bars, marks = [-4, -6], [-8, -12]
+        top, bottom = K.shared_scale(bars, marks)
+        self.assertEqual((top, bottom), (0, -12))
+        self.assertEqual(K.baseline(top, bottom), 0)
+        # 96 px / 12 = 8 px per unit, even though the largest bar is only 6.
+        spans = K.line_spans(marks, top, bottom=bottom)
+        self.assertEqual(spans, [(64, 81), (79, 96)])
+        self.assertEqual(K.column(-4, spans[0], top, bottom=bottom),
+                         [("bar", 32), ("gap", 32), ("mark", 17), ("gap", 15)])
+        self.assertEqual(K.column(-6, spans[1], top, bottom=bottom),
+                         [("bar", 48), ("gap", 31), ("mark", 17)])
+
+    def test_crossing_zero_uses_one_baseline_and_one_scale_for_both_signs(self):
+        bars, marks = [-4, 0, 2], [-2, 0, 8]
+        top, bottom = K.shared_scale(bars, marks)
+        self.assertEqual((top, bottom), (8, -4))
+        self.assertEqual(K.baseline(top, bottom), 64)
+        self.assertEqual([K.column(v, None, top, bottom=bottom) for v in bars], [
+            [("gap", 64), ("bar", 32)],
+            [("gap", 96)],
+            [("gap", 48), ("bar", 16), ("gap", 32)],
+        ])
+        spans = K.line_spans(marks, top, bottom=bottom)
+        self.assertEqual(spans, [(72, 82), (32, 74), (0, 34)])
+        for value, span in zip(bars, spans):
+            segments = K.column(value, span, top, bottom=bottom)
+            self.assertEqual(sum(px for _, px in segments), K.HEIGHT)
+            self.assertIn(("mark", span[1] - span[0]), segments)
+
+    def test_a_small_loss_still_has_a_band_below_zero(self):
+        self.assertEqual(K.baseline(1000, -1), K.HEIGHT - K.MIN_BAR)
+        self.assertEqual(K.column(-1, None, 1000, bottom=-1),
+                         [("gap", K.HEIGHT - K.MIN_BAR), ("bar", K.MIN_BAR)])
+
     def test_the_window_is_built_from_dates_not_from_the_rows_returned(self):
         days = K.window(date(2026, 12, 13))
         self.assertEqual(len(days), K.DAYS)

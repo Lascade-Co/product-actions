@@ -1,0 +1,65 @@
+"""Check the signed dollar scale all the way to the rendered chart cells."""
+import re
+from datetime import date
+
+import email_shell as E
+from pnl_charts import build_marketing_net_chart_data
+from pnl_email_chart import chart_block, chart_text
+from pnl_money import Unavailable
+from test_pnl_charts import benchmark, live
+
+
+def slices(html):
+    columns = re.findall(r'valign="bottom".*?</table></td>', html, re.S)
+    return [[(int(h), colour) for h, colour in re.findall(
+        r'height="(\d+)" bgcolor="([^"]+)"', column
+    )] for column in columns]
+
+
+def test_same_complete_days_on_one_scale_across_zero():
+    today = date(2026, 8, 3)
+    revenue, spend = live(today)
+    reference = benchmark()
+    # Daily nets 3, 7 become -4, 7 here and -2, 10 in March. The cumulative
+    # pairs (-4, 3) and (-2, 8) set a scale of 8 px per dollar, $0 at y=64.
+    spend["Meta Ads"][today.replace(day=1)] += 7
+    reference["days"]["2026-03-01"]["spend"]["Meta Ads"] += 5
+    reference["days"]["2026-03-02"]["revenue"]["Play Store"] += 3
+    data = build_marketing_net_chart_data(today, revenue, spend, reference)
+    html = chart_block(data)
+    for rendered in (html, chart_text(data)):
+        assert "Cumulative net through Aug 2" in rendered
+        assert "Aug 2026 ($3)" in rendered
+        assert "Mar 2026 through day 2 ($8)" in rendered
+    # The line from y=80 to y=0 meets at y=40 and paints over the bars.
+    # Including more March days or the current month's projection would
+    # shrink both series and the rendered pixel heights would change.
+    assert slices(html) == [
+        [(40, E.BG), (42, E.GREEN), (14, E.INK)],
+        [(42, E.GREEN), (22, E.INK), (32, E.BG)],
+    ]
+    assert 'class="bar-fill-dm"' in html
+    assert 'class="bar-track-dm"' in html
+
+
+def test_negative_first_day_has_zero_at_the_top_and_march_at_the_bottom():
+    today = date(2026, 8, 2)
+    revenue, spend = live(today)
+    reference = benchmark()
+    spend["Meta Ads"][today.replace(day=1)] += 7
+    reference["days"]["2026-03-01"]["spend"]["Meta Ads"] += 11
+    data = build_marketing_net_chart_data(today, revenue, spend, reference)
+    # -4 reaches halfway down, and the entire -8 stroke fits below it.
+    assert slices(chart_block(data)) == [[(48, E.INK), (46, E.BG), (2, E.GREEN)]]
+
+
+def test_no_complete_series_explains_the_gap_in_both_parts():
+    today = date(2026, 8, 4)
+    revenue, spend = live(today)
+    spend["Meta Ads"] = Unavailable("private response")
+    data = build_marketing_net_chart_data(today, revenue, spend, benchmark())
+    assert not slices(chart_block(data))
+    for rendered in (chart_block(data), chart_text(data)):
+        assert "Chart unavailable" in rendered
+        assert "Meta Ads: source unavailable" in rendered
+        assert "private response" not in rendered

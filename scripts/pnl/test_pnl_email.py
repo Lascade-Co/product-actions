@@ -1,0 +1,105 @@
+"""Synthetic daily data only. No actual revenue or spend in this repository."""
+from datetime import date
+from decimal import Decimal
+
+import pytest
+
+import email_shell as E
+from marketing_net import build_report
+from pnl_charts import build_marketing_net_chart_data
+from pnl_email import render
+from pnl_money import Amount, Unavailable
+from test_pnl_charts import benchmark, live
+
+
+def fixture(today, *, extra_sales=0, extra_spend=0, exclusions=()):
+    revenue, spend = live(today)
+    revenue["Play Store"][today] += Decimal(extra_sales)
+    spend["Meta Ads"][today.replace(day=1)] += Decimal(extra_spend)
+    reference = benchmark(*exclusions)
+    def total(daily):
+        return lambda: Amount(sum(daily.values()))
+
+    sources = {
+        "appstore": total(revenue["App Store"]),
+        "playstore": total(revenue["Play Store"]),
+        "stripe": total(revenue["Web (Stripe)"]),
+        "influencer": total(spend["Influencer"]),
+        "google": total(spend["Google Ads"]),
+        "meta": total(spend["Meta Ads"]),
+        "apple": total(spend["Apple Search Ads"]),
+    }
+    report = build_report({"benchmark": reference}, today, sources,
+                          apple_scope_daily={today: Decimal("0.75")})
+    return report, build_marketing_net_chart_data(today, revenue, spend, reference)
+
+
+# Through Aug 4, (12 + 30 + 20) revenue less (4 + 10 + 8 + 12) spend
+# matches the synthetic March net of 28 before the specified changes.
+@pytest.mark.parametrize("sales, spend, expected", [
+    (0, 5, "$23, $5 below March"),
+    (1000, 0, "$1,028, $1,000 above March"),
+    (0, 0, "$28, level with March"),
+    (0, 38, "-$10, $38 below March"),
+])
+def test_subject(sales, spend, expected):
+    today = date(2026, 8, 4)
+    report, data = fixture(today, extra_sales=sales, extra_spend=spend)
+    subject, _, _ = render(report, data, today)
+    assert subject == f"Marketing net · Tue, 04 Aug — {expected}"
+
+
+def test_layout_notes_and_warnings_in_both_parts():
+    today = date(2026, 8, 4)
+    report, data = fixture(today, exclusions=("Web (Stripe)", "Apple Search Ads"))
+    report["warnings"] = ["A & B <check>"]
+    _, html, text = render(report, data, today)
+
+    parts = [
+        E.masthead("Aug 1–4", "Marketing net"),
+        E.stat_grid([("$28", "Net", E.INK), ("$0", "vs Mar 1–4", E.INK)]),
+        "Cumulative net through Aug 3",
+        E.table(["Revenue", "USD"], [
+            ("App Store", "$12"), ("Play Store", "$30"), ("Web (Stripe)", "$20"),
+            ("Total", "$62"),
+        ], aligns=["left", "right"]),
+        E.table(["Spend", "USD"], [
+            ("Influencer", "$4"), ("Google Ads", "$10"), ("Meta Ads", "$8"),
+            ("Apple Search Ads", "$12"), ("Total", "$34"),
+        ], aligns=["left", "right"]),
+        "Comparison excludes Apple Search Ads, Web (Stripe) from both periods.",
+        "Apple Ads includes $0.75 for app 6504743785 outside Metrics.",
+        "App Store to Aug 3. Other sources through today.",
+        "Play Store revenue is an estimate",
+        E.callout("warning", "Warnings", "A & B <check>"),
+    ]
+    positions = [html.index(part) for part in parts]
+    assert positions == sorted(positions)
+    assert "<check>" not in html
+    assert "A & B <check>" in text
+    for note in parts[5:9]:
+        assert note in text
+    for source in (*report["revenue"], *report["spend"]):
+        assert source in text
+    assert "Total: $62" in text and "Total: $34" in text
+
+
+def test_sources_come_from_the_report_and_are_escaped():
+    today = date(2026, 8, 4)
+    report, data = fixture(today)
+    report["revenue"]["A & B <shop>"] = Unavailable("private detail")
+    _, html, text = render(report, data, today)
+    assert "A &amp; B &lt;shop&gt;" in html
+    assert "A & B <shop>: unavailable" in text
+    assert "private detail" not in html + text
+
+
+def test_month_end_with_negative_days_and_warnings_fits_gmail():
+    today = date(2026, 8, 31)
+    report, data = fixture(today, extra_spend=400, exclusions=("Web (Stripe)", "Apple Search Ads"))
+    report["warnings"] = ["USD exchange rates unavailable for one or more currencies"]
+    _, html, _ = render(report, data, today)
+    assert len(data["current_cumulative"]) == 30
+    assert html.count('valign="bottom"') == 30
+    size = len(html.encode("utf-8"))
+    assert size < 92 * 1024, f"{size} bytes, Gmail clips around 102 KB"

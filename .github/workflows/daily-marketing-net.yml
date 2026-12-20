@@ -7,6 +7,10 @@ on:
         description: Render without sending
         type: boolean
         default: false
+      email_only:
+        description: Test the email instead of posting to Telegram
+        type: boolean
+        default: false
   schedule:
     # 14:00 UTC. Apple publishes the previous day around 05:00 PT, which under
     # PST is 13:00 UTC exactly — 13:00 would sit on the publication boundary.
@@ -34,7 +38,7 @@ jobs:
   post:
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 20
+    timeout-minutes: 75
     steps:
       - name: Seal job output
         uses: Lascade-Co/actions/actions/seal@seal-v1
@@ -102,17 +106,33 @@ jobs:
           export-type: env
 
       - name: Post the marketing net
+        if: ${{ !inputs.email_only }}
         run: |
           ARGS=()
           if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS+=(--dry-run); fi
           python3 scripts/pnl/marketing_net.py "${ARGS[@]}"
 
-      - name: Seal the rendered card
+      - name: Test the marketing net email
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.email_only }}
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+        run: |
+          ARGS=(--email-only)
+          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS+=(--dry-run); fi
+          python3 scripts/pnl/marketing_net.py "${ARGS[@]}"
+
+      - name: Seal the rendered report
         id: pack_1
         if: always()
-        run: seal-pack --allow-empty marketing-net-message message.png message.html cumulative-marketing-net.png daily-marketing-net.png
+        run: |
+          if [ "${{ inputs.email_only }}" = "true" ]; then
+            seal-pack --allow-empty marketing-net-message out
+          else
+            seal-pack --allow-empty marketing-net-message message.png message.html cumulative-marketing-net.png daily-marketing-net.png
+          fi
 
-      - name: Upload the rendered card
+      - name: Upload the rendered report
         if: always()
         uses: actions/upload-artifact@v7
         with:

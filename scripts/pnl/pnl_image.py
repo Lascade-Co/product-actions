@@ -17,7 +17,7 @@ from typing import Optional
 
 from PIL import Image, ImageDraw, ImageFont
 
-from pnl_money import Amount, SourceValue, format_delta_usd, format_usd
+from pnl_money import Amount, SourceValue, format_delta_usd, format_usd, headline
 from pnl_telegram import report_notes
 
 WIDTH = 900
@@ -77,43 +77,27 @@ def _rows(report: dict) -> list:
     Built before any drawing so the canvas can be sized exactly — a card with a
     slab of dead space at the bottom looks broken.
     """
-    from pnl_money import Unavailable, combine, round_usd
-
-    rounded = {}
-    for key in ("revenue", "spend"):
-        rounded[key] = {
-            label: Amount(round_usd(v.usd)) if isinstance(v, Amount) else v
-            for label, v in report[key].items()
-        }
-
-    revenue_total = combine(rounded["revenue"].values(), "no revenue source could be read")
-    spend_total = combine(rounded["spend"].values(), "no spend source could be read")
-
-    if not isinstance(revenue_total, Amount):
-        net: SourceValue = Unavailable("no revenue source could be read")
-    elif not isinstance(spend_total, Amount):
-        net = Unavailable("no spend source could be read")
-    else:
-        net = Amount(revenue_total.usd - spend_total.usd)
+    figures = headline(report)
 
     rows = [("section", "Revenue", "", MUTED)]
-    for label, value in rounded["revenue"].items():
+    for label, value in figures.revenue.items():
         rows.append(("row", label, _shown(value), TEXT))
-    rows.append(("total", "Total", _shown(revenue_total), TEXT))
+    rows.append(("total", "Total", _shown(figures.revenue_total), TEXT))
 
     rows.append(("section", "Spend", "", MUTED))
-    for label, value in rounded["spend"].items():
+    for label, value in figures.spend.items():
         rows.append(("row", label, _shown(value), TEXT))
-    rows.append(("total", "Total", _shown(spend_total), TEXT))
+    rows.append(("total", "Total", _shown(figures.spend_total), TEXT))
 
     # Colour carries confidence, not just sign. Green on an incomplete figure
     # reads as "healthy" to anyone skimming, and the net is the largest thing on
     # the card — the warnings underneath lose that argument every time.
     complete = all(
         isinstance(value, Amount)
-        for section in ("revenue", "spend")
-        for value in rounded[section].values()
+        for section in (figures.revenue, figures.spend)
+        for value in section.values()
     )
+    net = figures.net
     colour = TEXT
     if isinstance(net, Amount):
         if not complete:
