@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PYTHONPATH: scripts/common:scripts/pnl
+  PYTHONPATH: scripts/common:scripts/adspend:scripts/pnl
   # Hardcoded deliberately, and NOT named TELEGRAM_CHAT_ID: that key exists in
   # the pnl Infisical project for the PNL app's own alerting, and
   # export-type: env puts it in this job's environment.
@@ -46,6 +46,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/common
+            scripts/adspend
             scripts/pnl
 
       - name: Set up Python
@@ -85,6 +86,23 @@ jobs:
           path: .appstore-cache
           key: appstore-${{ github.run_id }}
           restore-keys: appstore-
+
+      # Payment keys live outside the root that daily-ad-spend imports, so they
+      # are not exported into that job. They are NOT access-isolated from it:
+      # Cherian chose on 20 Dec to reuse the shared production identity rather
+      # than create a path-scoped one, so that identity can read this folder.
+      # Scoping it later needs only a new identity and these two secret names.
+      - name: Import read-only Stripe keys for marketing net
+        uses: Infisical/secrets-action@v1.0.16
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: pnl
+          env-slug: prod
+          domain: ${{ secrets.INFISICAL_DOMAIN }}
+          secret-path: /marketing-net/stripe
+          export-type: env
 
       - name: Post the marketing net
         run: |

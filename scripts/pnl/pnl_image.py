@@ -18,6 +18,7 @@ from typing import Optional
 from PIL import Image, ImageDraw, ImageFont
 
 from pnl_money import Amount, SourceValue, format_delta_usd, format_usd
+from pnl_telegram import report_notes
 
 WIDTH = 900
 PAD = 56
@@ -145,13 +146,13 @@ def render_png(report: dict) -> bytes:
     small_font = _font(22)
 
     warnings = report.get("warnings") or []
-    window = report.get("appstore_window_label")
+    notes = report_notes(report)
 
     height = PAD + 120
     for kind, _, _, _ in rows:
         height += SECTION_GAP if kind == "section" else 0
         height += 78 if kind == "net" else LINE
-    height += 40 if window else 0
+    height += 36 * len(notes)
     height += 36 * len(warnings)
     height += PAD
 
@@ -202,15 +203,9 @@ def render_png(report: dict) -> bytes:
         )
         y += 78 if kind == "net" else LINE
 
-    if window:
-        y += 12
-        draw.text(
-            (PAD, y),
-            f"App Store {window}; every other source through today.",
-            font=small_font,
-            fill=MUTED,
-        )
-        y += 28
+    for note in notes:
+        draw.text((PAD, y), note, font=small_font, fill=MUTED)
+        y += 36
 
     for warning in warnings:
         draw.text((PAD, y), f"! {warning}", font=small_font, fill=WARN)

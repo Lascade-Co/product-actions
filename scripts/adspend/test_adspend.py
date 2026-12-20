@@ -242,8 +242,38 @@ def test_google_spend_failure_is_unavailable_and_sanitized():
 
 
 # ---- commentary
-import adspend_commentary as c
 import adspend_render_email as r
+
+
+class _OfflineClaudeError(Exception):
+    @property
+    def reason(self):
+        return str(self)
+
+
+def setup_module():
+    """Exercise the Apple-only report offline even without the gitignored AI client."""
+    global c
+    try:
+        import adspend_commentary as c
+    except ModuleNotFoundError as exc:
+        if exc.name != "claude_api":
+            raise
+        from types import SimpleNamespace
+
+        def offline(*args, **kwargs):
+            raise _OfflineClaudeError("auth")
+
+        sys.modules["claude_api"] = SimpleNamespace(
+            ClaudeError=_OfflineClaudeError, generate_text=offline, generate_text_cli=offline,
+        )
+        import adspend_commentary as c
+
+
+def teardown_module():
+    if c.ClaudeError is _OfflineClaudeError:
+        for name in ("adspend_main", "adspend_commentary", "claude_api"):
+            sys.modules.pop(name, None)
 
 
 def full_model():
@@ -440,7 +470,7 @@ def test_main_masks_and_never_logs_figures(capsys=None):
     # Meta down but Apple up: still sendable. Only all-channels-down is "nothing to send".
     mm.fetch_meta = lambda *a, **k: Unavailable("Meta HTTP 500")
     with contextlib.redirect_stdout(io.StringIO()):
-        assert mm.main(["--ad-date", "2026-09-22", "--out", out, "--scratch", scratch,
+        assert mm.main(["--ad-date", "2026-09-22", "--out", out, "--scratch", scratch, "--break-commentary",
                         "--apps", os.path.join(HERE, "..", "..", "data", "adspend_apps.json")]) == 0
     mm.fetch_apple = lambda *a, **k: Unavailable("Apple Search Ads HTTP 500")
     with contextlib.redirect_stdout(io.StringIO()):
@@ -537,11 +567,14 @@ def test_fetch_apple_pages_and_parses():
     import jwt
     item = _asa_item(7, "TA - TIER 1 - BRAND - EXACT",
                      [("2026-09-21", "10.5", 2), ("2026-09-22", "12.60", None), ("2026-09-20", "0", 0)])
+    item["metadata"]["promotedObjectId"] = "6504743785"
     item["granularMetrics"].append({"date": "2026-09-19"})    # idle day: date only
     pages = [_asa_page([item], 2),
              _asa_page([_asa_item(8, "AR - X", [("2026-09-22", "4", 1)])], 2, 1)]
     post, get, calls = _asa_fakes(pages)
     rows = f.fetch_apple(ASA_CREDS, date(2026, 9, 8), AD, post=post, get=get)
+    # The ad-spend report still gets campaign 8 even if its app id is absent.
+    assert [r.adam_id for r in rows] == ["6504743785", "6504743785", None]
     assert [(r.channel, r.account_id, r.timezone, r.currency, r.campaign_id, r.campaign, r.day, r.spend, r.installs)
             for r in rows] == [
         ("Apple Search Ads", "9", "Asia/Dubai", "USD", "7", "TA - TIER 1 - BRAND - EXACT", date(2026, 9, 21), D("10.5"), D(2)),
@@ -559,8 +592,73 @@ def test_fetch_apple_pages_and_parses():
     assert u1 == "https://api.ads.apple.com/v1/reports/apps/campaigns/query"
     assert h1["X-AP-Context"] == "adAccountId=9" and h1["Authorization"] == "Bearer T"
     assert b1["timeRange"] == {"start": "2026-09-08", "end": AD.isoformat(), "timeZone": "ORTZ", "granularity": "DAILY"}
-    assert set(b1["fields"]) == {"localSpend", "totalInstalls"}
+    assert set(b1["fields"]) == {"localSpend", "totalInstalls", "promotedObjectId"}
     assert b1["pagination"]["offset"] == 0 and b2["pagination"]["offset"] == 1
+
+
+def test_fetch_apple_active_campaign_without_daily_metrics_fails_whole_channel():
+    good = _asa_item(1, "TA", [("2026-09-22", "2", 1)])
+    for daily in ({}, {"granularMetrics": []}, {"granularMetrics": [{"date": "2026-09-21"}]}):
+        for totals in ({"localSpend": {"amount": "4.85", "currency": "USD"}}, {"totalInstalls": 1}):
+            incomplete = {"metadata": {"id": 2}, "totalMetrics": totals, **daily}
+            post, get, _ = _asa_fakes([_asa_page([good, incomplete], 2)])
+            result = f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get)
+            assert isinstance(result, Unavailable) and "missing daily metrics" in result.reason
+
+
+def test_fetch_apple_idle_campaign_without_daily_metrics_still_counts_as_quiet():
+    idle = {"metadata": {"id": 2}, "totalMetrics": {"localSpend": {"amount": "0.00"}, "totalInstalls": 0}}
+    post, get, _ = _asa_fakes([_asa_page([idle], 1)])
+    assert f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get) == []
+
+
+def test_fetch_apple_reconciles_each_supplied_total_even_when_daily_activity_survives():
+    for daily_spend, daily_installs, totals in (
+        ("0", 2, {"localSpend": {"amount": "4.85", "currency": "USD"}, "totalInstalls": 2}),
+        ("2.10", 2, {"localSpend": {"amount": "4.85", "currency": "USD"}}),
+        ("4.85", 1, {"localSpend": {"amount": "4.85", "currency": "USD"}, "totalInstalls": 2}),
+        ("4.85", None, {"totalInstalls": 2}),
+        ("4.85", 1, {"totalInstalls": 0}),
+        ("4.85", 1, {"localSpend": {"amount": "4.85", "currency": "EUR"}}),
+    ):
+        item = _asa_item(7, "TA", [("2026-09-21", daily_spend, daily_installs)])
+        item["totalMetrics"] = totals
+        post, get, _ = _asa_fakes([_asa_page([item], 1)])
+        result = f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get)
+        assert isinstance(result, Unavailable)
+
+
+def test_fetch_apple_matching_totals_leave_daily_rows_unchanged():
+    item = _asa_item(7, "TA", [("2026-09-21", "2.105", 2), ("2026-09-22", "2.745", 1)])
+    spend = {"localSpend": {"amount": "4.85", "currency": "USD"}}
+    installs = {"totalInstalls": 3}
+    for totals in ({}, spend, installs, {**spend, **installs}):
+        item["totalMetrics"] = totals
+        post, get, _ = _asa_fakes([_asa_page([item], 1)])
+        rows = f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get)
+        assert [(r.day, r.spend, r.installs) for r in rows] == [
+            (d(1), D("2.105"), D(2)), (AD, D("2.745"), D(1)),
+        ]
+
+
+def test_fetch_apple_single_day_reads_undated_totals_without_granularity():
+    first = AD.replace(day=1)
+    campaign = {"metadata": {"id": 33, "adamId": 6504743785},
+                "totalMetrics": {"localSpend": {"currency": "USD", "amount": "4.85"},
+                                 "totalInstalls": 2}}
+    idle = {"metadata": {"id": 34}, "totalMetrics": {}}
+    post, get, calls = _asa_fakes([_asa_page([campaign, idle], 2)])
+    rows = f.fetch_apple(ASA_CREDS, first, first, post=post, get=get)
+    assert "promotedObjectId" in calls["post"][1][1]["fields"]
+    assert calls["post"][1][1]["timeRange"] == {
+        "start": first.isoformat(), "end": first.isoformat(), "timeZone": "ORTZ"}
+    assert rows == [f.Row(f.APPLE, "9", "Asia/Dubai", "USD", "33", "", first, D("4.85"),
+                          D(2), adam_id="6504743785")]
+
+
+def test_fetch_apple_single_day_missing_total_metrics_is_not_a_zero():
+    post, get, _ = _asa_fakes([_asa_page([_asa_item(7, "TA", [])], 1)])
+    assert isinstance(f.fetch_apple(ASA_CREDS, AD, AD, post=post, get=get), Unavailable)
 
 
 def test_fetch_apple_uses_only_the_matching_ad_account():
@@ -1410,6 +1508,7 @@ def test_facts_independent_of_display_order():
     assert a == b and a[0][1] is mr                                           # "Marine Radar" < "Travel Animator"
 
 if __name__ == "__main__":
+    setup_module()
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
             fn()
