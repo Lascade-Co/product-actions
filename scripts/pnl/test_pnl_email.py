@@ -117,6 +117,6 @@ def test_month_end_with_negative_days_and_warnings_fits_gmail():
     report["warnings"] = ["USD exchange rates unavailable for one or more currencies"]
     _, html, _ = render(report, data, today)
     assert len(data["current_cumulative"]) == 30
-    assert html.count('valign="bottom"') == 30
+    assert html.count(f'bgcolor="{E.GREEN}"') >= 30
     size = len(html.encode("utf-8"))
     assert size < 92 * 1024, f"{size} bytes, Gmail clips around 102 KB"
