@@ -20,20 +20,15 @@ from container_credits_model import build_model
 from container_credits_render import render
 
 
-def _build(products, data_date, data_tz):
+def _build(products, data_date, data_tz, api_key):
     with open(products, encoding="utf-8") as source:
         products_config = json.load(source)
 
-    api_key = os.environ.get("ADAPTY_KEY_MARINERADAR", "")
-    if api_key:
-        mask(api_key)
-        day = data_date.isoformat()
-        first = data_date.replace(day=1).isoformat()
-        today_data = fetch_credit_revenue(api_key, day, day, products_config, tz=data_tz)
-        month_data = (today_data if first == day else
-                      fetch_credit_revenue(api_key, first, day, products_config, tz=data_tz))
-    else:
-        today_data = month_data = {}
+    day = data_date.isoformat()
+    first = data_date.replace(day=1).isoformat()
+    today_data = fetch_credit_revenue(api_key, day, day, products_config, tz=data_tz)
+    month_data = (today_data if first == day else
+                  fetch_credit_revenue(api_key, first, day, products_config, tz=data_tz))
 
     return build_model(products_config, today_data, month_data, data_date)
 
@@ -55,8 +50,12 @@ def main(argv=None):
     data_tz = digest["data_tz"]
     data_date = args.data_date or data_date_for(report_date, tz, data_tz)
 
+    api_key = os.environ.get("ADAPTY_KEY_MARINERADAR", "")
+    if not api_key:
+        raise ValueError("ADAPTY_KEY_MARINERADAR not set")
+    mask(api_key)
     model = frozen_model(args.snapshot_dir, "container_credits", data_date,
-                         lambda: _build(args.products, data_date, data_tz))
+                         lambda: _build(args.products, data_date, data_tz, api_key))
     tail, html = render(model)
     title = subject(digest["name"], data_date, tail)
     if args.dry_run:

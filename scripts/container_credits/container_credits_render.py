@@ -37,31 +37,23 @@ def render(model):
         '<tr><td style="padding:16px 40px 0 40px; font-size:0; text-align:center;" '
         'class="body-cell">' + summary + stats + '</td></tr>\n'
     )
-    # Hide only confirmed all-zero rows. Missing pack values should be visible.
-    today_products = [p for p in m["products"] if p["today_count"] != 0 or p["today_revenue"] != 0]
-    if today_products:
-        body += shell.cell(shell.h2("Credit Pack Breakdown"), "32px 40px 0 40px")
-        body += shell.cell(shell.table(
-            ["Pack", "Count", "Revenue"],
-            [[p["name"], format_num(p["today_count"]),
-              format_money(p["today_revenue"])]
-             for p in today_products],
-            aligns=["left", "right", "right"],
-        ))
+    body += shell.cell(shell.h2("Credit Pack Breakdown"), "32px 40px 0 40px")
+    body += shell.cell(shell.table(
+        ["Pack", "Count", "Revenue"],
+        [[p["name"], format_num(p["today_count"]), format_money(p["today_revenue"])]
+         for p in m["products"]],
+        aligns=["left", "right", "right"],
+    ))
     body += shell.cell(shell.h2("Month to Date"), "32px 40px 0 40px")
     body += shell.cell(shell.small(m["month_label"]))
-    month_products = [p for p in m["products"] if p["month_count"] != 0 or p["month_revenue"] != 0]
-    if month_products:
-        body += shell.cell(shell.table(
-            ["Pack", "Count", "Revenue"],
-            [[p["name"], format_num(p["month_count"]),
-              format_money(p["month_revenue"])]
-             for p in month_products]
-            + [["Total", format_num(m["month_count"]),
-                format_money(m["month_revenue"])]],
-            aligns=["left", "right", "right"],
-        ))
-    else:
+    body += shell.cell(shell.table(
+        ["Pack", "Count", "Revenue"],
+        [[p["name"], format_num(p["month_count"]), format_money(p["month_revenue"])]
+         for p in m["products"]]
+        + [["Total", format_num(m["month_count"]), format_money(m["month_revenue"])]],
+        aligns=["left", "right", "right"],
+    ))
+    if m["month_count"] == 0 and m["month_revenue"] == 0:
         body += shell.cell(shell.callout(
             "info", "No purchases", "No container credit purchases in this period."))
     body += shell.cell(shell.button("View in Adapty", ADAPTY_DASHBOARD))

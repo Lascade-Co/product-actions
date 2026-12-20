@@ -8,12 +8,6 @@ Never logs API keys or response bodies.
 import math
 
 
-def _total(products, key):
-    """A total needs an explicit value, including zero, for every credit pack."""
-    values = [p[key] for p in products.values()]
-    return sum(values) if values and None not in values else None
-
-
 def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="Asia/Dubai"):
     """Fetch non-subscription purchase revenue and counts from Adapty.
 
@@ -24,7 +18,7 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="Asia/
         products_config: list of {"id": str, "name": str} from container_credits.json.
         tz: IANA timezone for date grouping (default Asia/Dubai).
 
-    Returns (None for an unavailable metric or an incomplete total):
+    Returns (None for every figure belonging to an unavailable chart):
         {
             "total_revenue": float (net, after store commission),
             "total_count": int,
@@ -45,6 +39,7 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="Asia/
     name_to_id = {cfg["name"]: cfg["id"] for cfg in products_config}
 
     products = {cfg["id"]: {"revenue": None, "count": None} for cfg in products_config}
+    totals = {"revenue": None, "count": None}
 
     # The revenue chart returns three tiers: `revenue` (gross), `proceeds`
     # (after store commission) and `net_revenue` (after commission and taxes).
@@ -70,25 +65,28 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="Asia/
                 print(f"adapty credit {chart_id}: HTTP {resp.status_code}")
                 continue
             rows = resp.json()["data"][field]["data"]
+            if not isinstance(rows, list):
+                raise ValueError("invalid chart data")
             values = {}
             for item in rows:
                 cfg_id = name_to_id.get(item["title"])
-                if cfg_id is None:
-                    continue
                 if cfg_id in values or isinstance(item["value"], bool):
                     raise ValueError("ambiguous chart row")
                 value = float(item["value"])
                 if not math.isfinite(value) or (key == "count" and not value.is_integer()):
                     raise ValueError("invalid chart value")
-                values[cfg_id] = value if key == "revenue" else int(value)
+                if cfg_id is not None:
+                    values[cfg_id] = value if key == "revenue" else int(value)
         except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError):
             print(f"adapty credit {chart_id}: request or chart failed")
             continue
-        for cfg_id, value in values.items():
-            products[cfg_id][key] = value
+        # Adapty omits unsold packs. Only a fully parsed chart establishes zeros.
+        for cfg_id, product in products.items():
+            product[key] = values.get(cfg_id, 0)
+        totals[key] = sum(values.values())
 
     return {
-        "total_revenue": _total(products, "revenue"),
-        "total_count": _total(products, "count"),
+        "total_revenue": totals["revenue"],
+        "total_count": totals["count"],
         "products": products,
     }

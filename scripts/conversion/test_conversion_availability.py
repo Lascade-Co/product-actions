@@ -18,15 +18,15 @@ TOTAL = {"type": "total", "value_from": 10, "value_to": 0, "value": 0, "values":
 
 
 class ConversionAvailabilityTests(TestCase):
-    def read(self, rows, status=200, error=None):
+    def read(self, rows, status=200, error=None, date_from=DAY):
         with patch("requests.post", side_effect=error) as post:
             post.return_value.status_code = status
             post.return_value.json.return_value = {"data": rows}
-            result = fetch_install_to_paid("test", DAY, DAY, tz=str(TZ))
+            result = fetch_install_to_paid("test", date_from, DAY, tz=str(TZ))
             self.assertEqual(post.call_args.kwargs["headers"]["Adapty-Tz"], "Asia/Dubai")
         model = build_model([{"name": "MarineRadar"}], {"MarineRadar": result},
                             datetime(2026, 12, 20, tzinfo=TZ), display_tz=TZ,
-                            date_from=DAY, date_to=DAY)
+                            date_from=date_from, date_to=DAY)
         return render(model)
 
     def assert_unavailable(self, *args, **kwargs):
@@ -46,6 +46,12 @@ class ConversionAvailabilityTests(TestCase):
         for row in [
             {key: value for key, value in TOTAL.items() if key != "values"},
             dict(TOTAL, values=[]),
+            dict(TOTAL, value_from=0, values={}),
+            dict(TOTAL, value_from=0, value=5, values=[]),
+            dict(TOTAL, value_from=False, values=[]),
+            dict(TOTAL, value_from=0.5, values=[]),
+            dict(TOTAL, values=[dict(POINT, value_to=0.5)]),
+            dict(TOTAL, values=[dict(POINT, y=False)]),
             dict(TOTAL, values=[dict(POINT, x="2026-12-20")]),
             dict(TOTAL, values=[dict(POINT, value_from=5)]),
             dict(TOTAL, values=[dict(POINT, y=None)]),
@@ -72,4 +78,17 @@ class ConversionAvailabilityTests(TestCase):
         tail, html = self.read([dict(TOTAL, value_from=0, values=[dict(POINT, value_from=0)])])
         self.assertEqual(tail, "MarineRadar 0.0%")
         self.assertIn("0 installs. 0 paid to date.", html)
+        self.assertNotIn("n/a", html)
+
+    def test_empty_cohort_list_with_zero_totals_is_zero(self):
+        tail, html = self.read([dict(TOTAL, value_from=0, values=[])])
+        self.assertEqual(tail, "MarineRadar 0.0%")
+        self.assertIn("0 installs. 0 paid to date.", html)
+        self.assertNotIn("n/a", html)
+
+    def test_omitted_days_preserve_the_sales_in_a_sparse_series(self):
+        row = dict(TOTAL, value_to=1, value=10, values=[dict(POINT, value_to=1, y=10)])
+        tail, html = self.read([row], date_from="2026-12-17")
+        self.assertEqual(tail, "MarineRadar 10.0%")
+        self.assertIn("10 installs, about 3 a day. 1 paid to date.", html)
         self.assertNotIn("n/a", html)

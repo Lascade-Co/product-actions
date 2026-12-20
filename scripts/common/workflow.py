@@ -266,8 +266,9 @@ def data_date_for(report_date, delivery_tz, data_tz):
 def frozen_model(directory, digest, data_date, build):
     """Build once per Dubai day for editions sharing a private snapshot directory.
 
-    Only the render model is stored, including unavailable figures. Separate
-    Actions runners need shared storage for this to work across jobs.
+    Only the render model is stored, including unavailable figures.
+    Production runners do not yet share this directory. Settle sharing before
+    the 4 January 2027 PT handover.
     """
     if directory is None:
         return build()

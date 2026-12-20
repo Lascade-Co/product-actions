@@ -8,6 +8,13 @@ from datetime import date
 from math import isfinite
 
 
+def _number(raw, *, count=False):
+    value = float(raw)
+    if isinstance(raw, bool) or not isfinite(value) or (count and not value.is_integer()):
+        raise ValueError("invalid conversion chart value")
+    return int(value) if count else value
+
+
 def fetch_install_to_paid(api_key, date_from, date_to, tz="Asia/Dubai"):
     """Fetch Install → Paid cohort conversion rates from Adapty.
 
@@ -58,32 +65,29 @@ def fetch_install_to_paid(api_key, date_from, date_to, tz="Asia/Dubai"):
 
         rows = resp.json()["data"]
         total = next((row for row in rows if row["type"] == "total"), None)
-        if not total:
+        if not total or not isinstance(total["values"], list):
             return _unavailable()
 
-        total_installs = int(total["value_from"])
-        total_paid = int(total["value_to"])
-        overall_rate = float(total["value"])
+        total_installs = _number(total["value_from"], count=True)
+        total_paid = _number(total["value_to"], count=True)
+        overall_rate = _number(total["value"])
         points = []
         for value in total["values"]:
             point = {
                 "date": date.fromisoformat(value["x"][:10]).isoformat(),
-                "installs": int(value["value_from"]),
-                "paid": int(value["value_to"]),
-                "rate": float(value["y"]),
+                "installs": _number(value["value_from"], count=True),
+                "paid": _number(value["value_to"], count=True),
+                "rate": _number(value["y"]),
             }
-            if not isfinite(point["rate"]):
-                return _unavailable()
             points.append(point)
 
-        # Sparse days are valid, but a truncated series must not produce partial totals.
-        if (not isfinite(overall_rate)
-                or sum(p["installs"] for p in points) != total_installs
+        # Omitted days contribute zero. An empty series needs explicit zero totals.
+        if (sum(p["installs"] for p in points) != total_installs
                 or sum(p["paid"] for p in points) != total_paid):
             return _unavailable()
 
         cohorts = [p for p in points if date_from <= p["date"] <= date_to]
-        if not cohorts:
+        if not cohorts and (points or overall_rate != 0):
             return _unavailable()
         # Exclude any extra days from the API aggregate as well as the chart.
         if len(cohorts) != len(points):
