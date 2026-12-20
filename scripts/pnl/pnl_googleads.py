@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 import requests
 
-from pnl_ad_days import closed_through
+from pnl_ad_days import closed_through, published_through
 from pnl_fx import RateTable, convert_all
 from pnl_money import Amount, SourceValue, Unavailable, to_decimal
 
@@ -134,7 +134,7 @@ def fetch_google_ads_daily(
     *,
     now: datetime | None = None,
 ):
-    """Spend through the requested day, capped at the last closed day when live."""
+    """Spend through the last published day common to all eligible accounts."""
     manager = str(creds["login_customer_id"])
     skip = {str(value) for value in creds.get("skip_customer_ids", [])}
     try:
@@ -165,7 +165,10 @@ def fetch_google_ads_daily(
         start = today.replace(day=1)
         query = DAILY_COST_QUERY.format(start=start.isoformat(), end=today.isoformat())
         by_day = {}
+        account_days = []
         for customer_id, fallback_currency in accounts:
+            days = set()
+            account_days.append(days)
             for row in search(token, customer_id, query):
                 day_text = row.get("segments", {}).get("date")
                 if not day_text:
@@ -173,11 +176,18 @@ def fetch_google_ads_daily(
                         f"Google Ads: account {customer_id} returned no segments.date"
                     )
                 current = date.fromisoformat(day_text)
-                micros = to_decimal(row.get("metrics", {}).get("costMicros", 0))
+                cost = row.get("metrics", {}).get("costMicros")
+                if cost is None or not start <= current <= today:
+                    return Unavailable("incomplete daily spend")
+                micros = to_decimal(cost)
+                days.add(current)
                 code = row.get("customer", {}).get("currencyCode") or fallback_currency
                 bucket = by_day.setdefault(current, {})
                 bucket[code] = bucket.get(code, Decimal("0")) + micros / _MICROS
 
+        today = published_through(today, account_days)
+        if isinstance(today, Unavailable):
+            return today
         dates = [
             start + timedelta(days=index)
             for index in range((today - start).days + 1)

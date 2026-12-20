@@ -29,6 +29,10 @@ EXCLUDABLE = frozenset(SOURCES).difference(V1_REVENUE, V1_SPEND)
 _PUBLIC_REASONS = {
     "OSError": "OSError",
     "TimeoutError": "TimeoutError",
+    "App Store: malformed monetary row": "incomplete sales report",
+    "Play Store: malformed monetary row": "incomplete monetary report",
+    "no published ad days for one or more accounts": "no published ad days for one or more accounts",
+    "incomplete daily spend": "incomplete daily spend",
     "App Store: no published days in the window yet": "no published days yet",
     "App Store: invalid report layout": "sales report layout changed",
     "publication more than one day behind": "publication more than one day behind",

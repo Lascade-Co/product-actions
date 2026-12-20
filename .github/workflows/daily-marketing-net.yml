@@ -8,25 +8,28 @@ on:
         type: boolean
         default: false
       email_only:
-        description: Test the email instead of posting to Telegram
+        description: Send a fixed-recipient email test (default dispatch previews both channels)
         type: boolean
         default: false
       recovery:
         description: Retry only missing production deliveries for both channels
         type: boolean
         default: false
+      confirmed_missing:
+        description: After verifying no acceptance, enter channel and prior run ID (e.g. telegram:123) with recovery and report_date
+        type: string
+        default: ''
       report_date:
         description: Local delivery morning YYYY-MM-DD (defaults to the latest 06:00)
         type: string
         default: ''
   schedule:
-    # Build at 23:35 UTC the night before IST, 13:05 UTC (PST) or 12:05 UTC (PDT).
-    # 13:23 / 02:11 lead by 10h12 / 10h54 (9h54 PDT), within 2 x 340m
-    # even on time, with room for the observed 14:00 -> 22:08 delay.
-    # 07:23 / 20:11 also cover 14:00 -> 04:56 the next day (+14h56).
-    # On time those check for missed deliveries. Two later backups per zone.
-    - cron: '23 7,13,16,19 * * *'
-    - cron: '11 2,5,8,20 * * *'
+    # Arm two starts the previous day before even a 14h56 delay can
+    # miss the morning. The first waits up to 340m before the two gates.
+    # 07:23/08:23 -> 23:35 UTC build (IST); 20:11/21:11 -> 13:05 UTC
+    # build (PST, 12:05 PDT). Later starts back up dropped early runs.
+    - cron: '23 7,8,13,16,19 * * *'
+    - cron: '11 2,5,8,20,21 * * *'
 
 permissions:
   contents: read
@@ -36,6 +39,7 @@ env:
   EVENT: ${{ github.event_name }}
   SCHEDULE: ${{ github.event.schedule }}
   WORKFLOW: daily-marketing-net.yml
+  CONFIRMED_MISSING: ${{ inputs.confirmed_missing }}
   INPUT_DATE: ${{ inputs.report_date }}
   RECOVERY: ${{ inputs.recovery }}
   EMAIL_ONLY: ${{ inputs.email_only }}
@@ -51,11 +55,11 @@ defaults:
     shell: "seal-bash-e {0}"
 
 jobs:
-  gate:
+  arm:
     runs-on: ubuntu-latest
     timeout-minutes: 350
     outputs:
-      proceed: ${{ steps.timing.outputs.proceed }}
+      dormant: ${{ steps.settings.outputs.dormant }}
       report_date: ${{ steps.settings.outputs.report_date }}
       timezone: ${{ steps.settings.outputs.timezone }}
       sent_step: ${{ steps.settings.outputs.sent_step }}
@@ -73,14 +77,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/common/pnl_editions.py settings
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  gate:
+    needs: arm
+    if: needs.arm.outputs.dormant == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      proceed: ${{ steps.timing.outputs.proceed }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/common
       - name: First timing gate
         id: timing
-        if: steps.settings.outputs.dormant == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-          ZONE: ${{ steps.settings.outputs.timezone }}
-          SENT_STEP: ${{ steps.settings.outputs.sent_step }}
-          REPORT_DATE: ${{ steps.settings.outputs.report_date }}
+          ZONE: ${{ needs.arm.outputs.timezone }}
+          SENT_STEP: ${{ needs.arm.outputs.sent_step }}
+          REPORT_DATE: ${{ needs.arm.outputs.report_date }}
         run: |
           python3 scripts/common/gate.py --phase 1 --event "$EVENT" --workflow "$WORKFLOW" \
             --sent-step "$SENT_STEP" --tz "$ZONE" --target 05:05 --report-date "$REPORT_DATE"
@@ -88,7 +109,7 @@ jobs:
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
   gate2:
-    needs: gate
+    needs: [arm, gate]
     if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 350
@@ -106,9 +127,9 @@ jobs:
         id: timing
         env:
           GH_TOKEN: ${{ github.token }}
-          ZONE: ${{ needs.gate.outputs.timezone }}
-          SENT_STEP: ${{ needs.gate.outputs.sent_step }}
-          REPORT_DATE: ${{ needs.gate.outputs.report_date }}
+          ZONE: ${{ needs.arm.outputs.timezone }}
+          SENT_STEP: ${{ needs.arm.outputs.sent_step }}
+          REPORT_DATE: ${{ needs.arm.outputs.report_date }}
         run: |
           python3 scripts/common/gate.py --phase 2 --event "$EVENT" --workflow "$WORKFLOW" \
             --sent-step "$SENT_STEP" --tz "$ZONE" --target 05:05 --report-date "$REPORT_DATE"
@@ -116,18 +137,19 @@ jobs:
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
   post:
-    needs: [gate, gate2]
+    needs: [arm, gate2]
     if: needs.gate2.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     environment: production
-    # 55m to release + 20m setup/build allowance for late starts + 5m
-    # concurrent retries (247s / 93s) + 20m history, sealing and uploads.
+    # Source reads and the sealed upload must finish before either send job.
     timeout-minutes: 100
+    outputs:
+      snapshot_run: ${{ steps.snapshot.outputs.run_id }}
     concurrency:
-      group: daily-marketing-net-${{ needs.gate.outputs.mode }}-${{ needs.gate.outputs.report_date }}
+      group: daily-marketing-net-${{ needs.arm.outputs.mode }}-${{ needs.arm.outputs.report_date }}
       cancel-in-progress: false
     env:
-      REPORT_DATE: ${{ needs.gate.outputs.report_date }}
+      REPORT_DATE: ${{ needs.arm.outputs.report_date }}
     steps:
       - name: Seal job output
         uses: Lascade-Co/actions/actions/seal@seal-v1
@@ -142,30 +164,34 @@ jobs:
             scripts/adspend
             scripts/pnl
 
-      - name: Check both receipts inside the delivery lock
-        id: pending
-        if: needs.gate.outputs.mode == 'real'
+      - name: Locate the original snapshot inside the delivery date lock
+        id: snapshot
+        if: needs.arm.outputs.mode == 'real'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/common/pnl_editions.py pending
+        run: python3 scripts/common/pnl_editions.py snapshot
 
       - name: Set up Python
+        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
       - name: Install dependencies
+        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
         # Pinned: an unwatched daily cron whose crypto and HTTP stack must not
         # change under it. Resolved and test-verified on 2026-08-10.
         run: pip install --quiet requests==2.34.2 pyjwt==2.13.0 cryptography==50.0.0 google-auth==2.63.0 pillow==12.3.0
 
       - name: Install the card font
+        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
         # The report is delivered as a rendered PNG, and Pillow needs a real
         # TrueType file. Without this the run still delivers, but falls back to
         # a plain-text message.
         run: sudo apt-get install -y --no-install-recommends fonts-dejavu-core
 
       - name: Import secrets from Infisical
+        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
         uses: Infisical/secrets-action@v1.0.16
         with:
           method: universal
@@ -178,14 +204,15 @@ jobs:
           export-type: env
 
       - name: Restore the App Store day cache
+        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
         # A published day is immutable, so without this a run on the 28th
         # re-downloads 27 unchanging reports. Keyed per run so each saves a fresh
         # entry; restore-keys pulls the newest prior one.
         uses: actions/cache@v6
         with:
           path: .appstore-cache
-          key: appstore-${{ github.run_id }}
-          restore-keys: appstore-
+          key: appstore-validated-v1-${{ github.run_id }}
+          restore-keys: appstore-validated-v1-
 
       # Payment keys live outside the root that daily-ad-spend imports, so they
       # are not exported into that job. They are NOT access-isolated from it:
@@ -193,6 +220,7 @@ jobs:
       # than create a path-scoped one, so that identity can read this folder.
       # Scoping it later needs only a new identity and these two secret names.
       - name: Import read-only Stripe keys for marketing net
+        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
         uses: Infisical/secrets-action@v1.0.16
         with:
           method: universal
@@ -204,38 +232,13 @@ jobs:
           secret-path: /marketing-net/stripe
           export-type: env
 
-      # --daily builds once, calls hold.py's hold_until for 06:00 local,
-      # then starts both sends together. Preserve each success on partial failure.
-      - name: Build and deliver the marketing net
-        id: daily
-        if: steps.pending.outputs.send_email == 'true' || steps.pending.outputs.send_telegram == 'true'
-        env:
-          SEND_EMAIL: ${{ steps.pending.outputs.send_email }}
-          SEND_TELEGRAM: ${{ steps.pending.outputs.send_telegram }}
-          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+      - name: ${{ steps.snapshot.outputs.build_step || 'Build disabled' }}
+        if: steps.snapshot.outputs.build == 'true'
         run: python3 scripts/pnl/marketing_net.py --daily --delivery-date "$REPORT_DATE"
 
-      - name: ${{ steps.pending.outputs.email_step || 'Email receipt' }}
-        if: ${{ !cancelled() && steps.daily.outputs.email == 'accepted' }}
-        run: echo "Email accepted"
-
-      - name: ${{ steps.pending.outputs.telegram_step || 'Telegram receipt' }}
-        if: ${{ !cancelled() && steps.daily.outputs.telegram == 'accepted' }}
-        run: echo "Telegram accepted"
-
-      - name: ${{ steps.pending.outputs.pair_step || 'Combined receipt' }}
-        if: >-
-          success() && steps.pending.outcome == 'success' &&
-          (steps.pending.outputs.send_email == 'false' || steps.daily.outputs.email == 'accepted') &&
-          (steps.pending.outputs.send_telegram == 'false' || steps.daily.outputs.telegram == 'accepted')
-        run: echo "Both deliveries verified"
-
-      - name: Preview the report or test Telegram
-        if: needs.gate.outputs.mode != 'real' && !inputs.email_only
-        run: |
-          ARGS=(--delivery-date "$REPORT_DATE")
-          if [ "$DRY_RUN" = true ]; then ARGS+=(--daily --dry-run); fi
-          python3 scripts/pnl/marketing_net.py "${ARGS[@]}"
+      - name: Preview both channels without delivery
+        if: needs.arm.outputs.mode == 'dry' && !inputs.email_only
+        run: python3 scripts/pnl/marketing_net.py --daily --dry-run --delivery-date "$REPORT_DATE"
 
       - name: Test the marketing net email
         if: github.event_name == 'workflow_dispatch' && inputs.email_only
@@ -249,19 +252,126 @@ jobs:
 
       - name: Seal the rendered report
         id: pack_1
-        if: always()
+        if: needs.arm.outputs.mode != 'real' || steps.snapshot.outputs.build == 'true'
         run: |
           seal-pack --allow-empty marketing-net-message out message.png message.html cumulative-marketing-net.png daily-marketing-net.png
 
-      - name: Upload the rendered report
-        if: always()
+      - name: ${{ steps.snapshot.outputs.upload_step || 'Upload sealed preview' }}
+        if: steps.pack_1.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: marketing-net-message
           path: ${{ runner.temp }}/seal/art/marketing-net-message/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 7
           compression-level: 0
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
+  deliver:
+    needs: [arm, post]
+    if: needs.arm.outputs.mode == 'real' && needs.post.outputs.snapshot_run != ''
+    runs-on: ubuntu-latest
+    environment: production
+    # At most 55m until release, with room for setup, Resend and sealed logs.
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [email, telegram]
+    concurrency:
+      group: daily-marketing-net-${{ matrix.channel }}-${{ needs.arm.outputs.report_date }}
+      cancel-in-progress: false
+    env:
+      REPORT_DATE: ${{ needs.arm.outputs.report_date }}
+      CHANNEL: ${{ matrix.channel }}
+      SNAPSHOT_RUN: ${{ needs.post.outputs.snapshot_run }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/common
+            scripts/adspend
+            scripts/pnl
+      - name: Check channel receipts inside the lock
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/common/pnl_editions.py pending --channel "$CHANNEL"
+
+      - name: Set up Python
+        if: steps.pending.outputs.send == 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        if: steps.pending.outputs.send == 'true'
+        # Pinned: an unwatched daily cron whose crypto and HTTP stack must not
+        # change under it. Resolved and test-verified on 2026-08-10.
+        run: pip install --quiet requests==2.34.2 pyjwt==2.13.0 cryptography==50.0.0 google-auth==2.63.0 pillow==12.3.0
+
+      - name: Import secrets from Infisical
+        if: steps.pending.outputs.send == 'true' && matrix.channel == 'telegram'
+        uses: Infisical/secrets-action@v1.0.16
+        with:
+          method: universal
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          project-slug: pnl
+          env-slug: prod
+          domain: ${{ secrets.INFISICAL_DOMAIN }}
+          secret-path: /
+          export-type: env
+
+      - name: Download the dated original
+        if: steps.pending.outputs.send == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: marketing-net-message
+          run-id: ${{ needs.post.outputs.snapshot_run }}
+          github-token: ${{ github.token }}
+          path: sealed-in/marketing-net-message
+      - name: Unseal the original report
+        if: steps.pending.outputs.send == 'true'
+        env:
+          REPO_AGE_KEY: ${{ secrets.REPO_AGE_KEY }}
+        run: seal-unpack sealed-in/marketing-net-message .
+
+      - name: Check credentials and payload, then wait until 05:58
+        if: steps.pending.outputs.send == 'true'
+        env:
+          RESEND_API_KEY: ${{ matrix.channel == 'email' && secrets.RESEND_API_KEY || '' }}
+        run: python3 scripts/pnl/marketing_net.py --preflight "$CHANNEL" --delivery-date "$REPORT_DATE"
+
+      # The next step must finish successfully and be visible via Actions
+      # before the transport can start. A lost runner requires reconciliation.
+      - name: ${{ steps.pending.outputs.attempt_step || 'Attempt disabled' }}
+        if: steps.pending.outputs.send == 'true'
+        run: echo "Channel attempt recorded"
+
+      # Each channel's own delivery step is its receipt. No cross-channel wait.
+      - name: ${{ steps.pending.outputs.send_step || 'Delivery disabled' }}
+        if: steps.pending.outputs.send == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESEND_API_KEY: ${{ matrix.channel == 'email' && secrets.RESEND_API_KEY || '' }}
+        run: python3 scripts/pnl/marketing_net.py --send "$CHANNEL" --delivery-date "$REPORT_DATE"
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  done:
+    needs: [arm, deliver]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - name: Deliver marketing net for ${{ needs.arm.outputs.report_date }}
+        run: echo "Both deliveries verified"
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1

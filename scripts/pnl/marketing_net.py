@@ -12,9 +12,11 @@ import base64
 import json
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+
+import requests
 
 import gate
 import hold
@@ -247,6 +249,30 @@ def prepare_email(report, chart_data, report_day, delivery_day, *, test=False, d
     return send
 
 
+def _no_telegram_retry(_seconds):
+    # notify calls its sleep hook before a second POST. A read timeout
+    # could already have delivered the album. Leave the attempt unresolved.
+    raise NotifyError("Telegram acceptance unknown; reconciliation required")
+
+
+def _telegram_post(*args, **kwargs):
+    return requests.post(*args, **kwargs, allow_redirects=False)
+
+
+def send_telegram(html, png, chart_images):
+    _require(os.environ, ("TELEGRAM_BOT_TOKEN", "MARKETING_NET_CHAT_ID"))
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["MARKETING_NET_CHAT_ID"]
+    album = [("marketing-net.png", png), *chart_images] if png else []
+    single = {"sleep": _no_telegram_retry, "post": _telegram_post}
+    if len(album) >= 2:
+        telegram_send_media_group(token, chat_id, album, **single)
+    elif png:
+        telegram_send_photo(token, chat_id, png, filename="marketing-net.png", **single)
+    else:
+        telegram_send(token, chat_id, html, parse_mode="HTML", **single)
+
+
 def prepare_telegram(report, chart_data, *, dry_run=False):
     html = render(report)
     with open("message.html", "w", encoding="utf-8") as handle:
@@ -282,56 +308,75 @@ def prepare_telegram(report, chart_data, *, dry_run=False):
             print(f"[dry run] chart: {filename}")
         return
 
-    def send():
-        # TELEGRAM_CHAT_ID belongs to the PNL app. Never fall back to it.
-        _require(os.environ, ("TELEGRAM_BOT_TOKEN", "MARKETING_NET_CHAT_ID"))
-        token = os.environ["TELEGRAM_BOT_TOKEN"]
-        chat_id = os.environ["MARKETING_NET_CHAT_ID"]
-        album = [("marketing-net.png", png), *chart_images] if png else []
-        if len(album) >= 2:
-            telegram_send_media_group(token, chat_id, album)
-        elif png:
-            telegram_send_photo(token, chat_id, png, filename="marketing-net.png")
-        else:
-            telegram_send(token, chat_id, html, parse_mode="HTML")
-
-    return send
+    return lambda: send_telegram(html, png, chart_images)
 
 
-def deliver_daily(report, charts, report_day, delivery_day, dry_run):
-    """Prepare from one snapshot, then release both transports together.
+def snapshot_sender(channel, day):
+    """Read only the original unsealed payload, never credentials or source data from it."""
+    import delivery
 
-    Each successful transport emits its own receipt even on a partial failure.
-    The workflow turns these into independently dated Actions steps.
-    """
-    prepared = {}
-    failed = False
-    for channel, prepare in (
-        ("email", lambda: prepare_email(report, charts, report_day, delivery_day, dry_run=dry_run)),
-        ("telegram", lambda: prepare_telegram(report, charts, dry_run=dry_run)),
-    ):
-        if not dry_run and os.environ[f"SEND_{channel.upper()}"] != "true":
-            continue
-        try:
-            prepared[channel] = prepare()
-        except Exception as exc:
-            print(f"{channel} preparation failed: {safe_reason(exc)}", file=sys.stderr)
-            failed = True
+    if Path("out/delivery-date").read_text() != day.isoformat():
+        raise ConfigError("Wrong snapshot date")
+    if channel == "email":
+        _require(os.environ, ("RESEND_API_KEY",))
+        path = "out/frozen-marketing-net-daily.json"
+        envelope = delivery._read_envelope(path)
+        body = json.loads(envelope["body"])
+        if (envelope["key"] != delivery.idempotency_key("marketing-net", "daily", day.isoformat())
+                or body.get("to") != [EMAIL_TO] or body.get("from") != EMAIL_FROM
+                or set(body) != {"to", "from", "subject", "html", "text"}):
+            raise ConfigError("Unexpected frozen email")
+        return lambda: delivery.send_frozen(path, os.environ["RESEND_API_KEY"], session=ReleaseSession(day))
 
-    if not dry_run and prepared:
-        hold.hold_until(delivery_day, pnl_editions.zone_for(delivery_day), pnl_editions.RELEASE)
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {pool.submit(send): channel for channel, send in prepared.items()}
-            for future in as_completed(futures):
-                channel = futures[future]
-                try:
-                    future.result()
-                except Exception as exc:
-                    print(f"{channel} delivery failed: {safe_reason(exc)}", file=sys.stderr)
-                    failed = True
-                else:
-                    gate.emit(**{channel: "accepted"})
-    return int(failed)
+    _require(os.environ, ("TELEGRAM_BOT_TOKEN", "MARKETING_NET_CHAT_ID"))
+    text = Path("message.html").read_text(encoding="utf-8")
+    card = Path("message.png")
+    png = card.read_bytes() if card.exists() else None
+    charts = [(name, Path(name).read_bytes())
+              for name in ("cumulative-marketing-net.png", "daily-marketing-net.png")
+              if Path(name).exists()]
+    return lambda: send_telegram(text, png, charts)
+
+
+class ReleaseSession:
+    """Keep even Resend's idempotent retries inside the scheduled release minute."""
+
+    def __init__(self, day):
+        self.day = day
+
+    def post(self, *args, **kwargs):
+        check_deadline(self.day)
+        return requests.post(*args, **kwargs)
+
+
+def check_deadline(day):
+    if os.environ["GITHUB_EVENT_NAME"] == "schedule":
+        elapsed = gate.now_utc() - pnl_editions.release(day)
+        if not timedelta(0) <= elapsed < timedelta(minutes=1):
+            raise ConfigError("Outside scheduled release minute")
+
+
+def release_snapshot(channel, day, *, preflight=False):
+    send = snapshot_sender(channel, day)
+    scheduled = os.environ["GITHUB_EVENT_NAME"] == "schedule"
+    if not scheduled and not (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+                              and os.environ.get("RECOVERY") == "true"):
+        raise ConfigError("Only scheduled delivery or explicit recovery can send")
+    if day < pnl_editions.FIRST_LIVE:
+        raise ConfigError("No production snapshot before rollout")
+    if preflight:
+        if scheduled:
+            hold.hold_until(day, pnl_editions.zone_for(day), "05:58")
+            if gate.now_utc() >= pnl_editions.release(day):
+                raise ConfigError("Missed scheduled release")
+        return
+    pnl_editions.verify_attempt(day, channel, os.environ)
+    if scheduled:
+        if gate.now_utc() >= pnl_editions.release(day):
+            raise ConfigError("Overdue scheduled delivery requires explicit recovery")
+        hold.hold_until(day, pnl_editions.zone_for(day), pnl_editions.RELEASE)
+        check_deadline(day)
+    send()
 
 
 def main(argv=None) -> int:
@@ -341,13 +386,26 @@ def main(argv=None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--email-only", action="store_true", help="manual email test, skip Telegram")
     mode.add_argument("--daily", action="store_true", help="one shared build for email and Telegram")
+    mode.add_argument("--preflight", choices=pnl_editions.CHANNELS)
+    mode.add_argument("--send", choices=pnl_editions.CHANNELS)
     args = parser.parse_args(argv)
+    if args.send or args.preflight:
+        if not args.delivery_date or args.dry_run:
+            raise ConfigError("A production delivery date is required")
+        release_snapshot(args.send or args.preflight, args.delivery_date, preflight=bool(args.preflight))
+        return 0
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not (args.daily or args.email_only or args.dry_run):
+        raise ConfigError("Untracked Telegram delivery is disabled in Actions")
     now = datetime.now(REPORTING_TZ)
     delivery_day = args.delivery_date or pnl_editions.latest_delivery(now)
     report_day = delivery_day - timedelta(days=1)
     report, charts = collect(load_config(os.environ), report_day, now)
     if args.daily:
-        return deliver_daily(report, charts, report_day, delivery_day, args.dry_run)
+        # Both transports use these exact bytes, including on manual recovery.
+        prepare_email(report, charts, report_day, delivery_day, dry_run=args.dry_run)
+        prepare_telegram(report, charts, dry_run=args.dry_run)
+        Path("out/delivery-date").write_text(delivery_day.isoformat())
+        return 0
     if args.email_only:
         send = prepare_email(report, charts, report_day, delivery_day, test=True, dry_run=args.dry_run)
     else:

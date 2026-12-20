@@ -165,6 +165,37 @@ class DayCacheTest(unittest.TestCase):
         self.table = RateTable({}, date(2026, 8, 9))
         self.config = {"issuer_id": "i", "key_id": "k", "p8": "p", "vendor_number": "v"}
 
+    def test_partial_report_never_establishes_coverage_or_enters_cache(self):
+        import tempfile
+
+        from pnl_appstore import DayCache
+
+        day = date(2026, 8, 1)
+        for bad in (
+            "APPLE\tinvalid\t1\tUSD",
+            "APPLE\tNaN\t1\tUSD",
+            "APPLE\t\t1\tUSD",
+            "APPLE\t2\t\tUSD",
+            "APPLE\t2\t1.5\tUSD",
+            "APPLE\t2\t1\t",
+            "APPLE\t2\t1",
+            "APPLE\t2\t1\tUSD\textra",
+        ):
+            with self.subTest(row=bad), tempfile.TemporaryDirectory() as directory:
+                cache = DayCache(directory)
+
+                def fetch(text):
+                    return fetch_appstore_daily(
+                        self.config, day, self.table, fetch_day=lambda *_: text, cache=cache
+                    )
+
+                result = fetch(tsv("APPLE\t3\t1\tUSD", bad))
+                self.assertEqual(result, Unavailable("App Store: malformed monetary row"))
+                self.assertIsNone(cache.get(day))
+                fixed = fetch(tsv("APPLE\t3\t1\tUSD", "APPLE\t4\t2\tUSD"))
+                self.assertEqual(fixed, {day: Decimal(11)})
+                self.assertEqual(cache.get(day), {"USD": Decimal(11)})
+
     def test_cached_day_is_not_refetched(self):
         import tempfile
 

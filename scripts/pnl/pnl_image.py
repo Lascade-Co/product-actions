@@ -99,7 +99,7 @@ def _rows(report: dict) -> list:
             colour = WARN
         else:
             colour = POSITIVE if net.usd >= 0 else NEGATIVE
-    rows.append(("net", "Net", _shown(net), colour))
+    rows.append(("net", "Partial net" if figures.partial else "Net", _shown(net), colour))
 
     comparison = report.get("comparison")
     if comparison:

@@ -81,7 +81,10 @@ class FetchMetaAdsDailyTest(unittest.TestCase):
             response.json.return_value = {"timezone_name": zone}
             return response
 
-        insights = Mock(side_effect=[[], [{"date_start": "2026-12-14", "spend": "4"}]])
+        insights = Mock(side_effect=[
+            [{"date_start": "2026-12-14", "spend": "0"}],
+            [{"date_start": "2026-12-14", "spend": "4"}],
+        ])
         with patch("pnl_metaads.requests.get", side_effect=account_info) as get:
             result = fetch_meta_ads_daily(
                 self.creds, date(2026, 12, 15), self.table, insights=insights,
@@ -94,6 +97,32 @@ class FetchMetaAdsDailyTest(unittest.TestCase):
         ])
         self.assertEqual(max(result), end)
         self.assertEqual(sum(result.values()), Decimal("4"))
+
+    def test_another_accounts_later_rows_do_not_establish_publication(self):
+        day = date(2026, 12, 15)
+        rows = {
+            "111": [{"date_start": "2026-12-13", "spend": "2"}],
+            "222": [{"date_start": "2026-12-15", "spend": "88"},
+                    {"date_start": "2026-12-11", "spend": "1"}],
+        }
+
+        def fetch():
+            with patch("pnl_metaads._account_zone", return_value="America/Los_Angeles"):
+                return fetch_meta_ads_daily(
+                    self.creds, day, self.table, insights=lambda token, id_, start, end: rows[id_],
+                    now=datetime(2026, 12, 16, 8, tzinfo=timezone.utc),
+                )
+
+        daily = fetch()
+        self.assertEqual(max(daily), day.replace(day=13))
+        self.assertEqual(daily[day.replace(day=12)], Decimal("0"))
+        self.assertEqual(sum(daily.values()), Decimal("3"))
+        rows["111"].append({"date_start": "2026-12-15", "spend": "0"})
+        self.assertEqual(fetch()[day], Decimal("88"))
+        rows["111"] = []
+        self.assertEqual(fetch(), Unavailable("no published ad days for one or more accounts"))
+        rows["111"] = [{"date_start": "2026-12-15"}]
+        self.assertEqual(fetch(), Unavailable("incomplete daily spend"))
 
     def test_account_metadata_failure_excludes_the_whole_source(self):
         insights = Mock()
@@ -119,13 +148,15 @@ class FetchMetaAdsDailyTest(unittest.TestCase):
                         "spend": "2",
                         "account_currency": "USD",
                     },
+                    {"date_start": "2026-08-03", "spend": "0", "account_currency": "USD"},
                 ],
                 "222": [
                     {
                         "date_start": "2026-08-01",
                         "spend": "100",
                         "account_currency": "INR",
-                    }
+                    },
+                    {"date_start": "2026-08-03", "spend": "0", "account_currency": "INR"},
                 ],
             }[account_id]
 

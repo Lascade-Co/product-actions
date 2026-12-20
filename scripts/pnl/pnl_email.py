@@ -38,6 +38,7 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
     net_label = "Partial net" if partial else "Net"
     gap = format_delta_usd(delta.usd) if isinstance(delta, Amount) else "unavailable"
     wording, colour = _march(delta)
+    stamp = f"{today:%a, %d %b}"
     subject_line = summary = "Net unavailable"
     if isinstance(totals.net, Amount):
         headline_text = f"{net_label} {net}" if partial else net
@@ -45,15 +46,15 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
         if report.get("benchmark_exclusions") and isinstance(delta, Amount):
             full = headline_text if partial else f"{net} net"
             comparable = comparison["current_net"].usd
-            march = comparison["reference_net"].usd
             basis = f"Comparable net {format_usd(comparable)}"
             summary = f"{full} · {basis}, {wording}"
-            # Keep the ordinary subject readable at a glance on a phone.
-            # Spend the extra words only when the two nets straddle March.
-            if totals.net.usd < march < comparable or comparable < march < totals.net.usd:
-                direction = "above" if totals.net.usd > march else "below"
-                subject_line = f"{full} is {direction} March · {basis} is {wording}"
-    subject = f"{TITLE} · {today:%a, %d %b} — {subject_line}"
+            # Only the comparable amount can be compared with March. Drop
+            # the weekday to make room for its label on a phone.
+            if totals.net.usd != comparable:
+                stamp = f"{today:%d %b}"
+                change = f"{gap} vs Mar" if delta.usd else f"{format_usd(comparable)} matches March"
+                subject_line = f"{headline_text} · Comparable {change}"
+    subject = f"{TITLE} · {stamp} — {subject_line}"
 
     # Keep the amount cards short enough for the shell's fixed-width mobile row.
     grid = E.stat_grid([

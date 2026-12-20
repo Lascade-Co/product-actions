@@ -13,7 +13,7 @@ from typing import Callable, Optional
 
 import requests
 
-from pnl_ad_days import closed_through
+from pnl_ad_days import closed_through, published_through
 from pnl_fx import RateTable, convert_all
 from pnl_money import Amount, SourceValue, Unavailable, to_decimal
 
@@ -112,7 +112,7 @@ def fetch_meta_ads_daily(
     *,
     now: datetime | None = None,
 ):
-    """Spend through the requested day, capped at the last closed day when live."""
+    """Spend through the last published day common to all configured accounts."""
     insights = insights or _daily_insights
     accounts = [str(value).replace("act_", "") for value in creds.get("account_ids", [])]
     if not accounts:
@@ -128,8 +128,11 @@ def fetch_meta_ads_daily(
             return today
     start = today.replace(day=1)
     by_day = {}
+    account_days = []
     failures = []
     for account_id in accounts:
+        days = set()
+        account_days.append(days)
         try:
             for row in insights(creds["token"], account_id, start, today):
                 day_text = row.get("date_start")
@@ -138,16 +141,20 @@ def fetch_meta_ads_daily(
                         f"Meta Ads: account {account_id} returned no date_start"
                     )
                 current = date.fromisoformat(day_text)
+                if row.get("spend") is None or not start <= current <= today:
+                    return Unavailable("incomplete daily spend")
                 code = row.get("account_currency", "USD")
                 bucket = by_day.setdefault(current, {})
-                bucket[code] = bucket.get(code, Decimal("0")) + to_decimal(
-                    row.get("spend", "0")
-                )
+                bucket[code] = bucket.get(code, Decimal("0")) + to_decimal(row["spend"])
+                days.add(current)
         except Exception as exc:
             failures.append(f"{account_id} ({type(exc).__name__})")
     if failures:
         return Unavailable(f"Meta Ads: account(s) failed — {', '.join(failures)}")
 
+    today = published_through(today, account_days)
+    if isinstance(today, Unavailable):
+        return today
     dates = [
         start + timedelta(days=index)
         for index in range((today - start).days + 1)

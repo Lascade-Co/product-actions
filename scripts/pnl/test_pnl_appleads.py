@@ -37,7 +37,8 @@ def test_apple_ads_counts_all_apps_rounding_each_campaign_day_and_measures_gap()
 
 def test_apple_ads_first_day_can_be_quiet():
     scope = {}
-    with patch.object(adspend_fetch, "fetch_apple", return_value=[]) as fetch:
+    quiet = replace(row(1, "0", day=FIRST), installs=Decimal("1"))
+    with patch.object(adspend_fetch, "fetch_apple", return_value=[quiet]) as fetch:
         result = fetch_apple_ads_daily({}, FIRST, TABLE, scope_daily=scope)
     fetch.assert_called_once_with({}, FIRST, FIRST)
     assert result == scope == {FIRST: Decimal("0")}
@@ -67,8 +68,18 @@ def test_idle_apple_account_uses_metadata_even_when_no_campaign_rows_exist():
         result = fetch_apple_ads_daily(
             creds, TODAY, TABLE, now=datetime(2026, 12, 22, tzinfo=timezone.utc)
         )
+    assert result == Unavailable("no published ad days for one or more accounts")
+
+
+def test_apple_ads_trims_unpublished_closed_day_from_spend_and_scope():
+    scope = {}
+    with patch.object(adspend_fetch, "fetch_apple", return_value=[row(1, "2", app="6504743785")]):
+        result = fetch_apple_ads_daily(
+            {}, TODAY, TABLE, scope_daily=scope, now=datetime(2026, 12, 22, tzinfo=timezone.utc)
+        )
     assert max(result) == COMPLETED
-    assert sum(result.values()) == Decimal("0")
+    assert result == scope
+    assert sum(result.values()) == Decimal("2")
 
 
 def test_apple_ads_failure_never_leaves_a_partial_scope_amount():

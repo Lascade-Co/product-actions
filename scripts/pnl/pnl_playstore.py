@@ -17,12 +17,12 @@ import csv
 import io
 import re
 import zipfile
-from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Optional
 
 from pnl_fx import RateTable, convert_all
-from pnl_money import Amount, SourceValue, Unavailable, to_decimal
+from pnl_money import Amount, SourceValue, Unavailable
 
 _SCOPE = "https://www.googleapis.com/auth/devstorage.read_only"
 _API = "https://storage.googleapis.com/storage/v1/b"
@@ -42,16 +42,44 @@ def month_from_earnings_name(name: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+class _InvalidLayout(ValueError):
+    """A report is missing required columns or belongs to another month."""
+
+
+class _MalformedRow(ValueError):
+    """A malformed row invalidates both coverage and financial totals."""
+
+
+def _monetary_rows(text: str, amount_col: str, currency_col: str):
+    """Apply the same validation to daily sales and both calibration reports."""
+    reader = csv.DictReader(io.StringIO(text), strict=True)
+    fields = reader.fieldnames or []
+    required = {amount_col, currency_col}
+    if amount_col == _SALES_AMOUNT:
+        required.add("Order Charged Date")
+    if len(set(fields)) != len(fields) or not required.issubset(fields):
+        raise _InvalidLayout
+    for row in reader:
+        if None in row or None in row.values():
+            raise _MalformedRow
+        raw = row[amount_col].strip()
+        code = row[currency_col].strip().upper()
+        if not re.fullmatch(r"[A-Z]{3}", code) or not re.fullmatch(
+            r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", raw
+        ):
+            raise _MalformedRow
+        day = None
+        if amount_col == _SALES_AMOUNT:
+            try:
+                day = datetime.fromisoformat(row["Order Charged Date"]).date()
+            except ValueError:
+                raise _MalformedRow from None
+        yield day, code, Decimal(raw.replace(",", ""))
+
+
 def _sum_csv(text: str, amount_col: str, currency_col: str) -> dict:
     totals: dict = {}
-    for row in csv.DictReader(io.StringIO(text)):
-        if amount_col not in row or currency_col not in row:
-            return {}
-        try:
-            amount = to_decimal((row[amount_col] or "0").replace(",", ""))
-        except (InvalidOperation, ValueError):
-            continue
-        code = (row[currency_col] or "").strip().upper()
+    for _, code, amount in _monetary_rows(text, amount_col, currency_col):
         totals[code] = totals.get(code, Decimal("0")) + amount
     return totals
 
@@ -64,23 +92,9 @@ def sum_earnings_csv(text: str) -> dict:
     return _sum_csv(text, _EARNINGS_AMOUNT, _EARNINGS_CURRENCY)
 
 
-def _sum_sales_daily_csv(text: str):
-    """Group sales by charged date, preserving the total parser's symmetry.
-
-    ``None`` means the layout changed. An empty dict gives no coverage evidence.
-    """
+def _sum_sales_daily_csv(text: str) -> dict:
     result: dict = {}
-    required = ("Order Charged Date", _SALES_AMOUNT, _SALES_CURRENCY)
-    reader = csv.DictReader(io.StringIO(text))
-    if not set(required).issubset(reader.fieldnames or []):
-        return None
-    for row in reader:
-        try:
-            day = date.fromisoformat((row["Order Charged Date"] or "")[:10])
-            amount = to_decimal((row[_SALES_AMOUNT] or "0").replace(",", ""))
-        except (InvalidOperation, ValueError, TypeError):
-            continue
-        code = (row[_SALES_CURRENCY] or "").strip().upper()
+    for day, code, amount in _monetary_rows(text, _SALES_AMOUNT, _SALES_CURRENCY):
         bucket = result.setdefault(day, {})
         bucket[code] = bucket.get(code, Decimal("0")) + amount
     return result
@@ -180,11 +194,16 @@ def _read_totals(storage, names: list, summer) -> dict:
     return totals
 
 
-def _merge_daily(target: dict, incoming: dict) -> None:
-    for day, totals in incoming.items():
-        bucket = target.setdefault(day, {})
-        for code, amount in totals.items():
-            bucket[code] = bucket.get(code, Decimal("0")) + amount
+def _monthly_sales(storage, names: list, month: str) -> dict:
+    by_day = {}
+    for name in names:
+        for day, totals in _sum_sales_daily_csv(storage.read_zip_csv(name)).items():
+            if f"{day:%Y%m}" != month:
+                raise _InvalidLayout
+            bucket = by_day.setdefault(day, {})
+            for code, amount in totals.items():
+                bucket[code] = bucket.get(code, Decimal("0")) + amount
+    return by_day
 
 
 def _window_days(today: date) -> list[date]:
@@ -231,17 +250,21 @@ def fetch_playstore_daily(config: dict, report_day: date, table: RateTable, stor
         if factor is None:
             return Unavailable("Play Store: no net factor derivable — excluded")
 
-        by_day = {}
-        for name in sales_names[current]:
-            parsed = _sum_sales_daily_csv(storage.read_zip_csv(name))
-            if parsed is None or any(f"{day:%Y%m}" != current for day in parsed):
-                return Unavailable("Play Store: invalid sales layout")
-            _merge_daily(by_day, parsed)
-
-        latest = max(by_day, default=None)
-        if latest is None or latest.day == 1:
+        by_day = _monthly_sales(storage, sales_names[current], current)
+        if not by_day:
             return Unavailable("Play Store: no covered sales days")
+
+        latest = max(by_day)
+        tomorrow = report_day + timedelta(days=1)
+        if tomorrow.day == 1:
+            # An actual charge in the next archive moves the publication
+            # boundary across month end. Never add that archive's money here.
+            following = f"{tomorrow:%Y%m}"
+            evidence = _monthly_sales(storage, sales_names.get(following, []), following)
+            latest = max(evidence, default=latest)
         covered = min(report_day, latest - timedelta(days=1))
+        if covered < report_day.replace(day=1):
+            return Unavailable("Play Store: no covered sales days")
         result = {}
         blocked_codes = set()
         for day in _window_days(covered):
@@ -253,5 +276,9 @@ def fetch_playstore_daily(config: dict, report_day: date, table: RateTable, stor
         if blocked_codes:
             return Unavailable(f"Play Store: no USD rate for {', '.join(sorted(blocked_codes))}")
         return result
+    except _InvalidLayout:
+        return Unavailable("Play Store: invalid sales layout")
+    except (_MalformedRow, csv.Error):
+        return Unavailable("Play Store: malformed monetary row")
     except Exception as exc:
         return Unavailable(f"Play Store access failed: {type(exc).__name__}")

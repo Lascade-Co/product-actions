@@ -94,8 +94,9 @@ class FetchGoogleAdsDailyTest(unittest.TestCase):
                     {"customerClient": {"id": "222", "timeZone": "America/Los_Angeles"}},
                     {"customerClient": {"id": "2222222222"}},  # skipped
                 ]
-            return [] if account == "222" else [
-                {"segments": {"date": "2026-12-14"}, "metrics": {"costMicros": "3000000"}},
+            return [
+                {"segments": {"date": "2026-12-14"},
+                 "metrics": {"costMicros": "0" if account == "222" else "3000000"}},
             ]
 
         day = date(2026, 12, 15)
@@ -109,8 +110,38 @@ class FetchGoogleAdsDailyTest(unittest.TestCase):
             self.assertEqual([account for account, _ in calls[1:]], ["111", "222"])
             for _, query in calls[1:]:
                 self.assertIn(f"BETWEEN '2026-12-01' AND '2026-12-{end}'", query)
-            self.assertEqual(max(result), day.replace(day=end))
+            # Midnight allows querying the 15th. Neither account has reported it yet.
+            self.assertEqual(max(result), day.replace(day=14))
             self.assertEqual(sum(result.values()), Decimal("3"))
+
+    def test_slowest_child_limits_all_spend_before_filling_gaps(self):
+        day = date(2026, 12, 15)
+        children = [{"customerClient": {"id": id_, "timeZone": "America/Los_Angeles"}}
+                    for id_ in ("111", "222")]
+        costs = {
+            "111": [
+                {"segments": {"date": "2026-12-15"}, "metrics": {"costMicros": "99000000"}},
+                {"segments": {"date": "2026-12-12"}, "metrics": {"costMicros": "1000000"}},
+            ],
+            "222": [{"segments": {"date": "2026-12-14"}, "metrics": {"costMicros": "2000000"}}],
+        }
+
+        def fetch():
+            return fetch_google_ads_daily(
+                CREDS, day, self.table, search=searcher(children, costs),
+                now=datetime(2026, 12, 16, 13, tzinfo=timezone.utc),
+            )
+
+        daily = fetch()
+        self.assertEqual(max(daily), day.replace(day=14))
+        self.assertEqual(daily[day.replace(day=13)], Decimal("0"))
+        self.assertEqual(sum(daily.values()), Decimal("3"))
+        costs["222"].append({"segments": {"date": "2026-12-15"}, "metrics": {"costMicros": "0"}})
+        self.assertEqual(fetch()[day], Decimal("99"))
+        costs["222"] = []
+        self.assertEqual(fetch(), Unavailable("no published ad days for one or more accounts"))
+        costs["222"] = [{"segments": {"date": "2026-12-15"}, "metrics": {}}]
+        self.assertEqual(fetch(), Unavailable("incomplete daily spend"))
 
     def test_missing_account_zone_and_open_first_day_never_book_zero(self):
         now = datetime(2026, 12, 2, tzinfo=timezone.utc)
@@ -134,12 +165,14 @@ class FetchGoogleAdsDailyTest(unittest.TestCase):
                     "segments": {"date": "2026-08-02"},
                     "metrics": {"costMicros": "2000000"},
                 },
+                {"segments": {"date": "2026-08-03"}, "metrics": {"costMicros": "0"}},
             ],
             "222": [
                 {
                     "segments": {"date": "2026-08-01"},
                     "metrics": {"costMicros": "100000000"},
-                }
+                },
+                {"segments": {"date": "2026-08-03"}, "metrics": {"costMicros": "0"}},
             ],
         }
         result = fetch_google_ads_daily(

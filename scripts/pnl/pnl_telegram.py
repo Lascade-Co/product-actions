@@ -90,7 +90,8 @@ def render(report: dict) -> str:
     parts += [_line(label, value) for label, value in figures.revenue.items()]
     parts += ["", f"<b>Spend · {escape(_shown(figures.spend_total))}</b>"]
     parts += [_line(label, value) for label, value in figures.spend.items()]
-    parts += ["", f"<b>Net · {escape(_shown(figures.net))}</b>"]
+    net_label = "Partial net" if figures.partial else "Net"
+    parts += ["", f"<b>{net_label} · {escape(_shown(figures.net))}</b>"]
 
     comparison = report.get("comparison")
     if comparison:

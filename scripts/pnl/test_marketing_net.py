@@ -437,29 +437,59 @@ class ChannelTest(unittest.TestCase):
         ))
         self.post = self.enterContext(patch("delivery.requests.post", return_value=Mock(status_code=200)))
 
+    def build_snapshot(self):
+        # A Jan 31 delivery has a Jan 30 reporting and FX date. Simulate
+        # the backup after Dubai midnight with no data credentials available.
+        day = date(2027, 1, 31)
+        self.env.update(GITHUB_EVENT_NAME="schedule")
+        marketing_net.datetime.now.return_value = datetime(2027, 1, 31, 13, 5, tzinfo=timezone.utc)
+        for fetch in (marketing_net.fetch_appstore_daily, marketing_net.fetch_playstore_daily,
+                      marketing_net.fetch_stripe_daily, marketing_net.fetch_head_spend_daily,
+                      marketing_net.fetch_google_ads_daily, marketing_net.fetch_meta_ads_daily,
+                      marketing_net.fetch_apple_ads_daily):
+            fetch.return_value = {date(2027, 1, d.day): value for d, value in fetch.return_value.items()}
+        self.assertEqual(marketing_net.main(["--daily", "--delivery-date", str(day)]), 0)
+        marketing_net.build_rate_table.assert_called_once_with([], date(2027, 1, 30))
+        self.assertTrue(Path("out/marketing-net-daily.html").exists())
+        self.assertTrue(Path("message.png").exists())
+        self.post.assert_not_called()
+        self.album.assert_not_called()
+        self.env.pop("PNL_API_KEY")
+        marketing_net.datetime.now.return_value = datetime(2027, 1, 31, 20, 11, tzinfo=timezone.utc)
+        self.verify = self.enterContext(patch("pnl_editions.verify_attempt"))
+        self.now = self.enterContext(patch("gate.now_utc"))
+        self.now.return_value = datetime(2027, 1, 31, 13, 58, tzinfo=timezone.utc)
+        self.day = day
+
+    def deliver(self, channel):
+        args = [channel, "--delivery-date", str(self.day)]
+        self.assertEqual(marketing_net.main(["--preflight", *args]), 0)
+        self.assertEqual(marketing_net.main(["--send", *args]), 0)
+
     def test_daily_build_once_then_release_both_with_the_dated_key(self):
-        self.env.update(GITHUB_EVENT_NAME="schedule", RESEND_API_KEY="example", MAIL_TO="ignored",
-                        TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1",
-                        SEND_EMAIL="true", SEND_TELEGRAM="true")
+        self.env.update(RESEND_API_KEY="example", MAIL_TO="ignored",
+                        TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1")
+        self.build_snapshot()
 
-        def release(*args):
-            self.assertTrue(Path("out/marketing-net-daily.html").exists())
-            self.assertTrue(Path("message.png").exists())
-            self.post.assert_not_called()
-            self.album.assert_not_called()
+        def release(day, zone, target):
+            self.assertEqual(day, self.day)
+            self.assertEqual(zone, "America/Los_Angeles")
+            self.now.return_value = datetime(2027, 1, 31, 14, tzinfo=timezone.utc) if target == "06:00" else (
+                datetime(2027, 1, 31, 13, 58, tzinfo=timezone.utc)
+            )
 
-        with patch("hold.hold_until", side_effect=release) as hold, patch("gate.emit") as emit:
-            self.assertEqual(marketing_net.main(["--daily", "--delivery-date", "2026-11-04"]), 0)
-        hold.assert_called_once_with(date(2026, 11, 4), "America/Los_Angeles", "06:00")
+        with patch("hold.hold_until", side_effect=release) as hold:
+            self.deliver("email")
+            self.deliver("telegram")
+        self.assertEqual([c.args[2] for c in hold.call_args_list], ["05:58", "06:00"] * 2)
+        self.assertEqual([c.args[1] for c in self.verify.call_args_list], ["email", "telegram"])
         self.album.assert_called_once()
         self.post.assert_called_once()
-        self.assertCountEqual([c.kwargs for c in emit.call_args_list],
-                              [{"email": "accepted"}, {"telegram": "accepted"}])
         request = self.post.call_args.kwargs
-        self.assertEqual(request["headers"]["Idempotency-Key"], "marketing-net/daily/2026-11-04")
+        self.assertEqual(request["headers"]["Idempotency-Key"], "marketing-net/daily/2027-01-31")
         body = json.loads(request["data"])
         self.assertEqual(body["to"], ["cherian@lascade.com"])
-        self.assertIn("Tue, 03 Nov", body["subject"])
+        self.assertIn("Sat, 30 Jan", body["subject"])
         self.assertIn("$140", body["html"])
         self.assertIn("Net · $140", Path("message.html").read_text())
         for fetch in (marketing_net.fetch_appstore_daily, marketing_net.fetch_playstore_daily,
@@ -467,37 +497,75 @@ class ChannelTest(unittest.TestCase):
                       marketing_net.fetch_google_ads_daily, marketing_net.fetch_meta_ads_daily,
                       marketing_net.fetch_apple_ads_daily):
             fetch.assert_called_once()
-            self.assertIn(date(2026, 11, 3), fetch.call_args.args)
+            self.assertIn(date(2027, 1, 30), fetch.call_args.args)
 
     def test_daily_telegram_credential_failure_records_email_and_only_retries_telegram(self):
-        self.env.update(GITHUB_EVENT_NAME="schedule", RESEND_API_KEY="example",
-                        SEND_EMAIL="true", SEND_TELEGRAM="true")
-        with patch("hold.hold_until"), patch("gate.emit") as emit:
-            self.assertEqual(marketing_net.main(["--daily"]), 1)
-            emit.assert_called_once_with(email="accepted")
-            self.album.assert_not_called()
-            self.env.update(SEND_EMAIL="false", TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1")
-            emit.reset_mock()
-            self.assertEqual(marketing_net.main(["--daily"]), 0)
-            emit.assert_called_once_with(telegram="accepted")
+        self.env.update(RESEND_API_KEY="example")
+        self.build_snapshot()
+        with self.assertRaisesRegex(ConfigError, "TELEGRAM_BOT_TOKEN"):
+            self.deliver("telegram")
+        self.verify.assert_not_called()
+        self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RECOVERY="true")
+        self.deliver("email")
+        self.album.assert_not_called()
+        self.env.update(TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1")
+        self.deliver("telegram")
         self.album.assert_called_once()
         self.post.assert_called_once()
+        marketing_net.build_rate_table.assert_called_once()
 
     def test_daily_resend_credential_failure_records_telegram_and_only_retries_email(self):
-        self.env.update(GITHUB_EVENT_NAME="schedule", TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1",
-                        SEND_EMAIL="true", SEND_TELEGRAM="true")
-        with patch("hold.hold_until"), patch("gate.emit") as emit:
-            self.assertEqual(marketing_net.main(["--daily"]), 1)
-            emit.assert_called_once_with(telegram="accepted")
-            self.post.assert_not_called()
-            self.env.update(SEND_TELEGRAM="false", RESEND_API_KEY="example")
-            emit.reset_mock()
-            # Recovery runs use a fresh checkout.
-            with tempfile.TemporaryDirectory() as work, chdir(work):
-                self.assertEqual(marketing_net.main(["--daily"]), 0)
-            emit.assert_called_once_with(email="accepted")
+        self.env.update(TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1")
+        self.build_snapshot()
+        frozen = json.loads(Path("out/frozen-marketing-net-daily.json").read_text())["body"]
+        with self.assertRaisesRegex(ConfigError, "RESEND_API_KEY"):
+            self.deliver("email")
+        self.verify.assert_not_called()
+        self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RECOVERY="true")
+        self.deliver("telegram")
+        self.post.assert_not_called()
+        self.env.update(RESEND_API_KEY="example")
+        # A fresh checkout has only the unsealed bytes of the original report.
+        import shutil
+        with tempfile.TemporaryDirectory() as work:
+            shutil.copytree("out", Path(work) / "out")
+            with chdir(work):
+                self.deliver("email")
         self.album.assert_called_once()
         self.post.assert_called_once()
+        self.assertEqual(self.post.call_args.kwargs["data"], frozen)
+        marketing_net.build_rate_table.assert_called_once()
+
+    def test_oversleep_or_overdue_schedule_never_posts_even_with_no_receipt(self):
+        self.env.update(TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1", RESEND_API_KEY="example")
+        self.build_snapshot()
+        late = datetime(2027, 1, 31, 20, 31, tzinfo=timezone.utc)
+        for channel in ("email", "telegram"):
+            self.now.return_value = late
+            with self.assertRaisesRegex(ConfigError, "Overdue"):
+                marketing_net.release_snapshot(channel, self.day)
+            self.now.return_value = datetime(2027, 1, 31, 13, 58, tzinfo=timezone.utc)
+            with patch("hold.hold_until", side_effect=lambda *a: setattr(self.now, "return_value", late)):
+                with self.assertRaisesRegex(ConfigError, "Outside scheduled"):
+                    marketing_net.release_snapshot(channel, self.day)
+        self.post.assert_not_called()
+        self.album.assert_not_called()
+
+    def test_lost_attempt_record_or_mismatched_envelope_cannot_send(self):
+        self.env.update(TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1", RESEND_API_KEY="example")
+        self.build_snapshot()
+        self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RECOVERY="true")
+        self.verify.side_effect = RuntimeError("lost marker")
+        with self.assertRaisesRegex(RuntimeError, "lost marker"):
+            self.deliver("telegram")
+        with self.assertRaisesRegex(ConfigError, "Wrong snapshot date"):
+            marketing_net.snapshot_sender("email", date(2027, 2, 1))
+        f = Path("out/frozen-marketing-net-daily.json")
+        f.write_text(f.read_text().replace("cherian@lascade.com", "other@example.org"))
+        with self.assertRaisesRegex(ConfigError, "Unexpected frozen email"):
+            self.deliver("email")
+        self.post.assert_not_called()
+        self.album.assert_not_called()
 
     def test_daily_preview_has_no_hold_or_receipts(self):
         with patch("hold.hold_until") as hold, patch("gate.emit") as emit:
@@ -554,12 +622,23 @@ class ChannelTest(unittest.TestCase):
             ("marketing-net.png", b"card"),
             ("cumulative-marketing-net.png", b"cumulative"),
             ("daily-marketing-net.png", b"daily"),
-        ])
+        ], sleep=marketing_net._no_telegram_retry, post=marketing_net._telegram_post)
         self.post.assert_not_called()
 
 
 class TransportTest(unittest.TestCase):
     """Telegram transport lives in notify; pnl_telegram only renders."""
+
+    def test_ambiguous_telegram_result_never_reposts_album_card_or_fallback(self):
+        import requests
+        for card, charts in ((b"png", [("plot.png", b"chart")]), (b"png", []), (None, [])):
+            with self.subTest(card=card, charts=charts), patch.dict("os.environ", ENV), patch(
+                "requests.post", side_effect=[requests.ReadTimeout(), Mock(status_code=200)]
+            ) as post:
+                with self.assertRaisesRegex(marketing_net.NotifyError, "reconciliation"):
+                    marketing_net.send_telegram("report", card, charts)
+                post.assert_called_once()
+                self.assertFalse(post.call_args.kwargs["allow_redirects"])
 
     def test_marketing_net_sends_through_notify(self):
         import marketing_net

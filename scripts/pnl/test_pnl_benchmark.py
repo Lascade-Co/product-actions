@@ -151,6 +151,10 @@ class BenchmarkReportTest(unittest.TestCase):
 class CoverageReasonTest(unittest.TestCase):
     def test_public_wording_for_each_coverage_state(self):
         for raw, expected in {
+            "App Store: malformed monetary row": "incomplete sales report",
+            "Play Store: malformed monetary row": "incomplete monetary report",
+            "no published ad days for one or more accounts": "no published ad days for one or more accounts",
+            "incomplete daily spend": "incomplete daily spend",
             "App Store: no published days in the window yet": "no published days yet",
             "App Store: invalid report layout": "sales report layout changed",
             "publication more than one day behind": "publication more than one day behind",
