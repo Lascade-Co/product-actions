@@ -15,6 +15,8 @@ from PIL import ImageDraw
 
 import adspend_fetch
 import marketing_net
+import pnl_email
+import pnl_image
 import pnl_stripe
 from marketing_net import ConfigError, build_report, load_config
 from pnl_fx import RateTable
@@ -313,6 +315,89 @@ class FixedDateReportTest(unittest.TestCase):
                 marketing_net.build_rate_table.assert_called_with([], report_day)
                 marketing_net.fetch_playstore_daily.assert_called_with(config["playstore"], report_day, table)
                 marketing_net.fetch_google_ads_daily.assert_called_with({}, report_day, table, now=now)
+
+    def test_estimated_zero_is_labelled_in_the_sealed_report_and_charts(self):
+        today = date(2026, 8, 3)
+        now = datetime(2026, 8, 4, 12, 5, tzinfo=timezone.utc)
+        table = RateTable({}, today)
+        days = {today.replace(day=n): Decimal(1) for n in range(1, 4)}
+
+        def search(token, account, query):
+            if account == "manager":
+                return [{"customerClient": {"id": child, "timeZone": "America/Los_Angeles"}}
+                        for child in ("111", "222")]
+            return []
+
+        google = marketing_net.fetch_google_ads_daily(
+            {"login_customer_id": "manager"}, today, table, search=search, now=now,
+        )
+        with patch("pnl_metaads._account_zone", return_value="America/Los_Angeles"):
+            meta = marketing_net.fetch_meta_ads_daily(
+                {"token": "t", "account_ids": ["111", "222"]}, today, table, now=now,
+                insights=lambda token, account, start, end: [
+                    {"date_start": "2026-08-01" if account == "111" else "2026-08-03", "spend": "4"}
+                ],
+            )
+        with patch.multiple(
+            marketing_net, DayCache=Mock(), build_rate_table=Mock(return_value=table),
+            fetch_appstore_daily=Mock(return_value=days), fetch_playstore_daily=Mock(return_value=days),
+            fetch_stripe_daily=Mock(return_value=days), fetch_google_ads_daily=Mock(return_value=google),
+            fetch_meta_ads_daily=Mock(return_value=meta), fetch_apple_ads_daily=Mock(return_value=days),
+            fetch_head_spend_daily=Mock(return_value=days),
+        ):
+            report, charts = marketing_net.collect(load_config(ENV), today, now)
+        report, charts = json.loads(
+            json.dumps([report, charts], default=marketing_net._encode_value),
+            object_hook=marketing_net._decode_value,
+        )
+        self.assertEqual(report["estimated_from"], {"Google Ads": date(2026, 8, 1), "Meta Ads": date(2026, 8, 2)})
+        self.assertEqual(report["spend"]["Google Ads"], Amount(Decimal(0)))
+        self.assertEqual(report["spend"]["Meta Ads"], Amount(Decimal(8)))
+        self.assertEqual(charts["current_daily"][3], Decimal(-3))
+        _, html, text = pnl_email.render(report, charts, today)
+        telegram = render(report)
+        self.assertIn("Google Ads (estimated) · $0", telegram)
+        self.assertIn("Google Ads (estimated): $0", text)
+        self.assertIn("Meta Ads (estimated): $8", text)
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True,
+                          side_effect=ImageDraw.ImageDraw.text) as draw:
+            marketing_net.render_png(report)
+        card = [c.args[2] for c in draw.call_args_list]
+        self.assertEqual(card[card.index("Google Ads (estimated)") + 1], "$0")
+        for body in (html, text, telegram, "\n".join(card)):
+            self.assertIn("Google Ads (estimated)", body)
+            self.assertIn("Meta Ads (estimated)", body)
+            self.assertIn("Google Ads: missing spend rows estimated at $0 from Aug 1", body)
+            self.assertIn("Meta Ads: missing spend rows estimated at $0 from Aug 2", body)
+        for c in draw.call_args_list:
+            if "estimated" in c.args[2]:
+                self.assertLessEqual(c.kwargs["font"].getlength(c.args[2]), pnl_image.WIDTH - 2 * pnl_image.PAD)
+        for body in (html, text):
+            self.assertIn("Aug 3 (includes estimated ad spend)", body)
+        for renderer in (marketing_net.render_daily_marketing_net_png,
+                         marketing_net.render_cumulative_marketing_net_png):
+            with patch.object(ImageDraw.ImageDraw, "text", autospec=True,
+                              side_effect=ImageDraw.ImageDraw.text) as draw:
+                renderer(charts)
+            self.assertTrue(any("Aug 3 (includes estimated ad spend)" in c.args[2] for c in draw.call_args_list))
+
+    def test_jan_first_email_discloses_missing_december_influencer_spend(self):
+        report_day = date(2026, 12, 31)
+        now = datetime(2026, 12, 31, 23, 35, tzinfo=timezone.utc)
+        days = {report_day.replace(day=n): Decimal(1) for n in range(1, 32)}
+        with patch("pnl_spend.fetch_head_spend") as spend, patch.multiple(
+            marketing_net, DayCache=Mock(), build_rate_table=Mock(return_value=RateTable({}, report_day)),
+            fetch_appstore_daily=Mock(return_value=days), fetch_playstore_daily=Mock(return_value=days),
+            fetch_stripe_daily=Mock(return_value=days), fetch_google_ads_daily=Mock(return_value=days),
+            fetch_meta_ads_daily=Mock(return_value=days), fetch_apple_ads_daily=Mock(return_value=days),
+        ):
+            report, charts = marketing_net.collect(load_config(ENV), report_day, now)
+        spend.assert_not_called()
+        subject, html, text = pnl_email.render(report, charts, report_day)
+        self.assertIn("Partial net", subject)
+        self.assertIn("March comparison unavailable", subject)
+        for body in (html, text, render(report)):
+            self.assertIn("Influencer spend is missing for Dec 1–31.", body)
 
     def test_recovering_december_in_january_uses_run_fx_and_refuses_current_month_spend(self):
         report_day = date(2026, 12, 29)

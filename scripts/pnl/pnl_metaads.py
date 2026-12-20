@@ -13,7 +13,7 @@ from typing import Callable, Optional
 
 import requests
 
-from pnl_ad_days import closed_through, published_through
+from pnl_ad_days import DailyAdSpend, spend_window
 from pnl_fx import RateTable, convert_all
 from pnl_money import Amount, SourceValue, Unavailable, to_decimal
 
@@ -112,20 +112,21 @@ def fetch_meta_ads_daily(
     *,
     now: datetime | None = None,
 ):
-    """Spend through the last published day common to all configured accounts."""
+    """Use the slowest account's refresh window, even when its rows are sparse."""
     insights = insights or _daily_insights
     accounts = [str(value).replace("act_", "") for value in creds.get("account_ids", [])]
     if not accounts:
         return Unavailable("Meta Ads: no account ids configured")
 
+    zones = []
     if now is not None:
         try:
             zones = [_account_zone(creds["token"], account) for account in accounts]
         except Exception:
             return Unavailable("ad account timezone unavailable")
-        today = closed_through(today, now, zones)
-        if isinstance(today, Unavailable):
-            return today
+    today, ready = spend_window(today, now, zones)
+    if isinstance(ready, Unavailable):
+        return ready
     start = today.replace(day=1)
     by_day = {}
     account_days = []
@@ -152,12 +153,9 @@ def fetch_meta_ads_daily(
     if failures:
         return Unavailable(f"Meta Ads: account(s) failed — {', '.join(failures)}")
 
-    today = published_through(today, account_days)
-    if isinstance(today, Unavailable):
-        return today
     dates = [
         start + timedelta(days=index)
-        for index in range((today - start).days + 1)
+        for index in range((ready - start).days + 1)
     ]
     result = {}
     blocked_codes = set()
@@ -171,4 +169,4 @@ def fetch_meta_ads_daily(
         return Unavailable(
             f"Meta Ads: no USD rate for {', '.join(sorted(blocked_codes))}"
         )
-    return result
+    return DailyAdSpend(result, account_days)

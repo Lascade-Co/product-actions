@@ -4,7 +4,7 @@ from datetime import date
 
 import email_shell as E
 from pnl_email_chart import chart_block, chart_text
-from pnl_money import Amount, SourceValue, format_delta_usd, format_usd, headline
+from pnl_money import Amount, SourceValue, format_delta_usd, format_usd, headline, spend_label
 from pnl_telegram import report_notes
 
 TITLE = "Marketing net"
@@ -83,7 +83,8 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
         ("Revenue", totals.revenue, totals.revenue_total),
         ("Spend", totals.spend, totals.spend_total),
     ):
-        rows = [(name, _shown(value)) for name, value in sources.items()]
+        rows = [(spend_label(report, name) if title == "Spend" else name, _shown(value))
+                for name, value in sources.items()]
         rows.append(("Total", _shown(total)))
         body.append(E.cell(E.table([title, "USD"], rows, aligns=["left", "right"])))
         text.extend(["", title])

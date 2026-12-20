@@ -24,6 +24,7 @@ WORKFLOW = "daily-marketing-net.yml"
 LABEL = "marketing net"
 CHANNELS = ("email", "telegram")
 STANDBY_LEAD = timedelta(hours=5)
+FAILED = {"failure", "cancelled", "timed_out"}
 BUILD = "05:05"
 RELEASE = "06:00"
 
@@ -150,17 +151,17 @@ class History:
     attempted: dict = field(default_factory=dict)
     accepted: set = field(default_factory=set)
     slots: set = field(default_factory=set)
-    interrupted: bool = False
     had_attempt: bool = False
 
 
-def _read_job(result, day, run_id, job):
+def _read_job(result, day, run_id, job, *, can_cover):
     """Only an explicit pre-POST stop can clear this job's own attempt."""
     steps = {step["name"]: step.get("conclusion") for step in job.get("steps") or []}
     succeeded = {name for name, status in steps.items() if status == "success"}
-    for role in ("primary", "standby"):
-        if coverage_step(day, role) in succeeded and job.get("conclusion") not in ("failure", "cancelled"):
-            result.slots.add(role)
+    if can_cover:
+        for role in ("primary", "standby"):
+            if coverage_step(day, role) in succeeded:
+                result.slots.add(role)
     completed = job.get("status") == "completed" or bool(job.get("conclusion"))
     for channel in CHANNELS:
         send = receipt(day, channel)
@@ -202,9 +203,15 @@ def history(day, repo, fetch=gate.gh_json):
                 continue
             run_id = str(int(run["id"]))
             for attempt in range(1, int(run.get("run_attempt", 1)) + 1):
-                jobs = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
-                for job in gate.paginated(fetch, jobs, "jobs"):
-                    if _read_job(result, day, run_id, job):
+                url = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+                jobs = list(gate.paginated(fetch, url, "jobs"))
+                # A failed bridge or gate frees this reservation even before
+                # the run concludes. Its snapshot and channel history still count.
+                can_cover = run.get("conclusion") not in FAILED and not any(
+                    job.get("conclusion") in FAILED for job in jobs
+                )
+                for job in jobs:
+                    if _read_job(result, day, run_id, job, can_cover=can_cover):
                         interrupted.add(run_id)
         # The runner may have lost the upload acknowledgement. Always prefer
         # the finalized sealed artifact, never a similarly named dry run.
@@ -217,19 +224,19 @@ def history(day, repo, fetch=gate.gh_json):
                     if result.snapshot not in ("", run_id):
                         raise gate.DedupeUnavailable()
                     result.snapshot = run_id
-        result.interrupted = bool(interrupted) and not result.snapshot
     except Exception:
         raise gate.DedupeUnavailable("Cannot verify marketing net delivery history") from None
     return result
 
 
 def snapshot(day, env, now):
-    """Replace a lost upload only inside the date lock, before any send."""
+    """Build a missed or interrupted report inside the date lock, before any send."""
     guard(day, env, now)
     check_schedule(day, env, now)
     previous = history(day, env["GITHUB_REPOSITORY"])
-    no_build = env["EVENT"] != "schedule" and not previous.interrupted
-    if not previous.snapshot and (no_build or previous.had_attempt or previous.attempted or previous.accepted):
+    # guard requires an explicit recovery dispatch from main for a manual
+    # build. The schedule deadline still applies to every automatic start.
+    if not previous.snapshot and (previous.had_attempt or previous.attempted or previous.accepted):
         raise workflow.SettingsError("No recoverable sealed snapshot; refusing to rebuild")
     return {"build": str(not previous.snapshot).lower(),
             "run_id": previous.snapshot or env["GITHUB_RUN_ID"],

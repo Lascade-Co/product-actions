@@ -116,10 +116,17 @@ def build_marketing_net_chart_data(
             for day in range(through, _month_days(today) + 1)
         }
 
+    through_label = end.strftime("%b %-d") if current_daily else None
+    if through_label and any(
+        getattr(spend[label], "estimated_from", None) and spend[label].estimated_from <= end
+        for label in spend_labels
+    ):
+        through_label += " (includes estimated ad spend)"
+
     return {
         "current_label": f"{today:%b %Y}",
         "benchmark_label": f"{benchmark['month']:%b %Y}",
-        "through_label": complete_dates[-1].strftime("%b %-d") if current_daily else None,
+        "through_label": through_label,
         "current_month_days": _month_days(today),
         "benchmark_month_days": _month_days(benchmark["month"]),
         "current_daily": current_daily,

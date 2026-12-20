@@ -214,6 +214,15 @@ def collect(config: dict, report_day: date, now: datetime) -> tuple[dict, dict]:
     }
     report = build_report(config, report_day, sources, table,
                           apple_scope_daily=scope_daily, cutoffs=cutoffs)
+    # Preserve which trailing zeros were inferred before summing the daily
+    # series. This metadata travels with the sealed report on recovery.
+    report["estimated_from"] = {
+        label: daily.estimated_from for label, daily in spend.items()
+        if getattr(daily, "estimated_from", None)
+    }
+    for label, first in report["estimated_from"].items():
+        reason = safe_reason(Unavailable("missing spend rows estimated at $0"))
+        report["warnings"].append(f"{label}: {reason} from {first:%b %-d}")
     chart_data = build_marketing_net_chart_data(
         report_day, revenue, spend, config["benchmark"], cutoffs=cutoffs,
     )

@@ -314,7 +314,7 @@ def recovery(day, now):
                 RUN_CREATED_AT=now.isoformat(), GITHUB_REPOSITORY="org/repo", SNAPSHOT_RUN="42")
 
 
-def test_transition_from_legacy_card_is_explicit_and_has_no_recovery_bypass():
+def test_transition_from_legacy_card_intentionally_skips_dec20_email_and_starts_dec21():
     day = date(2026, 12, 20)
     now = datetime(2026, 12, 20, 18, tzinfo=timezone.utc)
     assert clock.history(day, "org/repo", lambda path: {"workflow_runs": []}).accepted == {"telegram"}
@@ -339,6 +339,36 @@ def test_transition_from_legacy_card_is_explicit_and_has_no_recovery_bypass():
     assert remaining == [datetime(2026, 12, 20, 19, 23, tzinfo=timezone.utc)]
 
 
+@pytest.mark.parametrize("stage, outcome", [
+    ("run", "failure"), ("run", "cancelled"),
+    ("bridge", "failure"), ("gate", "cancelled"), ("gate2", "timed_out"),
+])
+def test_failed_reservation_frees_primary_for_next_early_start(monkeypatch, stage, outcome):
+    day = date(2027, 1, 5)
+    cron = "11 2,5,8,20,21 * * *"
+    now = datetime(2027, 1, 4, 21, 11, tzinfo=timezone.utc)
+    env = scheduled(now, cron)
+    assert clock.settings(env, now)["report_date"] == str(day)
+    run = dict(id=42, head_branch="main", event="schedule", head_repository={"full_name": "org/repo"})
+    jobs = [{"name": "elect", "conclusion": "success", "steps": [
+        {"name": clock.coverage_step(day, "primary"), "conclusion": "success"}]}]
+
+    def fetch(path):
+        if "/runs?" in path:
+            return {"workflow_runs": [run]}
+        assert "/42/attempts/1/jobs" in path
+        return {"jobs": jobs}
+
+    monkeypatch.setattr(clock, "history", partial(clock.history, fetch=fetch))
+    assert clock.elect(day, env, now)["role"] == ""
+    if stage == "run":
+        run["conclusion"] = outcome
+    else:
+        # The runs endpoint may still show the workflow in progress.
+        jobs.append({"name": stage, "conclusion": outcome})
+    assert clock.elect(day, env, now)["role"] == "primary"
+
+
 def test_snapshot_never_rebuilt_after_upload_even_if_no_receipts(monkeypatch):
     now = datetime(2027, 1, 31, 13, 5, tzinfo=timezone.utc)
     day = now.date()
@@ -347,8 +377,16 @@ def test_snapshot_never_rebuilt_after_upload_even_if_no_receipts(monkeypatch):
     env = scheduled(now, "11 2,5,8,20,21 * * *")
     assert clock.snapshot(day, env, now)["build"] == "true"
     later = now + timedelta(hours=7, minutes=6)
-    with pytest.raises(workflow.SettingsError, match="refusing to rebuild"):
-        clock.snapshot(day, recovery(day, later), later)
+    missed = clock.snapshot(day, recovery(day, later), later)
+    assert missed["build"] == "true"
+    assert missed["run_id"] == "99"
+    default_date = dict(recovery(day, later), INPUT_DATE="")
+    assert clock.settings(default_date, later)["report_date"] == str(day)
+    assert clock.snapshot(day, default_date, later) == missed
+    with pytest.raises(workflow.SettingsError, match="recovery=true"):
+        clock.snapshot(day, dict(default_date, RECOVERY="false"), later)
+    with pytest.raises(workflow.SettingsError, match="Scheduled release missed"):
+        clock.snapshot(day, env, later)
     previous.snapshot = "42"
     for event, at in ((env, now), (recovery(day, later), later)):
         snapshot = clock.snapshot(day, event, at)
@@ -356,6 +394,28 @@ def test_snapshot_never_rebuilt_after_upload_even_if_no_receipts(monkeypatch):
         assert snapshot["run_id"] == "42"
     with pytest.raises(workflow.SettingsError, match="Scheduled release missed"):
         clock.snapshot(day, env, later)
+
+
+@pytest.mark.parametrize("channel", clock.CHANNELS)
+def test_failed_run_still_blocks_recovery_build_after_channel_activity(monkeypatch, channel):
+    now = datetime(2027, 1, 5, 15, tzinfo=timezone.utc)
+    day = now.date()
+    repo = "org/repo"
+    steps = []
+
+    def fetch(path):
+        if "/runs?" in path:
+            return {"workflow_runs": [dict(id=42, head_branch="main", event="schedule",
+                                           head_repository={"full_name": repo}, conclusion="failure")]}
+        return {"jobs": [{"conclusion": "failure", "steps": steps}]}
+
+    monkeypatch.setattr(clock, "history", partial(clock.history, fetch=fetch))
+    env = recovery(day, now)
+    assert clock.snapshot(day, env, now)["build"] == "true"
+    for marker in (clock.attempt_step(day, channel), clock.receipt(day, channel)):
+        steps[:] = [{"name": marker, "conclusion": "success"}]
+        with pytest.raises(workflow.SettingsError, match="refusing to rebuild"):
+            clock.snapshot(day, env, now)
 
 
 def test_read_history_trusts_only_accepted_steps_and_preserves_attempt_after_runner_loss(monkeypatch):

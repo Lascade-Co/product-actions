@@ -52,6 +52,11 @@ def format_usd(value: Decimal) -> str:
     return f"${rounded:,}"
 
 
+def spend_label(report: dict, label: str) -> str:
+    """Keep the estimate visible beside the amount, even when it is zero."""
+    return f"{label} (estimated)" if label in report.get("estimated_from", {}) else label
+
+
 def format_delta_usd(value: Decimal) -> str:
     """Whole-dollar difference, with an explicit sign unless it is zero."""
     rounded = round_usd(value)

@@ -123,4 +123,5 @@ def test_january_first_card_and_text_label_partial_december_net():
     assert "Net" not in lines and lines[lines.index("Partial net") + 1] == "$33"
     for body in (telegram, "\n".join(lines)):
         assert "Dec 1–31" in body
+        assert "Influencer spend is missing for Dec 1–31." in body
         assert "Influencer: outside PNL’s current month" in body

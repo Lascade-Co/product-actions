@@ -134,12 +134,16 @@ class FetchGoogleAdsDailyTest(unittest.TestCase):
         # Even a positive row could still be partial at 02:59 PST.
         daily = fetch(10, 59)
         self.assertEqual(max(daily), day.replace(day=14))
+        self.assertEqual(daily.verified_through, day.replace(day=14))
+        self.assertIsNone(daily.estimated_from)
         self.assertEqual(daily[day.replace(day=13)], Decimal("0"))
         self.assertEqual(sum(daily.values()), Decimal("3"))
         # After the lag, child 222's missing 15th must not erase child 111's cost.
         self.assertEqual(sum(fetch(11).values()), Decimal("102"))
         daily = fetch()
         self.assertEqual(max(daily), day)
+        self.assertEqual(daily.verified_through, day.replace(day=14))
+        self.assertEqual(daily.estimated_from, day)
         self.assertEqual(daily[day.replace(day=13)], Decimal("0"))
         self.assertEqual(sum(daily.values()), Decimal("102"))
         self.assertEqual(fetch()[day], Decimal("99"))
@@ -163,6 +167,8 @@ class FetchGoogleAdsDailyTest(unittest.TestCase):
 
         self.assertEqual(fetch(10), Unavailable("no published ad days for one or more accounts"))
         self.assertEqual(fetch(11), {day: Decimal("0")})
+        self.assertIsNone(fetch(11).verified_through)
+        self.assertEqual(fetch(11).estimated_from, day)
 
     def test_missing_account_zone_and_open_first_day_never_book_zero(self):
         now = datetime(2026, 12, 2, tzinfo=timezone.utc)

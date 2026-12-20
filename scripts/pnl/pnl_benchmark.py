@@ -32,6 +32,7 @@ _PUBLIC_REASONS = {
     "App Store: malformed monetary row": "incomplete sales report",
     "Play Store: malformed monetary row": "incomplete monetary report",
     "no published ad days for one or more accounts": "no published ad days for one or more accounts",
+    "missing spend rows estimated at $0": "missing spend rows estimated at $0",
     "incomplete daily spend": "incomplete daily spend",
     "App Store: no published days in the window yet": "no published days yet",
     "App Store: invalid report layout": "sales report layout changed",
