@@ -2,6 +2,8 @@
 """Fetch one closed month of daily Marketing Net source data.
 
 For March, pass the decoded v1 JSON to --from-v1 to retain all five series.
+This import runs offline and requires no store credentials. The separate
+Apple spend extraction requires ADS_CREDENTIALS_JSON_B64.
 Before choosing --asa-* or --stripe-*, run fetch_apple_ads_daily (Platform API)
 and fetch_stripe_daily (balance transactions) with March 31 as the end date.
 Reconcile each daily sum against an independently calculated month total and

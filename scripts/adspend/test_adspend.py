@@ -592,7 +592,7 @@ def test_fetch_apple_pages_and_parses():
     assert u1 == "https://api.ads.apple.com/v1/reports/apps/campaigns/query"
     assert h1["X-AP-Context"] == "adAccountId=9" and h1["Authorization"] == "Bearer T"
     assert b1["timeRange"] == {"start": "2026-09-08", "end": AD.isoformat(), "timeZone": "ORTZ", "granularity": "DAILY"}
-    assert set(b1["fields"]) == {"localSpend", "totalInstalls"}
+    assert set(b1["fields"]) == {"localSpend", "totalInstalls", "promotedObjectId"}
     assert b1["pagination"]["offset"] == 0 and b2["pagination"]["offset"] == 1
 
 
@@ -649,6 +649,7 @@ def test_fetch_apple_single_day_reads_undated_totals_without_granularity():
     idle = {"metadata": {"id": 34}, "totalMetrics": {}}
     post, get, calls = _asa_fakes([_asa_page([campaign, idle], 2)])
     rows = f.fetch_apple(ASA_CREDS, first, first, post=post, get=get)
+    assert "promotedObjectId" in calls["post"][1][1]["fields"]
     assert calls["post"][1][1]["timeRange"] == {
         "start": first.isoformat(), "end": first.isoformat(), "timeZone": "ORTZ"}
     assert rows == [f.Row(f.APPLE, "9", "Asia/Dubai", "USD", "33", "", first, D("4.85"),

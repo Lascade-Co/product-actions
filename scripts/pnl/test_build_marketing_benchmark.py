@@ -328,9 +328,8 @@ class RebuildTest(unittest.TestCase):
         self.enterContext(redirect_stdout(self.log))
         self.write = self.enterContext(patch.object(Path, "write_text"))
         self.read = self.enterContext(patch.object(Path, "read_text"))
-        self.enterContext(patch(
-            "build_marketing_benchmark._fetch_original_series",
-            side_effect=AssertionError("v1 import must bypass the original fetches"),
+        self.request = self.enterContext(patch.object(
+            requests.Session, "request", side_effect=AssertionError("v1 import must stay offline"),
         ))
 
     def rebuild(self, flags, *daily):
@@ -341,6 +340,18 @@ class RebuildTest(unittest.TestCase):
         self.assertEqual(json.loads(raw)["schema_version"], 2)
         self.assertIn("raw UTF-8 JSON", self.log.getvalue())
         return decode_benchmark(base64.b64encode(raw.encode()).decode())
+
+    def test_from_v1_with_supplied_daily_series_needs_no_store_credentials(self):
+        asa = {day: "2.75" for day in self.original["days"]}
+        stripe = {day: "5.25" for day in self.original["days"]}
+        with patch("build_marketing_benchmark.os.environ", {}):
+            rebuilt = self.rebuild(
+                ["--asa-daily-json", "asa.json", "--stripe-daily-json", "stripe.json"],
+                asa, stripe,
+            )
+        self.request.assert_not_called()
+        self.assertEqual(len(rebuilt["days"]), 31)
+        self.assertFalse(rebuilt["exclusions"])
 
     def test_retains_each_daily_value_and_reports_diff_with_exclusion(self):
         stripe = {day: "-11.19" for day in self.original["days"]}

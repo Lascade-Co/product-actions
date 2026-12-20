@@ -299,7 +299,8 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
             # No sorting: Apple then orders by campaign id, which keeps pages stable.
             payload = post(f"{_APPLE_API}/reports/apps/campaigns/query", {
                 "timeRange": time_range,
-                "fields": ["localSpend", "totalInstalls"],
+                # The Platform API omits the app id unless explicitly requested.
+                "fields": ["localSpend", "totalInstalls", "promotedObjectId"],
                 "pagination": {"offset": offset, "pageSize": _APPLE_PAGE}}, headers)
             # A truncated or reshaped response must fail the channel, never read as "nothing spent".
             page = payload["result"]["rows"]
