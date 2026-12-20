@@ -612,6 +612,35 @@ def test_fetch_apple_idle_campaign_without_daily_metrics_still_counts_as_quiet()
     assert f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get) == []
 
 
+def test_fetch_apple_reconciles_each_supplied_total_even_when_daily_activity_survives():
+    for daily_spend, daily_installs, totals in (
+        ("0", 2, {"localSpend": {"amount": "4.85", "currency": "USD"}, "totalInstalls": 2}),
+        ("2.10", 2, {"localSpend": {"amount": "4.85", "currency": "USD"}}),
+        ("4.85", 1, {"localSpend": {"amount": "4.85", "currency": "USD"}, "totalInstalls": 2}),
+        ("4.85", None, {"totalInstalls": 2}),
+        ("4.85", 1, {"totalInstalls": 0}),
+        ("4.85", 1, {"localSpend": {"amount": "4.85", "currency": "EUR"}}),
+    ):
+        item = _asa_item(7, "TA", [("2026-09-21", daily_spend, daily_installs)])
+        item["totalMetrics"] = totals
+        post, get, _ = _asa_fakes([_asa_page([item], 1)])
+        result = f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get)
+        assert isinstance(result, Unavailable)
+
+
+def test_fetch_apple_matching_totals_leave_daily_rows_unchanged():
+    item = _asa_item(7, "TA", [("2026-09-21", "2.105", 2), ("2026-09-22", "2.745", 1)])
+    spend = {"localSpend": {"amount": "4.85", "currency": "USD"}}
+    installs = {"totalInstalls": 3}
+    for totals in ({}, spend, installs, {**spend, **installs}):
+        item["totalMetrics"] = totals
+        post, get, _ = _asa_fakes([_asa_page([item], 1)])
+        rows = f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get)
+        assert [(r.day, r.spend, r.installs) for r in rows] == [
+            (d(1), D("2.105"), D(2)), (AD, D("2.745"), D(1)),
+        ]
+
+
 def test_fetch_apple_single_day_reads_undated_totals_without_granularity():
     first = AD.replace(day=1)
     campaign = {"metadata": {"id": 33, "adamId": 6504743785},

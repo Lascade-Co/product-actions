@@ -1,7 +1,10 @@
 import base64
 import calendar
+import io
 import json
+import runpy
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import Mock, mock_open, patch
@@ -154,13 +157,18 @@ class BuildReportTest(unittest.TestCase):
                               self.sources(apple=lambda: Unavailable("HTTP 500")))
         self.assertIsInstance(report["apple_scope_adjustment"], Unavailable)
         self.assertIn("6504743785 is unavailable", render(report))
-        self.assertIn("Apple Search Ads: HTTP 500", report["warnings"])
+        self.assertIn("Apple Search Ads: source unavailable", report["warnings"])
 
-    def test_unavailable_source_becomes_a_warning(self):
-        sources = self.sources(meta=lambda: Unavailable("token expired"))
+    def test_fixed_local_diagnostic_can_be_displayed(self):
+        sources = self.sources(
+            influencer=lambda: Unavailable("PNL daily spend attribution is unavailable"),
+            stripe=lambda: Unavailable("Stripe lascade: invoice association unavailable"),
+        )
         report = build_report(load_config(ENV), date(2026, 8, 10), sources)
-        self.assertEqual(len(report["warnings"]), 1)
-        self.assertIn("token expired", report["warnings"][0])
+        self.assertEqual(report["warnings"], [
+            "Web (Stripe): invoice association unavailable",
+            "Influencer: daily attribution unavailable",
+        ])
 
     def test_a_raising_source_does_not_abort_the_run(self):
         def boom():
@@ -178,7 +186,7 @@ class BuildReportTest(unittest.TestCase):
     def test_a_currency_nobody_could_price_is_reported(self):
         table = RateTable({}, date(2026, 8, 9), missing={"XYZ"})
         report = build_report(load_config(ENV), date(2026, 8, 10), self.sources(), table)
-        self.assertEqual(report["warnings"], ["No USD rate for: XYZ"])
+        self.assertEqual(report["warnings"], ["USD exchange rates unavailable for one or more currencies"])
 
     def test_month_label_spans_first_to_today(self):
         report = build_report(load_config(ENV), date(2026, 8, 10), self.sources())
@@ -263,6 +271,76 @@ class FixedDateReportTest(unittest.TestCase):
         self.assertIsNone(data["warning"])
         self.assertEqual(data["current_daily"][20], Decimal("140.1955"))
         self.assertNotIn(21, data["current_daily"])
+
+
+class PublicDiagnosticsTest(unittest.TestCase):
+    marker = "private-fixture-value"
+    reason = f"Google Ads: https://example.invalid/?access_token={marker}"
+
+    def test_returned_failure_and_notify_error_never_reach_artifacts_or_logs(self):
+        # Capture both bytes and the text drawn into each PNG, since reading
+        # a compressed file alone cannot detect a credential drawn as pixels.
+        output = mock_open()
+        self.enterContext(patch.object(marketing_net, "os", environ=ENV))
+        self.enterContext(patch.object(marketing_net, "open", output, create=True))
+        self.enterContext(patch.object(marketing_net, "datetime")).now.return_value = datetime(2026, 12, 21)
+        self.enterContext(patch.multiple(
+            marketing_net, DayCache=Mock(),
+            build_rate_table=Mock(return_value=RateTable({}, date(2026, 12, 20), missing={self.reason})),
+            fetch_appstore_daily=Mock(return_value={}),
+            fetch_playstore_daily=Mock(return_value={}),
+            fetch_stripe_daily=Mock(return_value={}),
+            fetch_head_spend=Mock(return_value=Amount(Decimal("0"))),
+            fetch_head_spend_daily=Mock(return_value={}),
+            fetch_meta_ads_daily=Mock(return_value={}),
+            fetch_google_ads_daily=Mock(return_value=Unavailable(self.reason)),
+            fetch_apple_ads_daily=Mock(return_value={}),
+        ))
+        send = self.enterContext(patch.object(
+            marketing_net, "telegram_send_media_group", side_effect=marketing_net.NotifyError(self.reason),
+        ))
+        self.enterContext(patch.object(marketing_net, "telegram_send_photo", side_effect=AssertionError))
+        self.enterContext(patch.object(marketing_net, "telegram_send", side_effect=AssertionError))
+        draw = self.enterContext(patch.object(
+            ImageDraw.ImageDraw, "text", autospec=True, side_effect=ImageDraw.ImageDraw.text,
+        ))
+        card = self.enterContext(patch.object(marketing_net, "render", wraps=render))
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            self.assertEqual(marketing_net.main(["--dry-run"]), 0)
+            self.assertEqual(marketing_net.main([]), 1)
+        send.assert_called_once()
+        self.assertEqual(stderr.getvalue(), "Telegram delivery failed: NotifyError\n")
+        self.assertIn("Google Ads: source unavailable", stdout.getvalue())
+        self.assertNotIn(self.marker, stdout.getvalue() + stderr.getvalue())
+        self.assertNotIn(self.marker, repr(card.call_args_list))
+        drawn = [call.args[2] for call in draw.call_args_list]
+        self.assertNotIn(self.marker, " ".join(drawn))
+        self.assertEqual(sum("Google Ads: source unavailable" in line for line in drawn), 6)
+        writes = [call.args[0] for call in output().write.call_args_list]
+        self.assertEqual(len(writes), 8)
+        for content in writes:
+            if isinstance(content, bytes):
+                self.assertTrue(content.startswith(b"\x89PNG"))
+                self.assertNotIn(self.marker.encode(), content)
+            else:
+                self.assertIn("Google Ads: source unavailable", content)
+                self.assertNotIn(self.marker, content)
+
+    def test_report_cli_suppresses_credential_bearing_exception_chain(self):
+        def fail(*args):
+            try:
+                raise OSError(self.reason)
+            except OSError as exc:
+                raise RuntimeError(self.reason) from exc
+
+        stderr = io.StringIO()
+        with patch("sys.argv", ["marketing_net.py"]), patch("os.environ", ENV), \
+                patch("pnl_fx.build_rate_table", side_effect=fail), redirect_stderr(stderr), \
+                self.assertRaises(SystemExit) as exit_status:
+            runpy.run_module("marketing_net", run_name="__main__")
+        self.assertEqual(exit_status.exception.code, 1)
+        self.assertEqual(stderr.getvalue(), "Marketing net failed: RuntimeError\n")
 
 
 class TransportTest(unittest.TestCase):

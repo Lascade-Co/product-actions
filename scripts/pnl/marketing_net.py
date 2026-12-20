@@ -8,7 +8,6 @@ progress, and this must never become a way around that.
 
 from __future__ import annotations
 
-import argparse
 import base64
 import json
 import os
@@ -18,7 +17,9 @@ from decimal import Decimal
 
 from pnl_appleads import UNMAPPED_ADAM_ID, fetch_apple_ads_daily, load_ads_creds
 from pnl_appstore import DayCache, fetch_appstore_daily, window_days
-from pnl_benchmark import BenchmarkError, comparison, decode_benchmark
+from pnl_benchmark import (
+    BenchmarkError, ReportArgumentParser, comparison, decode_benchmark, run_cli, safe_reason,
+)
 from pnl_charts import (
     build_marketing_net_chart_data,
     render_cumulative_marketing_net_png,
@@ -107,8 +108,7 @@ def _call(source) -> SourceValue:
     try:
         return source()
     except Exception as exc:
-        # HTTP errors may contain credential-bearing URLs or response bodies.
-        return Unavailable(type(exc).__name__)
+        return Unavailable(safe_reason(exc))
 
 
 def _daily_total(value) -> SourceValue:
@@ -129,17 +129,16 @@ def build_report(config: dict, today: date, sources: dict, table=None, *, apple_
         "Meta Ads": _call(sources["meta"]),
         "Apple Search Ads": _call(sources["apple"]),
     }
-    warnings = [
-        f"{label}: {value.reason}"
-        for label, value in list(revenue.items()) + list(spend.items())
-        if isinstance(value, Unavailable)
-    ]
-    # A currency nobody could price is reported even when every source still
-    # produced a figure — the sources that met it withheld their whole total,
-    # and the reader is owed the reason rather than a gap.
-    unpriced = sorted(getattr(table, "missing", None) or ())
-    if unpriced:
-        warnings.append(f"No USD rate for: {', '.join(unpriced)}")
+    warnings = []
+    for section in (revenue, spend):
+        for label, value in section.items():
+            if isinstance(value, Unavailable):
+                reason = safe_reason(value)
+                section[label] = Unavailable(reason)
+                warnings.append(f"{label}: {reason}")
+    # Missing currency codes also originate in provider data.
+    if getattr(table, "missing", None):
+        warnings.append("USD exchange rates unavailable for one or more currencies")
     days = window_days(today)
     report = {
         "month_label": f"{today:%b} 1–{today.day}",
@@ -160,7 +159,7 @@ def build_report(config: dict, today: date, sources: dict, table=None, *, apple_
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Post the marketing net to Telegram.")
+    parser = ReportArgumentParser(description="Post the marketing net to Telegram.")
     parser.add_argument("--dry-run", action="store_true", help="render but do not send")
     args = parser.parse_args(argv)
 
@@ -223,7 +222,7 @@ def main(argv=None) -> int:
         with open("message.png", "wb") as handle:
             handle.write(png)
     except Exception as exc:
-        print(f"image rendering failed, falling back to text: {type(exc).__name__}", file=sys.stderr)
+        print(f"image rendering failed, falling back to text: {safe_reason(exc)}", file=sys.stderr)
 
     chart_data = build_marketing_net_chart_data(
         today,
@@ -247,7 +246,7 @@ def main(argv=None) -> int:
                 handle.write(rendered)
             chart_images.append((filename, rendered))
         except Exception as exc:
-            print(f"{filename} rendering failed: {type(exc).__name__}", file=sys.stderr)
+            print(f"{filename} rendering failed: {safe_reason(exc)}", file=sys.stderr)
 
     if args.dry_run:
         print(html)
@@ -267,10 +266,10 @@ def main(argv=None) -> int:
     except NotifyError as exc:
         # The only red condition: no message means no surface carrying the
         # warnings, so the workflow status is the sole remaining signal.
-        print(str(exc), file=sys.stderr)
+        print(f"Telegram delivery failed: {safe_reason(exc)}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli(main, "Marketing net"))

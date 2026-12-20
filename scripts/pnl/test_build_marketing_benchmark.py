@@ -1,10 +1,11 @@
 import base64
 import io
 import json
+import runpy
 import tempfile
 import traceback
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -80,6 +81,22 @@ class AppStoreDailyTest(unittest.TestCase):
 
 
 class PlayStoreDailyTest(unittest.TestCase):
+    def test_rejects_duplicate_or_missing_sales_columns_before_reading_rows(self):
+        for text in (
+            SALES_HEADER + ",Charged Amount\n2026-03-01,invalid,USD,Charged,300",
+            SALES_HEADER + ",Financial Status\n2026-03-01,300,USD,Charged,Charged",
+            "Charged Amount,Currency of Sale",
+            "Order Charged Date,Currency of Sale",
+            "Order Charged Date,Charged Amount",
+        ):
+            files = {
+                "sales/sales_202603_a.zip": text,
+                "earnings/earnings_202603_555-1.zip": EARNINGS_HEADER,
+            }
+            with self.subTest(text=text), self.assertRaisesRegex(BuildError, "invalid sales header"):
+                fetch_playstore_daily({}, month_dates(date(2026, 3, 1)),
+                                      RateTable({}, date(2026, 3, 31)), storage=FakeStorage(files))
+
     def test_refuses_mixed_valid_and_malformed_sales_before_computing_factor(self):
         for bad in (
             "bad-date,200,USD,Charged",
@@ -174,6 +191,25 @@ class GoogleAdsDailyTest(unittest.TestCase):
 
 
 class MetaAdsDailyTest(unittest.TestCase):
+    def test_refuses_missing_or_non_list_data_even_after_valid_spend(self):
+        first = {"data": [{"date_start": "2026-03-01", "spend": "5"}],
+                 "paging": {"next": "https://example.invalid/next"}}
+        for bad in ({}, {"data": None}, {"data": {}}, {"data": ""}, []):
+            for pages in ([bad], [first, bad]):
+                with self.subTest(pages=pages), patch("build_marketing_benchmark.requests.get") as get:
+                    get.return_value.json.side_effect = pages
+                    with self.assertRaisesRegex(BuildError, "Meta Ads: .*data"):
+                        fetch_meta_ads_daily({"token": "t", "account_ids": ["111"]},
+                                             [date(2026, 3, 1)], RateTable({}, date(2026, 3, 31)))
+
+    def test_explicit_empty_data_is_a_quiet_day(self):
+        day = date(2026, 3, 1)
+        with patch("build_marketing_benchmark.requests.get") as get:
+            get.return_value.json.return_value = {"data": []}
+            result = fetch_meta_ads_daily({"token": "t", "account_ids": ["111"]},
+                                          [day], RateTable({}, day))
+        self.assertEqual(result, {day: Decimal("0")})
+
     def test_request_and_http_failures_do_not_expose_urls_in_tracebacks(self):
         url = "https://example.invalid/?access_token=private-fixture"
         for stage in ("transport", "status"):
@@ -251,6 +287,25 @@ class PayloadTest(unittest.TestCase):
         self.assertEqual(decoded["exclusions"], set())
         self.assertEqual(decoded["days"]["2026-03-31"]["revenue"]["Web (Stripe)"], Decimal(0))
         self.assertEqual(decoded["days"]["2026-03-31"]["spend"]["Apple Search Ads"], Decimal(0))
+
+
+class BenchmarkCliTest(unittest.TestCase):
+    def test_cli_reports_only_exception_class_or_fixed_usage_diagnostic(self):
+        args = ["build_marketing_benchmark.py", "--month", "2026-03", "--output", "v2.json",
+                "--from-v1", "v1.json", "--asa-zero", "--stripe-zero"]
+        private = "https://example.invalid/?access_token=private-fixture-value"
+        for extra, code, message in (
+            ([], 1, "Marketing benchmark failed: RuntimeError"),
+            ([private], 2, "Invalid arguments. See --help for usage."),
+        ):
+            stderr, stdout = io.StringIO(), io.StringIO()
+            with self.subTest(code=code), patch("sys.argv", args + extra), \
+                    patch.object(Path, "read_text", side_effect=RuntimeError(private)), \
+                    redirect_stderr(stderr), redirect_stdout(stdout), self.assertRaises(SystemExit) as status:
+                runpy.run_module("build_marketing_benchmark", run_name="__main__")
+            self.assertEqual(status.exception.code, code)
+            self.assertEqual(stderr.getvalue().strip(), message)
+            self.assertEqual(stdout.getvalue(), "")
 
 
 class RebuildTest(unittest.TestCase):

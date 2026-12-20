@@ -256,6 +256,19 @@ def _apple_secret(creds: dict) -> str:
                       creds["private_key"], algorithm="ES256", headers={"kid": creds["key_id"]})
 
 
+def _check_apple_totals(totals: dict, daily: list[Row]) -> None:
+    """Compare each available campaign total with its unrounded native daily rows."""
+    money = totals.get("localSpend") or {}
+    if money.get("currency") and any(row.currency != money["currency"] for row in daily):
+        raise FetchError(f"{APPLE}: inconsistent daily currency")
+    if money.get("amount") is not None:
+        if sum(row.spend for row in daily) != _dec(money["amount"]):
+            raise FetchError(f"{APPLE}: missing daily metrics or inconsistent spend")
+    if totals.get("totalInstalls") is not None:
+        if sum(row.installs for row in daily) != _dec(totals["totalInstalls"]):
+            raise FetchError(f"{APPLE}: missing daily metrics or inconsistent installs")
+
+
 def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get: Callable = _get_apple):
     if not isinstance(creds, dict) or not all(creds.get(k) for k in ("client_id", "team_id", "key_id", "org_id", "private_key")):
         return Unavailable(f"{APPLE}: not configured")
@@ -314,12 +327,8 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
                     rows.append(Row(APPLE, account, tz, g["localSpend"]["currency"], str(meta["id"]),
                                     meta.get("name", ""), day, spend, installs,
                                     adam_id=str(adam_id) if adam_id else None))
-                if start != end and len(rows) == before:
-                    # A campaign total cannot replace an absent daily breakdown.
-                    totals = r.get("totalMetrics") or {}
-                    spend = _dec((totals.get("localSpend") or {}).get("amount"))
-                    if spend or _dec(totals.get("totalInstalls")):
-                        raise FetchError(f"{APPLE}: missing daily metrics for active campaign")
+                if start != end and r.get("totalMetrics"):
+                    _check_apple_totals(r["totalMetrics"], rows[before:])
             offset += len(page)
             if offset >= total:
                 return rows

@@ -15,7 +15,7 @@ from decimal import Decimal
 
 from PIL import Image, ImageDraw
 
-from pnl_benchmark import categories
+from pnl_benchmark import categories, safe_reason
 from pnl_image import BG, MUTED, RULE, TEXT, WARN, _font
 from pnl_money import Unavailable
 
@@ -69,11 +69,7 @@ def build_marketing_net_chart_data(
         if value is None:
             unavailable.append(f"{label} is missing")
         if isinstance(value, Unavailable):
-            unavailable.append(
-                value.reason
-                if value.reason.lower().startswith(label.lower())
-                else f"{label}: {value.reason}"
-            )
+            unavailable.append(f"{label}: {safe_reason(value)}")
 
     current_daily = {}
     complete_dates = _dates_through_yesterday(today)

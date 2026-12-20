@@ -50,9 +50,11 @@ from pnl_benchmark import (
     V1_REVENUE,
     V1_SPEND,
     BenchmarkError,
+    ReportArgumentParser,
     categories,
     decode_benchmark,
     parse_amount,
+    run_cli,
     validate_v1,
 )
 from pnl_fx import RateTable, build_rate_table, convert_all
@@ -118,6 +120,11 @@ def _sales_daily_csv(text: str) -> dict[date, dict]:
     result: dict = {}
     reader = csv.DictReader(io.StringIO(text), strict=True)
     try:
+        # DictReader silently keeps only the last value of a repeated column.
+        fields = reader.fieldnames or []
+        required = {"Order Charged Date", "Charged Amount", "Currency of Sale"}
+        if len(set(fields)) != len(fields) or not required.issubset(fields):
+            raise BuildError("Play Store: invalid sales header")
         for row in reader:
             day = datetime.fromisoformat(row["Order Charged Date"] or "").date()
             raw = (row["Charged Amount"] or "").strip()
@@ -247,7 +254,9 @@ def _meta_daily_rows(token: str, account_id: str, start: date, end: date) -> lis
         except (requests.RequestException, ValueError) as exc:
             # Both the initial URL and pagination links can contain the token.
             raise BuildError(f"Meta Ads request failed: {type(exc).__name__}") from None
-        rows.extend(payload.get("data", []))
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise BuildError("Meta Ads: expected a list in the report page data field")
+        rows.extend(payload["data"])
         url = payload.get("paging", {}).get("next")
         params = None
     return rows
@@ -421,7 +430,7 @@ def _fetch_original_series(args, dates: list[date]) -> dict:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
+    parser = ReportArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--month", required=True, help="closed month in YYYY-MM")
@@ -491,10 +500,10 @@ def main(argv=None) -> int:
     if args.from_v1:
         _verify_retained(previous, rebuilt)
     output.write_text(raw, encoding="utf-8")
-    print(f"wrote raw UTF-8 JSON to {output} "
+    print("wrote raw UTF-8 JSON "
           f"({len(dates)} days, {len(encoded)} characters after base64 encoding)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_cli(main, "Marketing benchmark"))

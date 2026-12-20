@@ -7,10 +7,12 @@ never round-trips through a binary float.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import binascii
 import calendar
 import json
+import sys
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -23,6 +25,57 @@ REVENUE_SOURCES = V1_REVENUE + ("Web (Stripe)",)
 SPEND_SOURCES = V1_SPEND + ("Apple Search Ads",)
 SOURCES = REVENUE_SOURCES + SPEND_SOURCES
 EXCLUDABLE = frozenset(SOURCES).difference(V1_REVENUE, V1_SPEND)
+
+_PUBLIC_REASONS = {
+    "OSError": "OSError",
+    "TimeoutError": "TimeoutError",
+    "App Store: no published days in the window yet": "no published days yet",
+    "Play Store: no net factor derivable — excluded": "no settled net factor",
+    "PNL daily spend attribution is unavailable": "daily attribution unavailable",
+    "Apple Search Ads: not configured": "account not configured",
+    "Apple Search Ads: missing daily metrics or inconsistent spend": "incomplete daily spend",
+    "Apple Search Ads: missing daily metrics or inconsistent installs": "incomplete daily installs",
+    "missing shared-account charge description": "missing charge description",
+    "unresolved originating charge": "unresolved originating charge",
+    "invoice association unavailable": "invoice association unavailable",
+    "invoice tax unavailable": "invoice tax unavailable",
+    "invoice tax currency unavailable": "invoice tax currency unavailable",
+    "invoice tax exchange rate unavailable": "invoice tax exchange rate unavailable",
+    "invoice and payment currencies disagree": "invoice and payment currencies disagree",
+    "invalid refund tax allocation": "invalid refund tax allocation",
+}
+
+
+def safe_reason(failure: Unavailable | Exception) -> str:
+    """Public diagnostics shared by the report, charts and both command lines.
+
+    A returned failure can contain just as much private data as a traceback.
+    Select fixed messages, never interpolate arbitrary provider text.
+    """
+    if isinstance(failure, Exception):
+        return type(failure).__name__
+    reason = failure.reason
+    if reason.startswith("Stripe "):
+        # Discard account names and provider-specific details.
+        reason = reason.partition(": ")[2]
+        if reason.startswith("unexpected settlement currency on "):
+            return "unexpected settlement currency"
+    return _PUBLIC_REASONS.get(reason, "source unavailable")
+
+
+class ReportArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse's normal diagnostic echoes unrecognized command-line values.
+        self.exit(2, "Invalid arguments. See --help for usage.\n")
+
+
+def run_cli(command, label: str) -> int:
+    """Keep exception chains and private arguments out of both job logs."""
+    try:
+        return command()
+    except Exception as exc:
+        print(f"{label} failed: {safe_reason(exc)}", file=sys.stderr)
+        return 1
 
 
 class BenchmarkError(ValueError):

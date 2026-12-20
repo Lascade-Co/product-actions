@@ -49,12 +49,24 @@ DESCRIPTION_RE = re.compile(
     r"(?<![\w.@/+-])(?!www\.)[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*){2,}(?![\w.@/-])"
 )
 _UNITS_PER_USD = {"aed": Decimal("3.6725"), "usd": Decimal("1")}
+# Stripe charge amounts keep the two-decimal API representation for ISK and UGX.
+_ZERO_DECIMAL = frozenset("bif clp djf gnf jpy kmf krw mga pyg rwf vnd vuv xaf xof xpf".split())
+_THREE_DECIMAL = frozenset("bhd jod kwd omr tnd".split())
 _MAX_PAGES = 1000
 _BASE = "https://api.stripe.com/v1"
 
 
 class _Incomplete(Exception):
     """A reason safe to include on the report, without Stripe payloads or IDs."""
+
+
+def _minor_units(currency):
+    """Stripe charge minor units in one major currency unit."""
+    if currency in _ZERO_DECIMAL:
+        return 1
+    if currency in _THREE_DECIMAL:
+        return 1000
+    return 100
 
 
 def _day_bounds(first: date, last: date) -> tuple[int, int]:
@@ -123,8 +135,9 @@ def _originating_charge(key, kind, source):
 
 
 def _belongs_to_lascade(txn, source, charge):
-    # A linked charge is authoritative. The reversal may mention an unrelated app.
-    rows = (txn, source) if txn["type"] in CHARGES or charge is None else (charge,)
+    # Attribute the sale and every reversal using the same charge description.
+    # Only standalone adjustments have no originating charge.
+    rows = (charge,) if charge is not None else (txn, source)
     descriptions = [(row.get("description") or "").strip() for row in rows]
     if not any(descriptions):
         raise _Incomplete("missing shared-account charge description")
@@ -142,7 +155,9 @@ def _tax_amount(invoice):
 
 def _invoice_tax(key, charge, txn):
     """Return tax in settlement minor units, retaining fractions until daily rounding."""
-    invoice = charge.get("invoice")
+    if "invoice" not in charge:
+        raise _Incomplete("invoice association unavailable")
+    invoice = charge["invoice"]
     if invoice is None:
         return Decimal("0")
     if isinstance(invoice, str):
@@ -159,20 +174,26 @@ def _invoice_tax(key, charge, txn):
         if item.get("currency") and item["currency"].lower() != currency:
             raise _Incomplete("invoice and payment currencies disagree")
     rate = Decimal("1")
-    if currency != txn["currency"].lower():
+    settlement = txn["currency"].lower()
+    if currency != settlement:
         rate = Decimal(str(txn.get("exchange_rate") or 0))
         if not rate.is_finite() or rate <= 0:
             raise _Incomplete("invoice tax exchange rate unavailable")
+        # Exchange rates convert major units. Convert minor units on both ends.
+        rate = rate * _minor_units(settlement) / _minor_units(currency)
     if txn["type"] in REFUNDS:
-        # Prorate on gross amounts in the invoice currency. Processing fees
-        # change net, but do not change the fraction of tax being reversed.
+        # Prorate using gross amounts in a single currency, independent of fees.
         original = charge.get("amount") or invoice.get("total")
+        if not original:
+            raise _Incomplete("invalid refund tax allocation")
         if source.get("charge") and source.get("amount") is not None:
             refunded = abs(source["amount"])
         else:
-            # A direct payment reversal has only a settlement-side gross amount.
-            refunded = (Decimal(abs(txn["amount"])) / rate).quantize(Decimal("1"), ROUND_HALF_UP)
-        if not original or not 0 < refunded <= original:
+            # Compare the reversal with the forward-rounded gross. Inverting
+            # rounded settlement cents can exceed the entire original charge.
+            original = (original * rate).quantize(Decimal("1"), ROUND_HALF_UP)
+            refunded = abs(txn["amount"])
+        if not 0 < refunded <= original:
             raise _Incomplete("invalid refund tax allocation")
         tax = tax * refunded / original
         # A failed refund restores the original charge, including its tax.
@@ -223,7 +244,7 @@ def fetch_stripe_daily(
                 minor[day, currency] += net - tax
 
             for (day, currency), amount in minor.items():
-                usd = Decimal(amount) / 100 / _UNITS_PER_USD[currency]
+                usd = Decimal(amount) / _minor_units(currency) / _UNITS_PER_USD[currency]
                 daily[day] += usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         except _Incomplete as exc:
             return Unavailable(f"Stripe {label}: {exc}")
