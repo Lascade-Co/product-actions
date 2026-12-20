@@ -74,8 +74,12 @@ def test_headline_and_comparison_across_renderers(missing, exclusions, net, delt
         assert subject.endswith(f" — {value}, March comparison unavailable")
     assert f"Net: {value}" in text.splitlines()
     assert f"vs Mar 1–4: {change}" in text.splitlines()
-    color = E.INK if delta is None else E.GREEN if delta > 0 else E.RED
-    assert E.stat_grid([
-        (value if net is not None else "—", "Net", E.INK),
-        (change if delta is not None else "—", "vs Mar 1–4", color),
-    ]) in html
+    assert f'class="stat-value heading-dm">{value if net is not None else "—"}</p>' in html
+    assert 'class="stat-label-dm">Net</p>' in html
+    assert 'class="stat-label-dm">vs Mar 1–4</p>' in html
+    # Check both the inline light colour and the shell's dark-mode text hook.
+    if delta is None:
+        assert html.count('class="stat-value heading-dm">—</p>') == 1 + (net is None)
+    else:
+        light, dark = (E.GREEN, "badge-positive-dm") if delta > 0 else (E.RED, "badge-critical-dm")
+        assert f'color:{light};" class="stat-value {dark}">{change}</p>' in html

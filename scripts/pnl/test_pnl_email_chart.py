@@ -2,6 +2,8 @@
 import re
 from datetime import date
 
+import pytest
+
 import email_shell as E
 from pnl_charts import build_marketing_net_chart_data
 from pnl_email_chart import chart_block, chart_text
@@ -51,6 +53,25 @@ def test_negative_first_day_has_zero_at_the_top_and_march_at_the_bottom():
     data = build_marketing_net_chart_data(today, revenue, spend, reference)
     # -4 reaches halfway down, and the entire -8 stroke fits below it.
     assert slices(chart_block(data)) == [[(48, E.INK), (46, E.BG), (2, E.GREEN)]]
+
+
+@pytest.mark.parametrize("exclusions, endpoint, note", [
+    ((), 10, ""),
+    (("Web (Stripe)",), 0, "Both periods exclude Web (Stripe)."),
+    (("Web (Stripe)", "Apple Search Ads"), 6,
+     "Both periods exclude Apple Search Ads and Web (Stripe)."),
+])
+def test_chart_discloses_exclusions_beside_the_endpoints(exclusions, endpoint, note):
+    today = date(2026, 8, 3)
+    data = build_marketing_net_chart_data(today, *live(today), benchmark(*exclusions))
+    for rendered in (chart_block(data), chart_text(data)):
+        assert f"Aug 2026 (${endpoint})" in rendered
+        march = f"Mar 2026 through day 2 (${endpoint})"
+        assert march in rendered
+        if note:
+            assert f"{march}. {note}" in rendered
+        else:
+            assert "Both periods exclude" not in rendered
 
 
 def test_no_complete_series_explains_the_gap_in_both_parts():

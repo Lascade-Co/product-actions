@@ -50,9 +50,11 @@ def _caption(data: dict, *, plain=False) -> str:
     current = f'{data["current_label"]} ({format_usd(data["current_cumulative"][last])})'
     benchmark = (f'{data["benchmark_label"]} through day {last} '
                  f'({format_usd(data["benchmark_cumulative"][last])})')
-    if plain:
-        return f"{current} vs {benchmark}"
-    return f"Columns show {current}. The green line shows {benchmark}."
+    caption = (f"{current} vs {benchmark}" if plain
+               else f"Columns show {current}. The green line shows {benchmark}")
+    if data["exclusions"]:
+        return f'{caption}. Both periods exclude {" and ".join(data["exclusions"])}.'
+    return caption if plain else caption + "."
 
 
 def chart_text(data: dict) -> str:

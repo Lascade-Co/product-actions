@@ -40,15 +40,21 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
     subject = f"{TITLE} · {today:%a, %d %b} — {summary}"
 
     # Keep the amount cards short enough for the shell's fixed-width mobile row.
-    stats = [
+    grid = E.stat_grid([
         (net if isinstance(totals.net, Amount) else "—", "Net", E.INK),
         (gap if isinstance(delta, Amount) else "—", label, colour),
-    ]
+    ])
+    # stat_grid assigns the neutral heading colour to both amounts in dark
+    # mode. Use the shell's semantic dark text colour on the signed gap only.
+    hook = {E.GREEN: "badge-positive-dm", E.RED: "badge-critical-dm"}.get(colour)
+    if hook:
+        grid = grid.replace(f'color:{colour};" class="stat-value heading-dm"',
+                            f'color:{colour};" class="stat-value {hook}"', 1)
     window = report["month_label"]
     body = [
         E.masthead(window, TITLE),
         E.section_open(),
-        E.cell(E.stat_grid(stats)),
+        E.cell(grid),
         chart_block(chart_data),
     ]
     text = [f"{TITLE} · {window}", f"Net: {net}", f"{label}: {gap}", "", chart_text(chart_data)]
