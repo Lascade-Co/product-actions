@@ -87,14 +87,17 @@ jobs:
           key: appstore-${{ github.run_id }}
           restore-keys: appstore-
 
-      # Keep payment credentials out of the root imported by daily-ad-spend.
-      # The shared identity must also be denied access to this folder.
+      # Payment keys live outside the root that daily-ad-spend imports, so they
+      # are not exported into that job. They are NOT access-isolated from it:
+      # Cherian chose on 20 Dec to reuse the shared production identity rather
+      # than create a path-scoped one, so that identity can read this folder.
+      # Scoping it later needs only a new identity and these two secret names.
       - name: Import read-only Stripe keys for marketing net
         uses: Infisical/secrets-action@v1.0.16
         with:
           method: universal
-          client-id: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_ID }}
-          client-secret: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_SECRET }}
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           project-slug: pnl
           env-slug: prod
           domain: ${{ secrets.INFISICAL_DOMAIN }}
