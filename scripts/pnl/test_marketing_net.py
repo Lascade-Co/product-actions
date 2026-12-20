@@ -3,10 +3,12 @@ import calendar
 import io
 import json
 import runpy
+import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import Mock, mock_open, patch
 
 from PIL import ImageDraw
@@ -68,14 +70,6 @@ class LoadConfigTest(unittest.TestCase):
         with self.assertRaises(ConfigError) as caught:
             load_config(env)
         self.assertIn("PLAYSTORE_BUCKET", str(caught.exception))
-
-    def test_never_falls_back_to_telegram_chat_id(self):
-        env = dict(ENV)
-        del env["MARKETING_NET_CHAT_ID"]
-        env["TELEGRAM_CHAT_ID"] = "-999"  # the PNL app's own chat
-        with self.assertRaises(ConfigError) as caught:
-            load_config(env)
-        self.assertIn("MARKETING_NET_CHAT_ID", str(caught.exception))
 
     def test_decodes_base64_payloads(self):
         config = load_config(ENV)
@@ -341,6 +335,82 @@ class PublicDiagnosticsTest(unittest.TestCase):
             runpy.run_module("marketing_net", run_name="__main__")
         self.assertEqual(exit_status.exception.code, 1)
         self.assertEqual(stderr.getvalue(), "Marketing net failed: RuntimeError\n")
+
+
+class ChannelTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        self.env = dict(ENV, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="123")
+        del self.env["TELEGRAM_BOT_TOKEN"], self.env["MARKETING_NET_CHAT_ID"]
+        self.enterContext(patch.object(marketing_net, "os", environ=self.env))
+        self.enterContext(patch.object(marketing_net, "datetime")).now.return_value = datetime(2026, 11, 3)
+
+        def daily(value, end=3):
+            return Mock(return_value={date(2026, 11, day): Decimal(value) for day in range(1, end + 1)})
+
+        self.album = Mock()
+        self.enterContext(patch.multiple(
+            marketing_net, DayCache=Mock(), build_rate_table=Mock(return_value=None),
+            fetch_appstore_daily=daily(40, 2), fetch_playstore_daily=daily(20),
+            fetch_stripe_daily=daily(10), fetch_head_spend=Mock(return_value=Amount(Decimal(9))),
+            fetch_head_spend_daily=daily(3), fetch_google_ads_daily=daily(2),
+            fetch_meta_ads_daily=daily(4), fetch_apple_ads_daily=daily(1),
+            render_png=Mock(return_value=b"card"),
+            render_cumulative_marketing_net_png=Mock(return_value=b"cumulative"),
+            render_daily_marketing_net_png=Mock(return_value=b"daily"),
+            telegram_send_media_group=self.album,
+            telegram_send=Mock(side_effect=AssertionError),
+            telegram_send_photo=Mock(side_effect=AssertionError),
+        ))
+        self.post = self.enterContext(patch("delivery.requests.post", return_value=Mock(status_code=200)))
+
+    def test_email_dispatch_without_telegram_credentials_uses_fixed_addresses(self):
+        self.env.update(RESEND_API_KEY="example", MAIL_TO="other@example.org")
+        self.assertEqual(marketing_net.main(["--email-only"]), 0)
+        self.album.assert_not_called()
+        marketing_net.render_png.assert_not_called()
+        self.post.assert_called_once()
+        request = self.post.call_args.kwargs
+        self.assertEqual(request["headers"]["Idempotency-Key"], "marketing-net/manual/test/123")
+        body = json.loads(request["data"])
+        self.assertEqual(body["from"], "Lascade Marketing Net <noreply@metrics.lascade.com>")
+        self.assertEqual(body["to"], ["cherian@lascade.com"])
+        # Live: 2*40 + 3*(20+10-3-2-4-1) = 140. March: 2*10 + 3*(20+8-11) = 71.
+        self.assertEqual(body["subject"], "Marketing net · Tue, 03 Nov — $140, $69 above March")
+        self.assertIn("$140", body["html"])
+        self.assertIn("+$69", body["html"])
+        self.assertIn("$140, $69 above March", body["text"])
+
+    def test_dry_run_needs_no_channel_credentials_and_cannot_send(self):
+        self.assertEqual(marketing_net.main(["--email-only", "--dry-run"]), 0)
+        self.assertIn("$140", Path("out/marketing-net-test.html").read_text())
+        self.assertEqual(marketing_net.main(["--dry-run"]), 0)
+        self.post.assert_not_called()
+        self.album.assert_not_called()
+
+    def test_email_delivery_requires_resend_and_manual_dispatch(self):
+        with self.assertRaisesRegex(ConfigError, "RESEND_API_KEY"):
+            marketing_net.main(["--email-only"])
+        self.env.update(GITHUB_EVENT_NAME="schedule", RESEND_API_KEY="example")
+        with self.assertRaisesRegex(ConfigError, "manual dispatch"):
+            marketing_net.main(["--email-only"])
+        self.post.assert_not_called()
+        self.album.assert_not_called()
+
+    def test_telegram_requires_its_own_credentials_only_at_delivery(self):
+        self.env.update(TELEGRAM_CHAT_ID="-999")  # the PNL app's own chat
+        with self.assertRaisesRegex(ConfigError, "TELEGRAM_BOT_TOKEN, MARKETING_NET_CHAT_ID"):
+            marketing_net.main([])
+        self.assertTrue(Path("message.png").exists())
+        self.album.assert_not_called()
+        self.env.update(TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1", GITHUB_EVENT_NAME="schedule")
+        self.assertEqual(marketing_net.main([]), 0)
+        self.album.assert_called_once_with("t", "-1", [
+            ("marketing-net.png", b"card"),
+            ("cumulative-marketing-net.png", b"cumulative"),
+            ("daily-marketing-net.png", b"daily"),
+        ])
+        self.post.assert_not_called()
 
 
 class TransportTest(unittest.TestCase):

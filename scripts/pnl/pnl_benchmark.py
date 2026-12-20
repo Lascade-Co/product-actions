@@ -251,6 +251,13 @@ def comparison(report: dict, benchmark: dict, today: date) -> dict:
     current_net = displayed_net(report, included)
     reference_net = displayed_net(reference, included)
     label = f"vs {benchmark['month']:%b} 1–{reference['through']}"
-    if not isinstance(current_net, Amount):
-        return {"label": label, "value": current_net}
-    return {"label": label, "value": Amount(current_net.usd - reference_net.usd)}
+    delta = (
+        Amount(current_net.usd - reference_net.usd)
+        if isinstance(current_net, Amount) else current_net
+    )
+    return {
+        "label": label,
+        "current_net": current_net,
+        "reference_net": reference_net,
+        "value": delta,
+    }

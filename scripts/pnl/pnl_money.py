@@ -68,3 +68,47 @@ def combine(values: Iterable[SourceValue], reason: str) -> SourceValue:
     if not amounts:
         return Unavailable(reason)
     return Amount(sum(amounts, Decimal("0")))
+
+
+@dataclass(frozen=True)
+class Headline:
+    revenue: dict[str, SourceValue]
+    spend: dict[str, SourceValue]
+    revenue_total: SourceValue
+    spend_total: SourceValue
+    net: SourceValue
+
+    @property
+    def partial(self) -> bool:
+        """An available net is partial if any source, even an excluded one, failed."""
+        return isinstance(self.net, Amount) and any(
+            isinstance(value, Unavailable)
+            for section in (self.revenue, self.spend)
+            for value in section.values()
+        )
+
+
+def headline(report: dict) -> Headline:
+    """Sum available sources, including any excluded from the March comparison.
+
+    Round each line before adding so the displayed figures subtract exactly.
+    Without a source on each side, the result would be gross revenue or a
+    loss made up entirely of spend.
+    """
+    def rounded(section):
+        return {
+            label: Amount(round_usd(value.usd)) if isinstance(value, Amount) else value
+            for label, value in report[section].items()
+        }
+
+    revenue = rounded("revenue")
+    spend = rounded("spend")
+    revenue_total = combine(revenue.values(), "no revenue source could be read")
+    spend_total = combine(spend.values(), "no spend source could be read")
+    if isinstance(revenue_total, Unavailable):
+        net = revenue_total
+    elif isinstance(spend_total, Unavailable):
+        net = spend_total
+    else:
+        net = Amount(revenue_total.usd - spend_total.usd)
+    return Headline(revenue, spend, revenue_total, spend_total, net)

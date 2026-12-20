@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Marketing net — month-to-date revenue minus month-to-date marketing spend.
 
-Composes seven independent sources and posts one figure to Telegram. Nothing is
-persisted: the PNL app deliberately refuses to book revenue for a month still in
-progress, and this must never become a way around that.
+Composes seven independent sources for Telegram or a manual email test. The
+PNL app deliberately refuses to book revenue for a month still in progress,
+and this must never become a way around that.
 """
 
 from __future__ import annotations
@@ -43,6 +43,8 @@ PNL_BASE_URL = "https://pnl.lascade.com"
 # off as a quiet month.
 HEAD = "INFLUENCER MARKETING"
 APPSTORE_CACHE_DIR = ".appstore-cache"
+EMAIL_FROM = "Lascade Marketing Net <noreply@metrics.lascade.com>"
+EMAIL_TO = "cherian@lascade.com"
 
 REQUIRED = [
     "PNL_API_KEY",
@@ -55,11 +57,6 @@ REQUIRED = [
     "ADS_CREDENTIALS_JSON_B64",
     *(account["key_setting"] for account in DEFAULT_ACCOUNTS),
     "MARKETING_NET_BENCHMARK_V2_B64",
-    "TELEGRAM_BOT_TOKEN",
-    # Deliberately not TELEGRAM_CHAT_ID: that key exists in the same Infisical
-    # project and belongs to the PNL app's own alerting. Falling back to it
-    # would deliver to the wrong chat and succeed while doing so.
-    "MARKETING_NET_CHAT_ID",
 ]
 
 # No currency list is kept here. A fixed one is a standing silent-loss bug: the
@@ -76,10 +73,14 @@ def _b64(value: str) -> str:
     return base64.b64decode(value).decode("utf-8")
 
 
-def load_config(env: dict) -> dict:
-    missing = [key for key in REQUIRED if not env.get(key)]
+def _require(env: dict, keys) -> None:
+    missing = [key for key in keys if not env.get(key)]
     if missing:
         raise ConfigError(f"Missing required configuration: {', '.join(missing)}")
+
+
+def load_config(env: dict) -> dict:
+    _require(env, REQUIRED)
     try:
         benchmark = decode_benchmark(env["MARKETING_NET_BENCHMARK_V2_B64"])
     except BenchmarkError as exc:
@@ -99,8 +100,6 @@ def load_config(env: dict) -> dict:
         "ads": load_ads_creds(env),
         "stripe": {account["label"]: env[account["key_setting"]] for account in DEFAULT_ACCOUNTS},
         "benchmark": benchmark,
-        "telegram_token": env["TELEGRAM_BOT_TOKEN"],
-        "chat_id": env["MARKETING_NET_CHAT_ID"],
     }
 
 
@@ -158,9 +157,33 @@ def build_report(config: dict, today: date, sources: dict, table=None, *, apple_
     return report
 
 
+def _email_test(report: dict, chart_data: dict, today: date, dry_run: bool) -> int:
+    # Keep the scheduled Telegram path independent of the email renderer.
+    import delivery
+    import pnl_email
+
+    subject, html, text = pnl_email.render(report, chart_data, today)
+    delivery.write_preview("marketing-net", "test", subject, html, text)
+    if dry_run:
+        return 0
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        raise ConfigError("Email tests require a manual dispatch")
+    _require(os.environ, ("RESEND_API_KEY", "GITHUB_RUN_ID"))
+    key = delivery.idempotency_key(
+        "marketing-net", "manual", test_to=EMAIL_TO, run_id=os.environ["GITHUB_RUN_ID"],
+    )
+    # Both addresses are pinned, including when MAIL_FROM is missing.
+    path = delivery.freeze_envelope("out/frozen-marketing-net-test.json", key, {
+        "from": EMAIL_FROM, "to": [EMAIL_TO], "subject": subject, "html": html, "text": text,
+    })
+    delivery.send_frozen(path, os.environ["RESEND_API_KEY"])
+    return 0
+
+
 def main(argv=None) -> int:
-    parser = ReportArgumentParser(description="Post the marketing net to Telegram.")
+    parser = ReportArgumentParser(description="Post the marketing net to Telegram or test the email.")
     parser.add_argument("--dry-run", action="store_true", help="render but do not send")
+    parser.add_argument("--email-only", action="store_true", help="manual email test, skip Telegram")
     args = parser.parse_args(argv)
 
     config = load_config(os.environ)
@@ -210,6 +233,20 @@ def main(argv=None) -> int:
     }
 
     report = build_report(config, today, sources, table, apple_scope_daily=scope_daily)
+    chart_data = build_marketing_net_chart_data(
+        today,
+        {"App Store": appstore_daily, "Play Store": playstore_daily, "Web (Stripe)": stripe_daily},
+        {
+            "Influencer": influencer_daily,
+            "Google Ads": google_daily,
+            "Meta Ads": meta_daily,
+            "Apple Search Ads": apple_daily,
+        },
+        config["benchmark"],
+    )
+    if args.email_only:
+        return _email_test(report, chart_data, today, args.dry_run)
+
     html = render(report)
     with open("message.html", "w", encoding="utf-8") as handle:
         handle.write(html)
@@ -224,17 +261,6 @@ def main(argv=None) -> int:
     except Exception as exc:
         print(f"image rendering failed, falling back to text: {safe_reason(exc)}", file=sys.stderr)
 
-    chart_data = build_marketing_net_chart_data(
-        today,
-        {"App Store": appstore_daily, "Play Store": playstore_daily, "Web (Stripe)": stripe_daily},
-        {
-            "Influencer": influencer_daily,
-            "Google Ads": google_daily,
-            "Meta Ads": meta_daily,
-            "Apple Search Ads": apple_daily,
-        },
-        config["benchmark"],
-    )
     chart_images = []
     for filename, renderer in (
         ("cumulative-marketing-net.png", render_cumulative_marketing_net_png),
@@ -255,14 +281,18 @@ def main(argv=None) -> int:
             print(f"[dry run] chart: {filename}")
         return 0
 
+    # TELEGRAM_CHAT_ID belongs to the PNL app's own alerting in the same
+    # Infisical project. Never fall back to it when this chat is missing.
+    _require(os.environ, ("TELEGRAM_BOT_TOKEN", "MARKETING_NET_CHAT_ID"))
+    token, chat_id = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["MARKETING_NET_CHAT_ID"]
     try:
         album = [("marketing-net.png", png), *chart_images] if png else []
         if len(album) >= 2:
-            telegram_send_media_group(config["telegram_token"], config["chat_id"], album)
+            telegram_send_media_group(token, chat_id, album)
         elif png:
-            telegram_send_photo(config["telegram_token"], config["chat_id"], png, filename="marketing-net.png")
+            telegram_send_photo(token, chat_id, png, filename="marketing-net.png")
         else:
-            telegram_send(config["telegram_token"], config["chat_id"], html, parse_mode="HTML")
+            telegram_send(token, chat_id, html, parse_mode="HTML")
     except NotifyError as exc:
         # The only red condition: no message means no surface carrying the
         # warnings, so the workflow status is the sole remaining signal.

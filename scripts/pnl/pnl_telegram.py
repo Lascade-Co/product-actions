@@ -13,11 +13,9 @@ from notify import escape
 from pnl_money import (
     Amount,
     SourceValue,
-    Unavailable,
-    combine,
     format_delta_usd,
     format_usd,
-    round_usd,
+    headline,
 )
 
 _LIMIT = 4096
@@ -73,31 +71,7 @@ def report_notes(report: dict) -> list[str]:
 
 
 def render(report: dict) -> str:
-    revenue, spend = report["revenue"], report["spend"]
-
-    # Round each line once, then derive the totals from the rounded parts, or
-    # the printed column visibly fails to subtract.
-    rounded_revenue = {
-        k: Amount(round_usd(v.usd)) if isinstance(v, Amount) else v for k, v in revenue.items()
-    }
-    rounded_spend = {
-        k: Amount(round_usd(v.usd)) if isinstance(v, Amount) else v for k, v in spend.items()
-    }
-
-    revenue_total = combine(rounded_revenue.values(), "no revenue source could be read")
-    spend_total = combine(rounded_spend.values(), "no spend source could be read")
-
-    if not isinstance(revenue_total, Amount):
-        # A net built from spend alone reads as a catastrophic loss to anyone
-        # who sees the figure before the warning.
-        net: SourceValue = Unavailable("no revenue source could be read")
-    elif not isinstance(spend_total, Amount):
-        # Treating an unreadable spend total as zero would print the net as
-        # equal to gross revenue — a record month, on precisely the day every
-        # spend source broke.
-        net = Unavailable("no spend source could be read")
-    else:
-        net = Amount(revenue_total.usd - spend_total.usd)
+    figures = headline(report)
 
     # Tags are structure and must not be escaped; everything interpolated into
     # them must be. Each part is its own line, and no tag spans a line, so
@@ -105,12 +79,12 @@ def render(report: dict) -> str:
     parts = [
         f"<b>Marketing net</b> · {escape(report['month_label'])}",
         "",
-        f"<b>Revenue · {escape(_shown(revenue_total))}</b>",
+        f"<b>Revenue · {escape(_shown(figures.revenue_total))}</b>",
     ]
-    parts += [_line(label, value) for label, value in rounded_revenue.items()]
-    parts += ["", f"<b>Spend · {escape(_shown(spend_total))}</b>"]
-    parts += [_line(label, value) for label, value in rounded_spend.items()]
-    parts += ["", f"<b>Net · {escape(_shown(net))}</b>"]
+    parts += [_line(label, value) for label, value in figures.revenue.items()]
+    parts += ["", f"<b>Spend · {escape(_shown(figures.spend_total))}</b>"]
+    parts += [_line(label, value) for label, value in figures.spend.items()]
+    parts += ["", f"<b>Net · {escape(_shown(figures.net))}</b>"]
 
     comparison = report.get("comparison")
     if comparison:
