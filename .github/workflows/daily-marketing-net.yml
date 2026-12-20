@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PYTHONPATH: scripts/common:scripts/pnl
+  PYTHONPATH: scripts/common:scripts/adspend:scripts/pnl
   # Hardcoded deliberately, and NOT named TELEGRAM_CHAT_ID: that key exists in
   # the pnl Infisical project for the PNL app's own alerting, and
   # export-type: env puts it in this job's environment.
@@ -46,6 +46,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/common
+            scripts/adspend
             scripts/pnl
 
       - name: Set up Python
@@ -68,8 +69,8 @@ jobs:
         uses: Infisical/secrets-action@v1.0.16
         with:
           method: universal
-          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
-          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          client-id: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_SECRET }}
           project-slug: pnl
           env-slug: prod
           domain: ${{ secrets.INFISICAL_DOMAIN }}
@@ -86,7 +87,24 @@ jobs:
           key: appstore-${{ github.run_id }}
           restore-keys: appstore-
 
+      # Keep payment credentials out of the root imported by daily-ad-spend.
+      # The shared identity must also be denied access to this folder.
+      - name: Import read-only Stripe keys for marketing net
+        uses: Infisical/secrets-action@v1.0.16
+        with:
+          method: universal
+          client-id: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_SECRET }}
+          project-slug: pnl
+          env-slug: prod
+          domain: ${{ secrets.INFISICAL_DOMAIN }}
+          secret-path: /marketing-net/stripe
+          export-type: env
+
       - name: Post the marketing net
+        env:
+          # Non-secret label -> key_setting names from Dashlytics DEFAULT_ACCOUNTS.
+          MARKETING_NET_STRIPE_KEY_SETTINGS: ${{ vars.MARKETING_NET_STRIPE_KEY_SETTINGS }}
         run: |
           ARGS=()
           if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS+=(--dry-run); fi

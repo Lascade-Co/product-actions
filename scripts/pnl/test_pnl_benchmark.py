@@ -10,24 +10,27 @@ from pnl_benchmark import (
     benchmark_report,
     comparison,
     decode_benchmark,
+    displayed_net,
 )
 from pnl_money import Amount, Unavailable
 
 
-def payload(month="2026-03"):
+def payload(month="2026-03", exclusions=()):
     year, number = (int(part) for part in month.split("-"))
+    revenue = {"App Store": "10.25", "Play Store": "20.25", "Web (Stripe)": "4.25"}
+    spend = {"Influencer": "1", "Google Ads": "2", "Meta Ads": "3", "Apple Search Ads": "2.75"}
+    for name in exclusions:
+        (revenue if name in revenue else spend).pop(name)
     days = {}
     for day in range(1, calendar.monthrange(year, number)[1] + 1):
         key = f"{month}-{day:02d}"
-        days[key] = ["10.25", "20.25", "1", "2", "3"]
+        days[key] = [*revenue.values(), *spend.values()]
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "month": month,
         "currency": "USD",
-        "categories": {
-            "revenue": ["App Store", "Play Store"],
-            "spend": ["Influencer", "Google Ads", "Meta Ads"],
-        },
+        "categories": {"revenue": list(revenue), "spend": list(spend)},
+        "exclusions": list(exclusions),
         "days": days,
     }
 
@@ -57,6 +60,31 @@ class DecodeBenchmarkTest(unittest.TestCase):
         with self.assertRaisesRegex(BenchmarkError, "exact revenue and spend source order"):
             decode_benchmark(encoded(value))
 
+    def test_runtime_rejects_v1(self):
+        value = payload(exclusions=("Apple Search Ads", "Web (Stripe)"))
+        del value["exclusions"]
+        value["schema_version"] = 1
+        with self.assertRaisesRegex(BenchmarkError, "schema_version must be 2"):
+            decode_benchmark(encoded(value))
+
+    def test_exclusions_are_explicit_and_restricted_to_the_two_new_series(self):
+        value = payload()
+        del value["exclusions"]
+        with self.assertRaisesRegex(BenchmarkError, "exclusions"):
+            decode_benchmark(encoded(value))
+        for names in (None, "Web (Stripe)", ["App Store"], ["Typo"], ["Web (Stripe)"] * 2):
+            with self.subTest(names=names), self.assertRaisesRegex(BenchmarkError, "exclusions"):
+                decode_benchmark(encoded(dict(value, exclusions=names)))
+
+    def test_exclusion_must_agree_with_categories_and_day_width(self):
+        value = payload()
+        value["exclusions"] = ["Apple Search Ads"]
+        with self.assertRaisesRegex(BenchmarkError, "categories"):
+            decode_benchmark(encoded(value))
+        value["categories"]["spend"].pop()
+        with self.assertRaisesRegex(BenchmarkError, "exactly 6 values"):
+            decode_benchmark(encoded(value))
+
     def test_refuses_json_numbers_for_money(self):
         value = payload()
         value["days"]["2026-03-01"][0] = 10
@@ -76,7 +104,9 @@ class BenchmarkReportTest(unittest.TestCase):
         report = benchmark_report(self.benchmark, date(2026, 8, 10))
         self.assertEqual(report["revenue"]["App Store"], Amount(Decimal("92.25")))
         self.assertEqual(report["revenue"]["Play Store"], Amount(Decimal("202.50")))
+        self.assertEqual(report["revenue"]["Web (Stripe)"], Amount(Decimal("42.50")))
         self.assertEqual(report["spend"]["Google Ads"], Amount(Decimal("20")))
+        self.assertEqual(report["spend"]["Apple Search Ads"], Amount(Decimal("27.50")))
         self.assertEqual(report["through"], 10)
 
     def test_months_longer_than_benchmark_cap_at_its_last_day(self):
@@ -92,19 +122,41 @@ class ComparisonTest(unittest.TestCase):
             "revenue": {
                 "App Store": Amount(Decimal("100")),
                 "Play Store": Amount(Decimal("200")),
+                "Web (Stripe)": Amount(Decimal("50")),
             },
             "spend": {
                 "Influencer": Amount(Decimal("10")),
                 "Google Ads": Amount(Decimal("20")),
                 "Meta Ads": Amount(Decimal("30")),
+                "Apple Search Ads": Amount(Decimal("20")),
             },
         }
 
     def test_returns_signed_difference_from_same_day_in_march(self):
         result = comparison(self.report, self.benchmark, date(2026, 8, 10))
-        # Current: 300 - 60 = 240. Benchmark: round(92.25)+round(202.5)-60 = 235.
-        self.assertEqual(result["value"], Amount(Decimal("5")))
+        # Current: 350 - 80 = 270. Benchmark: 92 + 203 + 43 - 60 - 28 = 250.
+        self.assertEqual(result["value"], Amount(Decimal("20")))
         self.assertEqual(result["label"], "vs Mar 1–10")
+
+    def test_exclusions_affect_both_sides_but_leave_the_headline_whole(self):
+        today = date(2026, 12, 10)
+        for exclusions, difference in (
+            (["Web (Stripe)"], "13"),
+            (["Apple Search Ads"], "12"),
+            (["Web (Stripe)", "Apple Search Ads"], "5"),
+        ):
+            with self.subTest(exclusions=exclusions):
+                benchmark = decode_benchmark(encoded(payload(exclusions=exclusions)))
+                self.assertEqual(benchmark["exclusions"], set(exclusions))
+                result = comparison(self.report, benchmark, today)
+                self.assertEqual(result["value"], Amount(Decimal(difference)))
+                self.assertEqual(displayed_net(self.report), Amount(Decimal("270")))
+
+    def test_excluded_unavailable_source_does_not_block_comparison(self):
+        benchmark = decode_benchmark(encoded(payload(exclusions=["Web (Stripe)"])))
+        self.report["revenue"]["Web (Stripe)"] = Unavailable("missing invoice")
+        result = comparison(self.report, benchmark, date(2026, 12, 10))
+        self.assertEqual(result["value"], Amount(Decimal("13")))
 
     def test_incomplete_current_report_refuses_comparison(self):
         self.report["spend"]["Meta Ads"] = Unavailable("expired")

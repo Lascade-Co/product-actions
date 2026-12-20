@@ -15,6 +15,7 @@ from decimal import Decimal
 
 from PIL import Image, ImageDraw
 
+from pnl_benchmark import categories
 from pnl_image import BG, MUTED, RULE, TEXT, WARN, _font
 from pnl_money import Unavailable
 
@@ -44,30 +45,29 @@ def _dates_through_yesterday(today: date) -> list[date]:
 
 def build_marketing_net_chart_data(
     today: date,
-    appstore,
-    playstore,
-    influencer,
-    google,
-    meta,
+    revenue: dict,
+    spend: dict,
     benchmark: dict,
 ) -> dict:
     """Build graph-ready net series without ever plotting a partial source."""
+    labels = categories(benchmark["exclusions"])
+    revenue_labels, spend_labels = labels["revenue"], labels["spend"]
     benchmark_daily = {}
     for day_text, item in benchmark["days"].items():
         day = date.fromisoformat(day_text).day
         benchmark_daily[day] = (
-            sum(item["revenue"].values(), Decimal("0"))
-            - sum(item["spend"].values(), Decimal("0"))
+            sum((item["revenue"][label] for label in revenue_labels), Decimal("0"))
+            - sum((item["spend"][label] for label in spend_labels), Decimal("0"))
         )
 
     unavailable = []
-    for label, value in (
-        ("App Store", appstore),
-        ("Play Store", playstore),
-        ("Influencer", influencer),
-        ("Google Ads", google),
-        ("Meta Ads", meta),
-    ):
+    sources = {
+        **{label: revenue.get(label) for label in revenue_labels},
+        **{label: spend.get(label) for label in spend_labels},
+    }
+    for label, value in sources.items():
+        if value is None:
+            unavailable.append(f"{label} is missing")
         if isinstance(value, Unavailable):
             unavailable.append(
                 value.reason
@@ -80,10 +80,9 @@ def build_marketing_net_chart_data(
     if not unavailable and not complete_dates:
         unavailable.append("No complete current-month calendar day yet")
     if not unavailable:
-        sources = (appstore, playstore, influencer, google, meta)
         missing = [
             day for day in complete_dates
-            if any(day not in source for source in sources)
+            if any(day not in source for source in sources.values())
         ]
         if missing:
             unavailable.append(
@@ -93,11 +92,8 @@ def build_marketing_net_chart_data(
         else:
             current_daily = {
                 day.day: (
-                    appstore[day]
-                    + playstore[day]
-                    - influencer[day]
-                    - google[day]
-                    - meta[day]
+                    sum((revenue[label][day] for label in revenue_labels), Decimal("0"))
+                    - sum((spend[label][day] for label in spend_labels), Decimal("0"))
                 )
                 for day in complete_dates
             }
@@ -134,6 +130,7 @@ def build_marketing_net_chart_data(
         "current_cumulative": current_cumulative,
         "benchmark_cumulative": benchmark_cumulative,
         "estimate": estimate,
+        "exclusions": sorted(benchmark["exclusions"]),
         "warning": "; ".join(unavailable) if unavailable else None,
     }
 
@@ -181,11 +178,18 @@ def _y(value, low: float, high: float) -> float:
     return BOTTOM - (float(value) - low) * (BOTTOM - TOP) / (high - low)
 
 
-def _canvas(title: str, subtitle: str, warning: str | None):
+def _canvas(title: str, subtitle: str, data: dict, *, show_estimate=False):
     image = Image.new("RGB", (WIDTH, HEIGHT), BG)
     draw = ImageDraw.Draw(image)
     draw.text((54, 38), title, font=_font(52, bold=True), fill=TEXT)
     draw.text((54, 108), subtitle, font=_font(30), fill=MUTED)
+    if data["exclusions"]:
+        scope = "Both periods and the estimate exclude" if show_estimate else "Both periods exclude"
+        draw.text(
+            (54, BOTTOM + 66), f"{scope} {', '.join(data['exclusions'])}",
+            font=_font(24), fill=WARN,
+        )
+    warning = data["warning"]
     if warning:
         draw.rounded_rectangle((54, 160, RIGHT, 218), radius=14, fill=(55, 44, 30))
         clipped = warning if len(warning) <= 105 else warning[:102] + "..."
@@ -282,7 +286,9 @@ def render_cumulative_marketing_net_png(data: dict) -> bytes:
         if through
         else f"{data['current_label']} vs {data['benchmark_label']} • USD"
     )
-    image, draw = _canvas("Cumulative marketing net", subtitle, data["warning"])
+    image, draw = _canvas(
+        "Cumulative marketing net", subtitle, data, show_estimate=bool(data["estimate"])
+    )
     legend = [(data["benchmark_label"], BENCHMARK, False)]
     if data["current_cumulative"]:
         legend = [
@@ -311,7 +317,7 @@ def render_daily_marketing_net_png(data: dict) -> bytes:
         if through
         else f"{data['current_label']} vs {data['benchmark_label']} • USD"
     )
-    image, draw = _canvas("Marketing net per day", subtitle, data["warning"])
+    image, draw = _canvas("Marketing net per day", subtitle, data)
     legend = [(data["benchmark_label"], BENCHMARK, False)]
     if data["current_daily"]:
         legend.insert(0, (data["current_label"], CURRENT, False))

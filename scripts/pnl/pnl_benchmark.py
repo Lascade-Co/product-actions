@@ -16,17 +16,20 @@ from decimal import Decimal, InvalidOperation
 
 from pnl_money import Amount, Unavailable, round_usd
 
-SCHEMA_VERSION = 1
-REVENUE_SOURCES = ("App Store", "Play Store")
-SPEND_SOURCES = ("Influencer", "Google Ads", "Meta Ads")
+SCHEMA_VERSION = 2
+V1_REVENUE = ("App Store", "Play Store")
+V1_SPEND = ("Influencer", "Google Ads", "Meta Ads")
+REVENUE_SOURCES = V1_REVENUE + ("Web (Stripe)",)
+SPEND_SOURCES = V1_SPEND + ("Apple Search Ads",)
 SOURCES = REVENUE_SOURCES + SPEND_SOURCES
+EXCLUDABLE = frozenset(SOURCES).difference(V1_REVENUE, V1_SPEND)
 
 
 class BenchmarkError(ValueError):
     pass
 
 
-def _amount(raw, path: str) -> Decimal:
+def parse_amount(raw, path: str) -> Decimal:
     if not isinstance(raw, str):
         raise BenchmarkError(f"{path} must be a decimal string")
     try:
@@ -53,28 +56,60 @@ def _expected_dates(month: date) -> list[str]:
     return [(month + timedelta(days=index)).isoformat() for index in range(count)]
 
 
+def categories(exclusions) -> dict:
+    """The day arrays contain only included sources, in this order."""
+    return {
+        "revenue": [label for label in REVENUE_SOURCES if label not in exclusions],
+        "spend": [label for label in SPEND_SOURCES if label not in exclusions],
+    }
+
+
+def included_sources(benchmark: dict) -> frozenset[str]:
+    return frozenset(SOURCES).difference(benchmark["exclusions"])
+
+
 def decode_benchmark(encoded: str) -> dict:
-    """Decode and strictly validate ``MARKETING_NET_BENCHMARK_B64``."""
+    """Decode and strictly validate ``MARKETING_NET_BENCHMARK_V2_B64``."""
     try:
         raw = base64.b64decode(encoded, validate=True).decode("utf-8")
         payload = json.loads(raw)
     except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
         raise BenchmarkError("value is not base64-encoded UTF-8 JSON") from exc
 
+    return _validate(payload, SCHEMA_VERSION)
+
+
+def validate_v1(payload: dict) -> dict:
+    """Builder-only import of the five original series."""
+    return _validate(payload, 1)
+
+
+def _validate(payload: dict, version: int) -> dict:
     if not isinstance(payload, dict):
         raise BenchmarkError("root must be an object")
-    if payload.get("schema_version") != SCHEMA_VERSION:
-        raise BenchmarkError(f"schema_version must be {SCHEMA_VERSION}")
+    if type(payload.get("schema_version")) is not int or payload["schema_version"] != version:
+        raise BenchmarkError(f"schema_version must be {version}")
     if payload.get("currency") != "USD":
         raise BenchmarkError("currency must be USD")
 
     month = _month(payload.get("month"))
-    categories = payload.get("categories")
-    if categories != {
-        "revenue": list(REVENUE_SOURCES),
-        "spend": list(SPEND_SOURCES),
-    }:
+    if version == 1:
+        if "exclusions" in payload:
+            raise BenchmarkError("v1 does not support exclusions")
+        exclusions = EXCLUDABLE
+    else:
+        names = payload.get("exclusions")
+        if (
+            not isinstance(names, list)
+            or not all(isinstance(name, str) and name in EXCLUDABLE for name in names)
+            or len(names) != len(set(names))
+        ):
+            raise BenchmarkError("exclusions must list unique, excludable source names")
+        exclusions = frozenset(names)
+    labels = categories(exclusions)
+    if payload.get("categories") != labels:
         raise BenchmarkError("categories must contain the exact revenue and spend source order")
+    sources = labels["revenue"] + labels["spend"]
     days = payload.get("days")
     if not isinstance(days, dict):
         raise BenchmarkError("days must be an object")
@@ -93,21 +128,22 @@ def decode_benchmark(encoded: str) -> dict:
     normalized = {}
     for day in expected:
         item = days[day]
-        if not isinstance(item, list) or len(item) != len(SOURCES):
-            raise BenchmarkError(f"days.{day} must contain exactly {len(SOURCES)} values")
+        if not isinstance(item, list) or len(item) != len(sources):
+            raise BenchmarkError(f"days.{day} must contain exactly {len(sources)} values")
         values = {
-            label: _amount(item[index], f"days.{day}.{label}")
-            for index, label in enumerate(SOURCES)
+            label: parse_amount(item[index], f"days.{day}.{label}")
+            for index, label in enumerate(sources)
         }
         normalized[day] = {
-            "revenue": {label: values[label] for label in REVENUE_SOURCES},
-            "spend": {label: values[label] for label in SPEND_SOURCES},
+            section: {label: values[label] for label in names}
+            for section, names in labels.items()
         }
 
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": version,
         "month": month,
         "currency": "USD",
+        "exclusions": exclusions,
         "days": normalized,
     }
 
@@ -121,17 +157,19 @@ def benchmark_report(benchmark: dict, today: date) -> dict:
     month = benchmark["month"]
     last_day = calendar.monthrange(month.year, month.month)[1]
     through = min(today.day, last_day)
-    revenue = {label: Decimal("0") for label in REVENUE_SOURCES}
-    spend = {label: Decimal("0") for label in SPEND_SOURCES}
+    labels = categories(benchmark["exclusions"])
+    revenue = dict.fromkeys(labels["revenue"], Decimal("0"))
+    spend = dict.fromkeys(labels["spend"], Decimal("0"))
 
     for day_text, item in benchmark["days"].items():
         day_number = date.fromisoformat(day_text).day
-        if day_number <= through - 1:
-            revenue["App Store"] += item["revenue"]["App Store"]
-        if day_number <= through:
-            revenue["Play Store"] += item["revenue"]["Play Store"]
-            for label in SPEND_SOURCES:
-                spend[label] += item["spend"][label]
+        if day_number > through:
+            continue
+        for label in revenue:
+            if label != "App Store" or day_number < through:
+                revenue[label] += item["revenue"][label]
+        for label in spend:
+            spend[label] += item["spend"][label]
 
     return {
         "revenue": {label: Amount(value) for label, value in revenue.items()},
@@ -140,30 +178,25 @@ def benchmark_report(benchmark: dict, today: date) -> dict:
     }
 
 
-def displayed_net(report: dict):
+def displayed_net(report: dict, included=frozenset(SOURCES)):
     """Net using the same round-each-line-once arithmetic as both renderers."""
-    values = [
-        report[section].get(label)
-        for section, labels in (("revenue", REVENUE_SOURCES), ("spend", SPEND_SOURCES))
-        for label in labels
-    ]
-    if not all(isinstance(value, Amount) for value in values):
-        return Unavailable("comparison requires all five sources")
-    revenue = sum(
-        (round_usd(report["revenue"][label].usd) for label in REVENUE_SOURCES),
-        Decimal("0"),
-    )
-    spend = sum(
-        (round_usd(report["spend"][label].usd) for label in SPEND_SOURCES),
-        Decimal("0"),
-    )
-    return Amount(revenue - spend)
+    net = Decimal("0")
+    for section, labels, sign in (("revenue", REVENUE_SOURCES, 1), ("spend", SPEND_SOURCES, -1)):
+        for label in labels:
+            if label not in included:
+                continue
+            value = report[section].get(label)
+            if not isinstance(value, Amount):
+                return Unavailable(f"comparison requires {label}")
+            net += sign * round_usd(value.usd)
+    return Amount(net)
 
 
 def comparison(report: dict, benchmark: dict, today: date) -> dict:
     reference = benchmark_report(benchmark, today)
-    current_net = displayed_net(report)
-    reference_net = displayed_net(reference)
+    included = included_sources(benchmark)
+    current_net = displayed_net(report, included)
+    reference_net = displayed_net(reference, included)
     label = f"vs {benchmark['month']:%b} 1–{reference['through']}"
     if not isinstance(current_net, Amount):
         return {"label": label, "value": current_net}

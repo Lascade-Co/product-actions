@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Marketing net — month-to-date app revenue minus month-to-date marketing spend.
+"""Marketing net — month-to-date revenue minus month-to-date marketing spend.
 
-Composes five independent sources and posts one figure to Telegram. Nothing is
+Composes seven independent sources and posts one figure to Telegram. Nothing is
 persisted: the PNL app deliberately refuses to book revenue for a month still in
 progress, and this must never become a way around that.
 """
@@ -13,9 +13,10 @@ import base64
 import json
 import os
 import sys
-from datetime import date, timezone, datetime
+from datetime import date, datetime
 from decimal import Decimal
 
+from pnl_appleads import UNMAPPED_ADAM_ID, fetch_apple_ads_daily, load_ads_creds
 from pnl_appstore import DayCache, fetch_appstore_daily, window_days
 from pnl_benchmark import BenchmarkError, comparison, decode_benchmark
 from pnl_charts import (
@@ -29,6 +30,7 @@ from pnl_metaads import fetch_meta_ads_daily
 from pnl_money import Amount, SourceValue, Unavailable
 from pnl_playstore import fetch_playstore_daily
 from pnl_spend import fetch_head_spend, fetch_head_spend_daily
+from pnl_stripe import ACCOUNT_LABELS, REPORTING_TZ, fetch_stripe_daily
 from pnl_image import render_png
 from notify import NotifyError, telegram_send, telegram_send_media_group, telegram_send_photo
 from pnl_telegram import render
@@ -50,7 +52,8 @@ REQUIRED = [
     "PLAYSTORE_SA_JSON_B64",
     "PLAYSTORE_BUCKET",
     "ADS_CREDENTIALS_JSON_B64",
-    "MARKETING_NET_BENCHMARK_B64",
+    "MARKETING_NET_STRIPE_KEY_SETTINGS",
+    "MARKETING_NET_BENCHMARK_V2_B64",
     "TELEGRAM_BOT_TOKEN",
     # Deliberately not TELEGRAM_CHAT_ID: that key exists in the same Infisical
     # project and belongs to the PNL app's own alerting. Falling back to it
@@ -77,9 +80,20 @@ def load_config(env: dict) -> dict:
     if missing:
         raise ConfigError(f"Missing required configuration: {', '.join(missing)}")
     try:
-        benchmark = decode_benchmark(env["MARKETING_NET_BENCHMARK_B64"])
+        settings = json.loads(env["MARKETING_NET_STRIPE_KEY_SETTINGS"])
+    except ValueError:
+        raise ConfigError("Invalid MARKETING_NET_STRIPE_KEY_SETTINGS") from None
+    if (not isinstance(settings, dict) or set(settings) != set(ACCOUNT_LABELS)
+            or not all(isinstance(name, str) and "STRIPE" in name for name in settings.values())
+            or len(set(settings.values())) != len(ACCOUNT_LABELS)):
+        raise ConfigError("Expected one distinct Stripe key setting per account")
+    for label, name in settings.items():
+        if not env.get(name):
+            raise ConfigError(f"Missing Stripe credential for {label}")
+    try:
+        benchmark = decode_benchmark(env["MARKETING_NET_BENCHMARK_V2_B64"])
     except BenchmarkError as exc:
-        raise ConfigError(f"MARKETING_NET_BENCHMARK_B64 is invalid: {exc}") from exc
+        raise ConfigError(f"MARKETING_NET_BENCHMARK_V2_B64 is invalid: {exc}") from exc
     return {
         "pnl_api_key": env["PNL_API_KEY"],
         "appstore": {
@@ -92,7 +106,8 @@ def load_config(env: dict) -> dict:
             "bucket": env["PLAYSTORE_BUCKET"],
             "credentials": json.loads(_b64(env["PLAYSTORE_SA_JSON_B64"])),
         },
-        "ads": json.loads(_b64(env["ADS_CREDENTIALS_JSON_B64"])),
+        "ads": load_ads_creds(env),
+        "stripe": {label: env[name] for label, name in settings.items()},
         "benchmark": benchmark,
         "telegram_token": env["TELEGRAM_BOT_TOKEN"],
         "chat_id": env["MARKETING_NET_CHAT_ID"],
@@ -112,15 +127,17 @@ def _daily_total(value) -> SourceValue:
     return Amount(sum(value.values(), Decimal("0")))
 
 
-def build_report(config: dict, today: date, sources: dict, table=None) -> dict:
+def build_report(config: dict, today: date, sources: dict, table=None, *, apple_scope_daily=None) -> dict:
     revenue = {
         "App Store": _call(sources["appstore"]),
         "Play Store": _call(sources["playstore"]),
+        "Web (Stripe)": _call(sources["stripe"]),
     }
     spend = {
         "Influencer": _call(sources["influencer"]),
         "Google Ads": _call(sources["google"]),
         "Meta Ads": _call(sources["meta"]),
+        "Apple Search Ads": _call(sources["apple"]),
     }
     warnings = [
         f"{label}: {value.reason}"
@@ -140,6 +157,13 @@ def build_report(config: dict, today: date, sources: dict, table=None) -> dict:
         "spend": spend,
         "appstore_window_label": f"to {days[-1]:%b %-d}" if days else None,
         "warnings": warnings,
+        "benchmark_exclusions": sorted(config["benchmark"]["exclusions"]),
+        "apple_scope_adam_id": UNMAPPED_ADAM_ID,
+        "apple_scope_adjustment": (
+            _daily_total(apple_scope_daily)
+            if apple_scope_daily and isinstance(spend["Apple Search Ads"], Amount)
+            else Unavailable("Apple Search Ads scope unavailable")
+        ),
     }
     report["comparison"] = comparison(report, config["benchmark"], today)
     return report
@@ -151,7 +175,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     config = load_config(os.environ)
-    today = datetime.now(timezone.utc).date()
+    today = datetime.now(REPORTING_TZ).date()
     # Seeded with nothing: every code is fetched the first time a report shows it.
     table = build_rate_table([], rate_date(today))
 
@@ -162,6 +186,9 @@ def main(argv=None) -> int:
     )
     playstore_daily = _call(
         lambda: fetch_playstore_daily(config["playstore"], today, table)
+    )
+    stripe_daily = _call(
+        lambda: fetch_stripe_daily(config["stripe"], today, table)
     )
     influencer_total = _call(
         lambda: fetch_head_spend(PNL_BASE_URL, config["pnl_api_key"], HEAD)
@@ -177,15 +204,23 @@ def main(argv=None) -> int:
     meta_daily = _call(
         lambda: fetch_meta_ads_daily(config["ads"]["meta"], today, table)
     )
+    scope_daily = {}
+    apple_daily = _call(
+        lambda: fetch_apple_ads_daily(
+            config["ads"].get("apple"), today, table, scope_daily=scope_daily
+        )
+    )
     sources = {
         "appstore": lambda: _daily_total(appstore_daily),
         "playstore": lambda: _daily_total(playstore_daily),
+        "stripe": lambda: _daily_total(stripe_daily),
         "influencer": lambda: influencer_total,
         "google": lambda: _daily_total(google_daily),
         "meta": lambda: _daily_total(meta_daily),
+        "apple": lambda: _daily_total(apple_daily),
     }
 
-    report = build_report(config, today, sources, table)
+    report = build_report(config, today, sources, table, apple_scope_daily=scope_daily)
     html = render(report)
     with open("message.html", "w", encoding="utf-8") as handle:
         handle.write(html)
@@ -202,11 +237,13 @@ def main(argv=None) -> int:
 
     chart_data = build_marketing_net_chart_data(
         today,
-        appstore_daily,
-        playstore_daily,
-        influencer_daily,
-        google_daily,
-        meta_daily,
+        {"App Store": appstore_daily, "Play Store": playstore_daily, "Web (Stripe)": stripe_daily},
+        {
+            "Influencer": influencer_daily,
+            "Google Ads": google_daily,
+            "Meta Ads": meta_daily,
+            "Apple Search Ads": apple_daily,
+        },
         config["benchmark"],
     )
     chart_images = []

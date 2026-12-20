@@ -1,0 +1,74 @@
+import base64
+import json
+from datetime import date
+from decimal import Decimal
+from unittest.mock import patch
+
+import adspend_fetch
+from pnl_appleads import fetch_apple_ads_daily, load_ads_creds
+from pnl_fx import RateTable
+from pnl_money import Unavailable
+
+TODAY = date(2026, 12, 21)
+FIRST = TODAY.replace(day=1)
+COMPLETED = TODAY.replace(day=20)
+TABLE = RateTable({"AED": Decimal("0.25")}, COMPLETED)
+
+
+def row(campaign, amount, app="111", currency="USD", day=COMPLETED):
+    return adspend_fetch.Row(adspend_fetch.APPLE, "9", "Asia/Dubai", currency,
+                             str(campaign), "", day, Decimal(amount), None, adam_id=app)
+
+
+def test_apple_ads_counts_all_apps_rounding_each_campaign_day_and_measures_gap():
+    rows = [row(i, "4.0044") for i in range(5)]
+    rows += [row(6, "7.38", app="6504743785"), row(7, "4.02", currency="AED", day=TODAY)]
+    scope = {}
+    with patch.object(adspend_fetch, "fetch_apple", return_value=rows) as fetch:
+        result = fetch_apple_ads_daily({"org_id": "9"}, TODAY, TABLE, scope_daily=scope)
+    fetch.assert_called_once_with({"org_id": "9"}, FIRST, TODAY)
+    expected = {TODAY.replace(day=n): Decimal("0") for n in range(1, TODAY.day + 1)}
+    assert result == {**expected, COMPLETED: Decimal("27.38"), TODAY: Decimal("1.01")}
+    assert all(isinstance(value, Decimal) for value in result.values())
+    assert scope == {**expected, COMPLETED: Decimal("7.38")}
+    assert result[COMPLETED] - scope[COMPLETED] == Decimal("20.00")
+
+
+def test_apple_ads_first_day_can_be_quiet():
+    scope = {}
+    with patch.object(adspend_fetch, "fetch_apple", return_value=[]) as fetch:
+        result = fetch_apple_ads_daily({}, FIRST, TABLE, scope_daily=scope)
+    fetch.assert_called_once_with({}, FIRST, FIRST)
+    assert result == scope == {FIRST: Decimal("0")}
+
+
+def test_apple_ads_failure_never_leaves_a_partial_scope_amount():
+    for failure in (Unavailable("HTTP 503"), row(2, "1", currency="XYZ"),
+                    row(2, "3", app=None), row(2, "4", day=date(2026, 11, 30))):
+        rows = failure if isinstance(failure, Unavailable) else [row(1, "1", app="6504743785"), failure]
+        scope = {}
+        with patch.object(adspend_fetch, "fetch_apple", return_value=rows):
+            result = fetch_apple_ads_daily({}, TODAY, TABLE, scope_daily=scope)
+        assert isinstance(result, Unavailable)
+        assert not scope
+
+
+def test_ads_creds_mask_decoded_values_only_on_actions(capsys):
+    ads = {"apple": {"client_id": "client", "key_id": "key", "private_key":
+                     "-----BEGIN PRIVATE KEY-----\nfirst\nsecond\n-----END PRIVATE KEY-----"},
+           "google": {"dev_token": "developer"}, "meta": {"token": "meta"}}
+    env = {"ADS_CREDENTIALS_JSON_B64": base64.b64encode(json.dumps(ads).encode()).decode()}
+    assert load_ads_creds(env) == ads
+    assert capsys.readouterr().out == ""
+    assert load_ads_creds({**env, "GITHUB_ACTIONS": "true"}) == ads
+    assert set(capsys.readouterr().out.splitlines()) == {
+        f"::add-mask::{value}" for value in ("client", "key", "first", "second", "developer", "meta")
+    }
+
+
+def test_missing_apple_block_keeps_other_ads_available():
+    ads = {"google": {}, "meta": {}}
+    env = {"ADS_CREDENTIALS_JSON_B64": base64.b64encode(json.dumps(ads).encode()).decode(),
+           "GITHUB_ACTIONS": "true"}
+    assert load_ads_creds(env) == ads
+    assert isinstance(fetch_apple_ads_daily(None, TODAY, TABLE), Unavailable)

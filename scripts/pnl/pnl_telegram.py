@@ -53,6 +53,25 @@ def _line(label: str, value: SourceValue) -> str:
     return f"{escape(label)} · {escape(_shown(value))}"
 
 
+def report_notes(report: dict) -> list[str]:
+    """Use the same comparison and scope disclosures on the card and in text."""
+    notes = []
+    excluded = report.get("benchmark_exclusions")
+    if excluded:
+        notes.append(f"Comparison excludes {', '.join(excluded)} from both periods.")
+    if "apple_scope_adjustment" in report:
+        adjustment = report["apple_scope_adjustment"]
+        app = report["apple_scope_adam_id"]
+        if isinstance(adjustment, Amount):
+            notes.append(f"Apple Ads includes ${adjustment.usd:,.2f} for app {app} outside Metrics.")
+        else:
+            notes.append(f"Apple Ads spend outside Metrics for app {app} is unavailable.")
+    window = report.get("appstore_window_label")
+    if window:
+        notes.append(f"App Store {window}. Other sources through today.")
+    return notes
+
+
 def render(report: dict) -> str:
     revenue, spend = report["revenue"], report["spend"]
 
@@ -99,11 +118,7 @@ def render(report: dict) -> str:
         shown = format_delta_usd(value.usd) if isinstance(value, Amount) else "unavailable"
         parts.append(f"<b>{escape(comparison['label'])} · {escape(shown)}</b>")
 
-    window = report.get("appstore_window_label")
-    if window:
-        parts.append(
-            f"<i>{escape(f'App Store {window}; every other source through today.')}</i>"
-        )
+    parts.extend(f"<i>{escape(note)}</i>" for note in report_notes(report))
 
     warnings = report.get("warnings") or []
     if warnings:

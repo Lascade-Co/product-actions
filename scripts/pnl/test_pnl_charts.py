@@ -3,8 +3,9 @@ import io
 import unittest
 from datetime import date, timedelta
 from decimal import Decimal
+from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from pnl_charts import (
     HEIGHT,
@@ -16,7 +17,7 @@ from pnl_charts import (
 from pnl_money import Unavailable
 
 
-def benchmark():
+def benchmark(*exclusions):
     month = date(2026, 3, 1)
     days = {}
     for offset in range(calendar.monthrange(month.year, month.month)[1]):
@@ -32,7 +33,11 @@ def benchmark():
                 "Meta Ads": Decimal("2"),
             },
         }
-    return {"month": month, "days": days}
+        if "Web (Stripe)" not in exclusions:
+            days[day.isoformat()]["revenue"]["Web (Stripe)"] = Decimal("5")
+        if "Apple Search Ads" not in exclusions:
+            days[day.isoformat()]["spend"]["Apple Search Ads"] = Decimal("3")
+    return {"month": month, "days": days, "exclusions": frozenset(exclusions)}
 
 
 def live(today):
@@ -49,51 +54,68 @@ def live(today):
         meta[day] = Decimal("2")
         if day < today:
             appstore[day] = Decimal(day_number * 2)
-    return appstore, playstore, influencer, google, meta
+    return (
+        {"App Store": appstore, "Play Store": playstore,
+         "Web (Stripe)": {day: Decimal("5") for day in playstore}},
+        {"Influencer": influencer, "Google Ads": google, "Meta Ads": meta,
+         "Apple Search Ads": {day: Decimal("3") for day in playstore}},
+    )
 
 
 class MarketingNetChartDataTest(unittest.TestCase):
-    def test_subtracts_all_three_spend_sources_per_complete_day(self):
+    def test_subtracts_all_four_spend_sources_per_complete_day(self):
         today = date(2026, 8, 4)
         data = build_marketing_net_chart_data(today, *live(today), benchmark())
         self.assertEqual(
             data["current_daily"],
             {
-                1: Decimal("1"),
-                2: Decimal("5"),
-                3: Decimal("9"),
+                1: Decimal("3"),
+                2: Decimal("7"),
+                3: Decimal("11"),
             },
         )
         self.assertNotIn(4, data["current_daily"])
-        self.assertEqual(data["current_cumulative"][3], Decimal("15"))
+        self.assertEqual(data["current_cumulative"][3], Decimal("21"))
 
     def test_march_series_is_daily_revenue_minus_daily_spend(self):
         today = date(2026, 8, 4)
         data = build_marketing_net_chart_data(today, *live(today), benchmark())
-        self.assertEqual(data["benchmark_daily"][1], Decimal("1"))
-        self.assertEqual(data["benchmark_daily"][3], Decimal("9"))
-        self.assertEqual(data["benchmark_cumulative"][3], Decimal("15"))
+        self.assertEqual(data["benchmark_daily"][1], Decimal("3"))
+        self.assertEqual(data["benchmark_daily"][3], Decimal("11"))
+        self.assertEqual(data["benchmark_cumulative"][3], Decimal("21"))
 
     def test_estimate_projects_completed_day_average_net_to_month_end(self):
         today = date(2026, 8, 4)
         data = build_marketing_net_chart_data(today, *live(today), benchmark())
-        self.assertEqual(data["estimate"][3], Decimal("15"))
-        self.assertEqual(data["estimate"][31], Decimal("155"))
+        self.assertEqual(data["estimate"][3], Decimal("21"))
+        self.assertEqual(data["estimate"][31], Decimal("217"))
 
     def test_unavailable_spend_never_becomes_a_partial_current_series(self):
         today = date(2026, 8, 4)
-        appstore, playstore, influencer, _, meta = live(today)
-        data = build_marketing_net_chart_data(
-            today,
-            appstore,
-            playstore,
-            influencer,
-            Unavailable("API down"),
-            meta,
-            benchmark(),
-        )
+        revenue, spend = live(today)
+        spend["Google Ads"] = Unavailable("API down")
+        data = build_marketing_net_chart_data(today, revenue, spend, benchmark())
         self.assertEqual(data["current_daily"], {})
         self.assertIn("Google Ads", data["warning"])
+
+    def test_exclusion_applies_to_both_series_and_projection_even_if_source_failed(self):
+        today = date(2026, 12, 4)
+        revenue, spend = live(today)
+        revenue["Web (Stripe)"] = Unavailable("down")
+        data = build_marketing_net_chart_data(today, revenue, spend, benchmark("Web (Stripe)"))
+        self.assertIsNone(data["warning"])
+        self.assertEqual(data["current_daily"][1], Decimal("-2"))
+        self.assertEqual(data["benchmark_daily"][1], Decimal("-2"))
+        self.assertEqual(data["estimate"][31], Decimal("62"))
+
+    def test_missing_included_date_blocks_series_and_estimate(self):
+        today = date(2026, 12, 4)
+        revenue, spend = live(today)
+        del spend["Apple Search Ads"][today.replace(day=2)]
+        data = build_marketing_net_chart_data(today, revenue, spend, benchmark())
+        self.assertIn("2026-12-02", data["warning"])
+        self.assertFalse(data["current_daily"])
+        self.assertFalse(data["estimate"])
 
 
 class MarketingNetChartRenderTest(unittest.TestCase):
@@ -114,18 +136,26 @@ class MarketingNetChartRenderTest(unittest.TestCase):
     def test_daily_chart_is_high_resolution_png(self):
         self._assert_high_resolution_png(render_daily_marketing_net_png(self.data))
 
+    def test_both_images_name_exclusions_and_scope_the_estimate(self):
+        today = date(2026, 12, 26)
+        data = build_marketing_net_chart_data(
+            today, *live(today), benchmark("Web (Stripe)", "Apple Search Ads")
+        )
+        for renderer, scope in (
+            (render_daily_marketing_net_png, "Both periods exclude"),
+            (render_cumulative_marketing_net_png, "Both periods and the estimate exclude"),
+        ):
+            with patch.object(ImageDraw.ImageDraw, "text", autospec=True,
+                              side_effect=ImageDraw.ImageDraw.text) as draw:
+                self._assert_high_resolution_png(renderer(data))
+                self.assertIn(f"{scope} Apple Search Ads, Web (Stripe)",
+                              [call.args[2] for call in draw.call_args_list])
+
     def test_unavailable_chart_still_renders_an_explanatory_image(self):
         today = date(2026, 8, 26)
-        appstore, playstore, influencer, google, _ = live(today)
-        data = build_marketing_net_chart_data(
-            today,
-            appstore,
-            playstore,
-            influencer,
-            google,
-            Unavailable("down"),
-            benchmark(),
-        )
+        revenue, spend = live(today)
+        spend["Meta Ads"] = Unavailable("down")
+        data = build_marketing_net_chart_data(today, revenue, spend, benchmark())
         self._assert_high_resolution_png(render_cumulative_marketing_net_png(data))
 
 

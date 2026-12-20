@@ -51,6 +51,7 @@ class Row:
     day: date
     spend: Decimal          # native currency
     installs: Optional[Decimal]   # None = unavailable, never 0
+    adam_id: Optional[str] = None  # App Store app, distinct from account and campaign
 
 
 def _api_code(response) -> str:
@@ -277,12 +278,14 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
         tz = get(f"{_APPLE_API}/ad-accounts/{account}", headers)["result"].get("timezone")
         if not tz:  # day_closed needs the account's real zone
             return Unavailable(f"{APPLE}: ad account timezone unavailable")
+        time_range = {"start": start.isoformat(), "end": end.isoformat(), "timeZone": "ORTZ"}
+        if start != end:
+            time_range["granularity"] = "DAILY"
         rows, offset = [], 0
         while True:
             # No sorting: Apple then orders by campaign id, which keeps pages stable.
             payload = post(f"{_APPLE_API}/reports/apps/campaigns/query", {
-                "timeRange": {"start": start.isoformat(), "end": end.isoformat(),
-                              "timeZone": "ORTZ", "granularity": "DAILY"},
+                "timeRange": time_range,
                 "fields": ["localSpend", "totalInstalls"],
                 "pagination": {"offset": offset, "pageSize": _APPLE_PAGE}}, headers)
             # A truncated or reshaped response must fail the channel, never read as "nothing spent".
@@ -294,7 +297,11 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
                 raise FetchError(f"{APPLE} malformed response")
             for r in page:
                 meta = r["metadata"]
-                for g in r.get("granularMetrics") or []:
+                # In Platform API app reports, promotedObjectId is the app's adamId.
+                adam_id = meta.get("promotedObjectId") or meta.get("adamId")
+                # A single day returns only totalMetrics, with no date of its own.
+                metrics = [r["totalMetrics"]] if start == end else r.get("granularMetrics") or []
+                for g in metrics:
                     if "localSpend" not in g:  # an idle day may come as {"date": ...} only
                         continue
                     spend = _dec(g["localSpend"]["amount"])
@@ -302,8 +309,10 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
                     installs = _dec(g.get("totalInstalls"))
                     if spend == 0 and installs == 0:
                         continue
+                    day = start if start == end else date.fromisoformat(g["date"])
                     rows.append(Row(APPLE, account, tz, g["localSpend"]["currency"], str(meta["id"]),
-                                    meta.get("name", ""), date.fromisoformat(g["date"]), spend, installs))
+                                    meta.get("name", ""), day, spend, installs,
+                                    adam_id=str(adam_id) if adam_id else None))
             offset += len(page)
             if offset >= total:
                 return rows
