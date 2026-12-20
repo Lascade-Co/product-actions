@@ -21,7 +21,7 @@ STATEMENTS = [
     {
         "id": "act_ads",
         "kind": "action",
-        "text": "Check with Jishnu whether the ads are running.",
+        "text": "Check with Rohit whether the ads are running.",
     },
     {
         "id": "act_none",
@@ -32,7 +32,7 @@ STATEMENTS = [
 GOOD_PICK = '{"pick":["new_down","act_ads"]}'
 GOOD_SUMMARY = (
     "New players are down on last week. "
-    "Check with Jishnu whether the ads are running."
+    "Check with Rohit whether the ads are running."
 )
 
 

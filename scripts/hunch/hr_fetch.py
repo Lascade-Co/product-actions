@@ -15,8 +15,11 @@ import time
 
 import requests
 
+from hr_model import START
+
 HOST = "https://us.posthog.com"
 PROJECT = "701052"
+APP_ONLY = "AND properties.$lib = 'posthog-kmp'"
 QUERY_LIMIT = 50000
 
 
@@ -31,17 +34,18 @@ class FetchError(Exception):
 def query_sql(report_date: dt.date) -> dict[str, str]:
     """The report's last full UTC day is the day before its Pacific send date."""
     start = report_date - dt.timedelta(days=15)
+    launch = f"toDateTime('{START.isoformat()} 00:00:00', 'UTC')"
     cutoff = f"toDateTime('{report_date.isoformat()} 00:00:00', 'UTC')"
     return {
         "cohorts": f"""
 WITH p AS (
     SELECT person_id,
            groupUniqArray(toDate(toTimeZone(timestamp, 'UTC'))) AS days,
-           min(toDate(toTimeZone(timestamp, 'UTC'))) AS d0,
-           argMin(ifNull(toString(properties.utm_medium), ''), timestamp) AS med
+           min(toDate(toTimeZone(timestamp, 'UTC'))) AS d0
     FROM events
     WHERE event = 'hunt_started'
-      AND timestamp >= toDateTime('2026-10-31 00:00:00', 'UTC')
+      {APP_ONLY}
+      AND timestamp >= {launch}
       AND timestamp < {cutoff}
     GROUP BY person_id
 )
@@ -49,8 +53,7 @@ SELECT d0, count() AS n,
        countIf(has(days, d0 + 1)) AS d1,
        countIf(has(days, d0 + 7)) AS d7,
        countIf(has(days, d0 + 15)) AS d15,
-       countIf(has(days, d0 + 30)) AS d30,
-       countIf(med = 'paid') AS paid
+       countIf(has(days, d0 + 30)) AS d30
 FROM p
 GROUP BY d0
 ORDER BY d0
@@ -59,22 +62,22 @@ LIMIT {QUERY_LIMIT}
         "days": f"""
 WITH first_plays AS (
     SELECT person_id,
-           min(toDate(toTimeZone(timestamp, 'UTC'))) AS d0,
-           argMin(ifNull(toString(properties.utm_medium), ''), timestamp) AS med
+           min(toDate(toTimeZone(timestamp, 'UTC'))) AS d0
     FROM events
     WHERE event = 'hunt_started'
-      AND timestamp >= toDateTime('2026-10-31 00:00:00', 'UTC')
+      {APP_ONLY}
+      AND timestamp >= {launch}
       AND timestamp < {cutoff}
     GROUP BY person_id
 )
 SELECT toDate(toTimeZone(timestamp, 'UTC')) AS day,
        uniqExactIf(events.person_id, event = 'hunt_started') AS players,
        uniqExactIf(events.person_id, event = 'hunt_started' AND first_plays.d0 = day) AS new_players,
-       uniqExactIf(events.person_id, event = 'hunt_started' AND first_plays.d0 = day AND first_plays.med = 'paid') AS new_paid,
        uniqExactIf(events.person_id, event = 'hunt_completed' AND properties.mode = 'daily') AS daily_players
 FROM events
 LEFT JOIN first_plays ON events.person_id = first_plays.person_id
 WHERE event IN ('hunt_started', 'hunt_completed')
+  {APP_ONLY}
   AND timestamp >= toDateTime('{start.isoformat()} 00:00:00', 'UTC')
   AND timestamp < {cutoff}
 GROUP BY day
@@ -92,6 +95,7 @@ FROM (
            max(toInt64OrZero(toString(properties.streak))) AS streak
     FROM events
     WHERE event = 'hunt_completed' AND properties.mode = 'daily'
+      {APP_ONLY}
       AND timestamp >= toDateTime('{start.isoformat()} 00:00:00', 'UTC')
       AND timestamp < {cutoff}
     GROUP BY day, person_id
