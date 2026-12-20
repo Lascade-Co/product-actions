@@ -34,6 +34,44 @@ class MainBuildTests(unittest.TestCase):
         self.assertIn(" · Wed, Oct 21 — ", subject)
         return subject, html
 
+    def test_credit_snapshot_tracks_product_contents_at_the_same_path(self):
+        main = self._load("container_credits")
+        packs = json.loads((ROOT / "data/container_credits.json").read_text())
+        env = {"ADAPTY_KEY_MARINERADAR": "fixture-api-key"}
+        with tempfile.TemporaryDirectory(dir=ROOT / "scripts/container_credits") as tmp, \
+                contextlib.chdir(tmp), patch.dict(os.environ, env, clear=True), \
+                patch.object(main, "fetch_credit_revenue") as fetch, \
+                patch.object(main, "write_preview") as preview:
+            # On the first of the month the day and MTD share one fetch.
+            fetch.side_effect = [{"total_revenue": 3}, {"total_revenue": 5}]
+            for pack, amount in [(packs[0], 3), (packs[1], 5), (packs[0], 3)]:
+                Path("packs.json").write_text(json.dumps([pack]))
+                main.main(["--report-date", "2026-12-02", "--products", "packs.json",
+                           "--snapshot-dir", "snapshots", "--dry-run"])
+                self.assertIn(f"${amount}.00 net revenue", preview.call_args.args[3])
+                self.assertIn(pack["name"], preview.call_args.args[3])
+            self.assertEqual(fetch.call_count, 2)
+            snapshots = list(Path("snapshots").glob("*.json"))
+            self.assertEqual(len(snapshots), 2)
+            for path in snapshots:
+                self.assertNotIn("fixture-api-key", path.name + path.read_text())
+
+    def test_conversion_snapshot_tracks_lookback_and_apps(self):
+        main = self._load("conversion")
+        apps = json.loads((ROOT / "data/conversion_apps.json").read_text())
+        env = {app["api_key_env"]: "fixture" for app in apps}
+        with tempfile.TemporaryDirectory(dir=ROOT / "scripts/conversion") as tmp, \
+                contextlib.chdir(tmp), patch.dict(os.environ, env, clear=True), \
+                patch.object(main, "fetch_install_to_paid", return_value={"cohorts": []}) as fetch, \
+                patch.object(main, "write_preview") as preview:
+            for app, days in [(apps[0], 14), (apps[0], 7), (apps[1], 7), (apps[0], 14)]:
+                Path("apps.json").write_text(json.dumps([app]))
+                main.main(["--report-date", "2026-12-02", "--apps", "apps.json",
+                           "--lookback", str(days), "--snapshot-dir", "snapshots", "--dry-run"])
+                self.assertIn(f"({days} days)", preview.call_args.args[3])
+                self.assertIn(app["name"], preview.call_args.args[3])
+            self.assertEqual(fetch.call_count, 3)
+
     def test_revenue_uses_report_window_and_same_month_upper_bound(self):
         main = self._load("revenue")
         calls = []
@@ -87,22 +125,27 @@ class MainBuildTests(unittest.TestCase):
     def test_dubai_editions_share_one_read_and_keep_delivery_day(self):
         # Run the real argument builder and both --dry-run mains. Each fixture
         # response changes if requested again, as payments to date can do.
+        both = ("pt", "ist")
         cases = [
-            ("schedule", "2026-12-19"),
-            ("manual", "2026-12-20"),  # dry previews include silenced PT
-            ("recovery", "2026-12-01"),
-            ("manual", "2027-01-01"),
-            ("schedule", "2027-01-04"),  # PT handover
+            ("schedule", "2026-12-19", both),
+            ("schedule", "2026-12-20", ("ist",)),
+            ("manual", "2026-12-20", both),  # dry previews include silenced PT
+            ("recovery", "2026-12-01", both),
+            ("manual", "2027-01-01", both),
+            ("recovery", "2027-01-03", ("ist",)),
+            ("manual", "2027-01-03", both),
+            ("schedule", "2027-01-04", both),  # PT handover
+            ("recovery", "2027-01-04", both),
         ]
         env = {"ADAPTY_KEY_MARINERADAR": "fixture", "GITHUB_ACTIONS": "false"}
-        for kind, delivery in cases:
+        for kind, delivery, expected in cases:
             for digest in ("conversion", "container_credits"):
                 with self.subTest(kind=kind, delivery=delivery, digest=digest), \
                         tempfile.TemporaryDirectory(dir=ROOT / "scripts" / "conversion") as tmp, \
                         contextlib.chdir(tmp), patch.dict(os.environ, env, clear=True):
-                    self._check_editions(kind, delivery, digest)
+                    self._check_editions(kind, delivery, digest, expected)
 
-    def _check_editions(self, kind, delivery, digest):
+    def _check_editions(self, kind, delivery, digest, expected):
         main = self._load(digest)
         day = date.fromisoformat(delivery) - timedelta(days=1)
         filename = workflow.workflow_for(digest)
@@ -124,16 +167,17 @@ class MainBuildTests(unittest.TestCase):
                 body = {"data": {field: {"data": rows}}}
             return Mock(status_code=200, **{"json.return_value": body})
 
-        previews = []
-        for edition in ("ist", "pt"):
+        previews = {}
+        # Cron gates one edition per run. Dispatch can return multiple jobs.
+        for requested in (("ist", "pt") if kind == "schedule" else ("both",)):
             now = datetime.fromisoformat(delivery + "T14:00:00+00:00")
-            env = {"WORKFLOW": filename, "INPUT_EDITION": edition, "GITHUB_RUN_ATTEMPT": "1",
+            env = {"WORKFLOW": filename, "INPUT_EDITION": requested, "GITHUB_RUN_ATTEMPT": "1",
                    "GITHUB_REF": "refs/heads/main"}
             if kind == "schedule":
                 pt, ist, _ = workflow.WORKFLOWS[filename]
-                env.update(EVENT="schedule", SCHEDULE=(f"{pt} 3,6,9 * * *" if edition == "pt"
+                env.update(EVENT="schedule", SCHEDULE=(f"{pt} 3,6,9 * * *" if requested == "pt"
                                                        else f"{ist} 13,16,19 * * *"))
-                now -= timedelta(hours=10 if edition == "pt" else 18)
+                now -= timedelta(hours=10 if requested == "pt" else 18)
             elif kind == "recovery":
                 env.update(RECOVERY="true", INPUT_DATE=delivery)
                 now += timedelta(days=4)
@@ -141,25 +185,38 @@ class MainBuildTests(unittest.TestCase):
                 env.update(DRY_RUN="true")
             env["RUN_CREATED_AT"] = now.isoformat()
             gate = workflow.settings(env, now)
-            self.assertEqual(gate["report_date"], delivery)
-            job = workflow.settings(dict(env, DIGEST=digest, REPORT_DATE=gate["report_date"]), now)
-            argv = workflow.digest_args(digest, job)[2:]
-            self.assertIn("--dry-run", argv)
-            self.assertEqual(argv[argv.index("--report-date") + 1], delivery)
-            self.assertEqual(argv[argv.index("--data-date") + 1], day.isoformat())
-            with patch("requests.post", side_effect=post), patch.object(main, "send_digest") as send:
-                main.main([str(ROOT / a) if a.startswith("data/") else a for a in argv])
-                send.assert_not_called()
-            previews.append((Path("out") / f"{digest}-{edition}.html").read_text())
-        self.assertEqual(previews[0], previews[1])
+            matrix = json.loads(gate["editions"])
+            self.assertEqual(matrix, [{"edition": e, "report_date": delivery}
+                                      for e in expected if requested in ("both", e)])
+            self.assertEqual(gate["dormant"], "false" if matrix else "true")
+            self.assertEqual(gate["mode"], "dry" if kind == "manual" else "real")
+            if kind == "schedule":
+                self.assertEqual(gate["report_date"], delivery if matrix else "")
+            for row in matrix:
+                edition = row["edition"]
+                job = workflow.settings(dict(env, DIGEST=digest, INPUT_EDITION=edition,
+                                             REPORT_DATE=row["report_date"]), now)
+                self.assertEqual(job["dormant"], "false")
+                self.assertEqual(json.loads(job["editions"]), [row])
+                argv = workflow.digest_args(digest, job)[2:]
+                self.assertIn("--dry-run", argv)
+                self.assertEqual(argv[argv.index("--report-date") + 1], delivery)
+                self.assertEqual(argv[argv.index("--data-date") + 1], day.isoformat())
+                with patch("requests.post", side_effect=post), patch.object(main, "send_digest") as send:
+                    main.main([str(ROOT / a) if a.startswith("data/") else a for a in argv])
+                    send.assert_not_called()
+                previews[edition] = (Path("out") / f"{digest}-{edition}.html").read_text()
+        self.assertEqual(set(previews), set(expected))
+        if "pt" in expected:
+            self.assertEqual(previews["ist"], previews["pt"])
         if digest == "conversion":
             self.assertEqual(reads, [[(day - timedelta(days=13)).isoformat(), day.isoformat()]])
-            self.assertIn("1 paid to date", previews[0])
+            self.assertIn("1 paid to date", previews["ist"])
         else:
             self.assertEqual(reads, [[day.isoformat(), day.isoformat()]] * 2
                              + [[day.replace(day=1).isoformat(), day.isoformat()]] * 2)
-            self.assertIn("$3.00 net revenue", previews[0])
-            self.assertIn(f"{long_date(day)} · Dubai calendar day", previews[0])
+            self.assertIn("$3.00 net revenue", previews["ist"])
+            self.assertIn(f"{long_date(day)} · Dubai calendar day", previews["ist"])
 
 
 if __name__ == "__main__":

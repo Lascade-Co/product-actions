@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -263,26 +264,29 @@ def data_date_for(report_date, delivery_tz, data_tz):
     return cutoff.astimezone(ZoneInfo(data_tz)).date() - dt.timedelta(days=1)
 
 
-def frozen_model(directory, digest, data_date, build):
-    """Build once per Dubai day for editions sharing a private snapshot directory.
+def frozen_model(directory, digest, data_date, build, **inputs):
+    """Build once per Dubai day and set of resolved inputs in a shared directory.
 
     Only the render model is stored, including unavailable figures.
     Production runners do not yet share this directory. Settle sharing before
     the 4 January 2027 PT handover.
     """
     if directory is None:
-        return build()
+        return build(data_date, **inputs)
 
     import fcntl
     import tempfile
 
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = directory / f"{digest}-{data_date.isoformat()}.json"
+    # Hash the exact inputs used by the builder. They can include credentials,
+    # so only the fingerprint belongs in the filename.
+    fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    path = directory / f"{digest}-{data_date.isoformat()}-{fingerprint}.json"
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if path.exists():
             return json.loads(path.read_text(encoding="utf-8"))
-        model = build()
+        model = build(data_date, **inputs)
         # Only publish a complete model. A failed write must never look like a
         # missing series or give a later edition a partially written total.
         with tempfile.TemporaryDirectory(dir=directory) as staging:

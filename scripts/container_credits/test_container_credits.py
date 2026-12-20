@@ -111,6 +111,28 @@ def test_fractional_count_invalidates_count_chart_only():
     assert all(p["count"] is None for p in data["products"].values())
 
 
+@pytest.mark.parametrize("title", [None, 42, "", "   "])
+def test_unidentifiable_sale_invalidates_revenue_instead_of_reporting_zero(title):
+    revenue = chart("net_revenue")
+    revenue.json.return_value["data"]["net_revenue"]["data"].append(
+        {"title": title, "value": 16.18})
+    data = fetch(revenue, chart("common", 1))
+    tail, html = render(build_model(PRODUCTS, data, data, DAY))
+    assert tail == "n/a (1 purchase)"
+    assert "n/a net revenue" in html
+    assert "$0.00" not in html
+
+
+def test_invalid_value_for_an_unrelated_product_does_not_hide_pack_revenue():
+    revenue = chart("net_revenue", 16.18)
+    revenue.json.return_value["data"]["net_revenue"]["data"][-1]["value"] = float("nan")
+    data = fetch(revenue, chart("common", 1))
+    tail, html = render(build_model(PRODUCTS, data, data, DAY))
+    assert tail == "$16.18 (1 purchase)"
+    assert ">$16.18</td>" in html
+    assert "n/a" not in html
+
+
 def test_missing_key_fails_before_preview(monkeypatch):
     monkeypatch.delenv("ADAPTY_KEY_MARINERADAR", raising=False)
     with patch.object(container_credits_main, "write_preview") as preview, \

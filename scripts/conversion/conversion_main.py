@@ -22,14 +22,12 @@ from conversion_render import render
 LOOKBACK_DAYS = 14
 
 
-def _build(apps_path, lookback, data_date, data_tz):
+def _build(data_date, apps, lookback, data_tz, api_keys):
     date_to = data_date.isoformat()
     date_from = (data_date - timedelta(days=lookback - 1)).isoformat()
-    with open(apps_path, encoding="utf-8") as source:
-        apps = json.load(source)
     app_data = {}
     for app in apps:
-        api_key = os.environ.get(app["api_key_env"], "")
+        api_key = api_keys[app["api_key_env"]]
         if not api_key:
             continue
         mask(api_key)
@@ -59,8 +57,11 @@ def main(argv=None):
     data_tz = digest["data_tz"]
     data_date = args.data_date or data_date_for(report_date, tz, data_tz)
 
-    model = frozen_model(args.snapshot_dir, "conversion", data_date,
-                         lambda: _build(args.apps, args.lookback, data_date, data_tz))
+    with open(args.apps, encoding="utf-8") as source:
+        apps = json.load(source)
+    api_keys = {app["api_key_env"]: os.environ.get(app["api_key_env"], "") for app in apps}
+    model = frozen_model(args.snapshot_dir, "conversion", data_date, _build,
+                         apps=apps, lookback=args.lookback, data_tz=data_tz, api_keys=api_keys)
     tail, html = render(model)
     title = subject(digest["name"], report_date, tail)
     if args.dry_run:

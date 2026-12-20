@@ -69,14 +69,18 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="Asia/
                 raise ValueError("invalid chart data")
             values = {}
             for item in rows:
-                cfg_id = name_to_id.get(item["title"])
+                title = item["title"]
+                if not isinstance(title, str) or not title.strip():
+                    raise ValueError("invalid chart title")
+                cfg_id = name_to_id.get(title)
+                if cfg_id is None:
+                    continue
                 if cfg_id in values or isinstance(item["value"], bool):
                     raise ValueError("ambiguous chart row")
                 value = float(item["value"])
                 if not math.isfinite(value) or (key == "count" and not value.is_integer()):
                     raise ValueError("invalid chart value")
-                if cfg_id is not None:
-                    values[cfg_id] = value if key == "revenue" else int(value)
+                values[cfg_id] = value if key == "revenue" else int(value)
         except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError):
             print(f"adapty credit {chart_id}: request or chart failed")
             continue
