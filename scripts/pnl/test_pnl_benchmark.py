@@ -11,6 +11,7 @@ from pnl_benchmark import (
     comparison,
     decode_benchmark,
     displayed_net,
+    safe_reason,
 )
 from pnl_money import Amount, Unavailable
 
@@ -101,7 +102,8 @@ class BenchmarkReportTest(unittest.TestCase):
         self.benchmark = decode_benchmark(encoded())
 
     def test_mirrors_live_source_windows(self):
-        report = benchmark_report(self.benchmark, date(2026, 8, 10))
+        report = benchmark_report(self.benchmark, date(2026, 8, 10),
+                                  cutoffs={"App Store": date(2026, 8, 9)})
         self.assertEqual(report["revenue"]["App Store"], Amount(Decimal("92.25")))
         self.assertEqual(report["revenue"]["Play Store"], Amount(Decimal("202.50")))
         self.assertEqual(report["revenue"]["Web (Stripe)"], Amount(Decimal("42.50")))
@@ -114,11 +116,69 @@ class BenchmarkReportTest(unittest.TestCase):
         report = benchmark_report(feb, date(2026, 8, 31))
         self.assertEqual(report["through"], 28)
 
+    def test_inclusive_source_windows_match_both_sides_without_shortening_other_sources(self):
+        today = date(2026, 12, 5)
+        cutoffs = {
+            "App Store": date(2026, 12, 3), "Play Store": date(2026, 12, 2),
+            "Web (Stripe)": today, "Influencer": today,
+            "Google Ads": date(2026, 12, 4), "Meta Ads": date(2026, 12, 3),
+            "Apple Search Ads": date(2026, 12, 4),
+        }
+        for day, sections in self.benchmark["days"].items():
+            for amounts in sections.values():
+                for source in amounts:
+                    amounts[source] = Decimal(date.fromisoformat(day).day)
+        # Day n contributes n dollars. The first 2, 3, 4 and 5 days sum to
+        # 3, 6, 10 and 15 respectively.
+        live = {
+            "cutoffs": cutoffs,
+            "revenue": {
+                "App Store": Amount(Decimal(6)), "Play Store": Amount(Decimal(3)),
+                "Web (Stripe)": Amount(Decimal(15)),
+            },
+            "spend": {
+                "Influencer": Amount(Decimal(15)), "Google Ads": Amount(Decimal(10)),
+                "Meta Ads": Amount(Decimal(6)), "Apple Search Ads": Amount(Decimal(10)),
+            },
+        }
+        march = benchmark_report(self.benchmark, today, cutoffs=cutoffs)
+        self.assertEqual(march["revenue"], live["revenue"])
+        self.assertEqual(march["spend"], live["spend"])
+        self.assertEqual(march["through"], 5)
+        self.assertEqual(comparison(live, self.benchmark, today)["value"], Amount(Decimal(0)))
+
+
+class CoverageReasonTest(unittest.TestCase):
+    def test_public_wording_for_each_coverage_state(self):
+        for raw, expected in {
+            "App Store: malformed monetary row": "incomplete sales report",
+            "Play Store: malformed monetary row": "incomplete monetary report",
+            "no published ad days for one or more accounts": "no published ad days for one or more accounts",
+            "missing spend rows estimated at $0": "missing spend rows estimated at $0",
+            "incomplete daily spend": "incomplete daily spend",
+            "App Store: no published days in the window yet": "no published days yet",
+            "App Store: invalid report layout": "sales report layout changed",
+            "publication more than one day behind": "publication more than one day behind",
+            "no covered days yet": "no covered days yet",
+            "Play Store: no covered sales days": "no complete sales days yet",
+            "Play Store: no sales report": "sales report unavailable",
+            "Play Store: invalid sales layout": "sales report layout changed",
+            "trailing sales days excluded": "trailing sales days excluded",
+            "outside PNL’s current month": "outside PNL’s current month",
+            "ad account timezone unavailable": "ad account timezone unavailable",
+            "no closed ad days yet": "no closed ad days yet",
+            "Apple Search Ads: ad account timezone unavailable": "ad account timezone unavailable",
+        }.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(safe_reason(Unavailable(raw)), expected)
+                self.assertEqual(safe_reason(Unavailable(raw + " private")), "source unavailable")
+
 
 class ComparisonTest(unittest.TestCase):
     def setUp(self):
         self.benchmark = decode_benchmark(encoded())
         self.report = {
+            "cutoffs": {"App Store": date(2026, 8, 9)},
             "revenue": {
                 "App Store": Amount(Decimal("100")),
                 "Play Store": Amount(Decimal("200")),
@@ -142,6 +202,7 @@ class ComparisonTest(unittest.TestCase):
 
     def test_exclusions_affect_both_sides_but_leave_the_headline_whole(self):
         today = date(2026, 12, 10)
+        self.report["cutoffs"]["App Store"] = today.replace(day=9)
         for exclusions, current, reference, difference in (
             (["Web (Stripe)"], "220", "207", "13"),
             (["Apple Search Ads"], "290", "278", "12"),
@@ -158,6 +219,7 @@ class ComparisonTest(unittest.TestCase):
 
     def test_excluded_unavailable_source_does_not_block_comparison(self):
         benchmark = decode_benchmark(encoded(payload(exclusions=["Web (Stripe)"])))
+        self.report["cutoffs"]["App Store"] = date(2026, 12, 9)
         self.report["revenue"]["Web (Stripe)"] = Unavailable("missing invoice")
         result = comparison(self.report, benchmark, date(2026, 12, 10))
         self.assertEqual(result["current_net"], Amount(Decimal("220")))

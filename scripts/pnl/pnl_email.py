@@ -4,12 +4,12 @@ from datetime import date
 
 import email_shell as E
 from pnl_email_chart import chart_block, chart_text
-from pnl_money import Amount, SourceValue, format_delta_usd, format_usd, headline
+from pnl_money import Amount, SourceValue, format_delta_usd, format_usd, headline, spend_label
 from pnl_telegram import report_notes
 
 TITLE = "Marketing net"
 PLAY_NOTE = (
-    "Play Store revenue is an estimate based on this month’s sales and the share "
+    "Play Store revenue is an estimate based on reported sales and the share "
     "of sales paid out in the last settled month."
 )
 
@@ -38,22 +38,26 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
     net_label = "Partial net" if partial else "Net"
     gap = format_delta_usd(delta.usd) if isinstance(delta, Amount) else "unavailable"
     wording, colour = _march(delta)
-    subject_line = summary = "Net unavailable"
+    prefix = f"{TITLE} · {today:%a} {today.day} {today:%b} · "
+    summary = "Net unavailable"
+    subject = prefix + summary
     if isinstance(totals.net, Amount):
         headline_text = f"{net_label} {net}" if partial else net
-        subject_line = summary = f"{headline_text}, {wording}"
+        summary = f"{headline_text}, {wording}"
+        subject = f"{prefix}{headline_text} · {wording}"
         if report.get("benchmark_exclusions") and isinstance(delta, Amount):
             full = headline_text if partial else f"{net} net"
             comparable = comparison["current_net"].usd
-            march = comparison["reference_net"].usd
             basis = f"Comparable net {format_usd(comparable)}"
             summary = f"{full} · {basis}, {wording}"
-            # Keep the ordinary subject readable at a glance on a phone.
-            # Spend the extra words only when the two nets straddle March.
+            # The subject gives two separate facts, the net and the gap from
+            # March. Repeating both totals every day obscures them on a phone.
+            # Keep the basis in the preheader and text, and spell out both
+            # directions in the subject only when the nets straddle March.
+            march = comparison["reference_net"].usd
             if totals.net.usd < march < comparable or comparable < march < totals.net.usd:
                 direction = "above" if totals.net.usd > march else "below"
-                subject_line = f"{full} is {direction} March · {basis} is {wording}"
-    subject = f"{TITLE} · {today:%a, %d %b} — {subject_line}"
+                subject = f"{prefix}{full} is {direction} March · {basis} is {wording}"
 
     # Keep the amount cards short enough for the shell's fixed-width mobile row.
     grid = E.stat_grid([
@@ -79,7 +83,8 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
         ("Revenue", totals.revenue, totals.revenue_total),
         ("Spend", totals.spend, totals.spend_total),
     ):
-        rows = [(name, _shown(value)) for name, value in sources.items()]
+        rows = [(spend_label(report, name) if title == "Spend" else name, _shown(value))
+                for name, value in sources.items()]
         rows.append(("Total", _shown(total)))
         body.append(E.cell(E.table([title, "USD"], rows, aligns=["left", "right"])))
         text.extend(["", title])

@@ -115,7 +115,7 @@ class FetchHeadSpendDailyTest(unittest.TestCase):
             )
 
         result = fetch_head_spend_daily(
-            "https://pnl.example", "secret", "H", date(2026, 8, 3), get=get
+            "https://pnl.example", "secret", "H", date(2026, 8, 3), pnl_today=date(2026, 8, 4), get=get
         )
         self.assertEqual(seen, [1, 2, 3])
         self.assertEqual(
@@ -135,6 +135,15 @@ class FetchHeadSpendDailyTest(unittest.TestCase):
             )
 
         result = fetch_head_spend_daily(
-            "https://pnl.example", "secret", "H", date(2026, 8, 3), get=get
+            "https://pnl.example", "secret", "H", date(2026, 8, 3), pnl_today=date(2026, 8, 4), get=get
         )
         self.assertIsInstance(result, Unavailable)
+
+    def test_recovery_cannot_book_another_month_or_year(self):
+        for day in (date(2026, 12, 30), date(2026, 1, 1)):
+            with self.subTest(day=day):
+                result = fetch_head_spend_daily(
+                    "https://pnl.example", "secret", "H", day, pnl_today=date(2027, 1, 2),
+                    get=lambda *a, **kw: self.fail("must reject before any request"),
+                )
+                self.assertEqual(result, Unavailable("outside PNL’s current month"))

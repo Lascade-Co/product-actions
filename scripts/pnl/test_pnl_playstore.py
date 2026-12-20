@@ -2,7 +2,7 @@ import unittest
 from datetime import date
 from decimal import Decimal
 
-from pnl_fx import RateTable, build_rate_table
+from pnl_fx import RateTable, build_rate_table, rate_date
 from pnl_money import Amount, Unavailable
 from pnl_playstore import (
     derive_net_factor,
@@ -97,7 +97,9 @@ class FetchPlayStoreTest(unittest.TestCase):
 
     def _files(self):
         return {
-            "sales/salesreport_202608.zip": "\n".join([SALES_HEADER, "2026-08-01,300,USD,Charged"]),
+            "sales/salesreport_202608.zip": "\n".join([
+                SALES_HEADER, "2026-08-01,300,USD,Charged", "2026-08-02,99,USD,Charged",
+            ]),
             "sales/salesreport_202607.zip": "\n".join([SALES_HEADER, "2026-07-01,200,USD,Charged"]),
             "earnings/earnings_202607_555-1.zip": "\n".join(
                 [EARNINGS_HEADER, '"Jul 1, 2026",140,USD,Charge']
@@ -116,6 +118,7 @@ class FetchPlayStoreTest(unittest.TestCase):
             SALES_HEADER,
             "2026-08-01,100,USD,Charged",
             "2026-08-02,200,USD,Charged",
+            "2026-08-04,99,USD,Charged",
         ])
         result = fetch_playstore_daily(
             self.config, date(2026, 8, 3), self.table, storage=FakeStorage(files)
@@ -125,6 +128,115 @@ class FetchPlayStoreTest(unittest.TestCase):
             date(2026, 8, 2): Decimal("140.0"),
             date(2026, 8, 3): Decimal("0.0"),
         })
+
+    def test_raw_charged_dates_set_coverage_before_zero_fill(self):
+        files = self._files()
+        files["sales/salesreport_202608.zip"] = "\n".join([
+            SALES_HEADER,
+            "2026-08-01,100,USD,Charged",
+            "2026-08-04,500,USD,Charged",
+            "2026-08-03,-10,USD,Refund",
+        ])
+        daily = fetch_playstore_daily(
+            self.config, date(2026, 8, 10), self.table, storage=FakeStorage(files)
+        )
+        self.assertEqual(daily, {
+            date(2026, 8, 1): Decimal("70"),
+            date(2026, 8, 2): Decimal("0"),
+            date(2026, 8, 3): Decimal("-7"),
+        })
+        self.assertEqual(max(daily), date(2026, 8, 3))
+
+    def test_recovery_caps_sales_at_report_day_even_if_more_dates_have_published(self):
+        files = self._files()
+        files["sales/salesreport_202608.zip"] += "\n2026-08-05,200,USD,Charged"
+        daily = fetch_playstore_daily(
+            self.config, date(2026, 8, 1), self.table, storage=FakeStorage(files)
+        )
+        self.assertEqual(daily, {date(2026, 8, 1): Decimal("210")})
+
+    def test_rollover_uses_run_fx_date_for_both_sides_of_calibration_and_report_sales(self):
+        files = {
+            "sales/salesreport_202611.zip": "\n".join([SALES_HEADER, "2026-11-01,10,EUR,Charged"]),
+            "earnings/earnings_202611_555-1.zip": "\n".join([
+                EARNINGS_HEADER, '"Nov 1, 2026",5,GBP,Charge',
+            ]),
+            "sales/salesreport_202612.zip": "\n".join([
+                SALES_HEADER, "2026-12-30,24,AUD,Charged", "2026-12-31,8,AUD,Charged",
+            ]),
+        }
+        requested = {}
+
+        def fx(code, day):
+            requested[code] = day
+            return {"EUR": Decimal("2"), "GBP": Decimal("3"), "AUD": Decimal("0.5")}[code]
+
+        table = build_rate_table([], rate_date(date(2027, 1, 2)), fetch=fx)
+        daily = fetch_playstore_daily(
+            self.config, date(2026, 12, 31), table, storage=FakeStorage(files)
+        )
+        self.assertEqual(requested, dict.fromkeys(["EUR", "GBP", "AUD"], date(2027, 1, 1)))
+        self.assertEqual(max(daily), date(2026, 12, 30))
+        # November factor = 15 / 20, covered December sales = 12 USD.
+        self.assertEqual(sum(daily.values()), Decimal("9"))
+
+    def test_month_end_closes_with_later_sales_evidence_but_never_includes_its_money(self):
+        files = self._files()
+        files["sales/salesreport_202612.zip"] = "\n".join([
+            SALES_HEADER, "2026-12-30,50,USD,Charged", "2026-12-31,30,USD,Charged",
+        ])
+        # A later file name alone proves nothing. Its rows are evidence only
+        # and excluded even if they would otherwise need a missing FX rate.
+        for later, end, total in (
+            ([], 30, 35),
+            (["2027-01-01,90,XYZ,Charged"], 31, 56),
+            (["2027-01-01,10,USD,Charged", "2027-01-02,20,USD,Charged"], 31, 56),
+        ):
+            with self.subTest(later=later):
+                files["sales/salesreport_202701.zip"] = "\n".join([SALES_HEADER, *later])
+                daily = fetch_playstore_daily(
+                    self.config, date(2026, 12, 31), self.table, storage=FakeStorage(files)
+                )
+                self.assertEqual(list(daily), [date(2026, 12, n) for n in range(1, end + 1)])
+                self.assertEqual(sum(daily.values()), Decimal(total))
+                self.assertFalse(self.table.missing)
+
+    def test_one_bad_sale_refuses_the_report_before_coverage(self):
+        for bad in (
+            "invalid,4,USD,Charged",
+            "2026-08-02,invalid,USD,Charged",
+            "2026-08-02,,USD,Charged",
+            "2026-08-02,Infinity,USD,Charged",
+            "2026-08-02,NaN,USD,Charged",
+            "2026-08-02,10,,Charged",
+            '2026-08-02,"1,00",USD,Charged',
+            "2026-08-02,10,USD",
+            "2026-08-02,10,USD,Charged,extra",
+        ):
+            with self.subTest(row=bad):
+                files = self._files()
+                files["sales/salesreport_202608.zip"] = "\n".join([
+                    SALES_HEADER, "2026-08-01,10,USD,Charged", bad, "2026-08-03,20,USD,Charged",
+                ])
+                result = fetch_playstore_daily(
+                    self.config, date(2026, 8, 3), self.table, storage=FakeStorage(files)
+                )
+                self.assertEqual(result, Unavailable("Play Store: malformed monetary row"))
+
+    def test_malformed_calibration_or_next_month_cannot_distort_the_estimate(self):
+        for name, bad in (
+            ("sales/salesreport_202607.zip", "2026-07-01,invalid,USD,Charged"),
+            ("earnings/earnings_202607_555-1.zip", '"Jul 1, 2026",,USD,Charge'),
+            ("sales/salesreport_202609.zip", "2026-09-02,invalid,USD,Charged"),
+        ):
+            with self.subTest(name=name):
+                files = self._files()
+                files["sales/salesreport_202609.zip"] = SALES_HEADER + "\n2026-09-01,10,USD,Charged"
+                files[name] += "\n" + bad
+                result = fetch_playstore_daily(
+                    self.config, date(2026, 8, 31), self.table, storage=FakeStorage(files)
+                )
+                self.assertEqual(result, Unavailable("Play Store: malformed monetary row"))
 
     def test_no_factor_excludes_play_and_says_so(self):
         files = self._files()
@@ -139,11 +251,25 @@ class FetchPlayStoreTest(unittest.TestCase):
         result = fetch_playstore(self.config, date(2026, 8, 10), self.table, storage=FakeStorage(files))
         self.assertIsInstance(result, Unavailable)
 
-    def test_report_present_but_no_rows_yet_is_a_real_zero(self):
-        files = self._files()
-        files["sales/salesreport_202608.zip"] = SALES_HEADER
-        result = fetch_playstore(self.config, date(2026, 8, 10), self.table, storage=FakeStorage(files))
-        self.assertEqual(result, Amount(Decimal("0")))
+    def test_empty_or_first_day_only_has_no_covered_sales_days(self):
+        for text in (SALES_HEADER, SALES_HEADER + "\n2026-08-01,30,USD,Charged"):
+            with self.subTest(text=text):
+                files = self._files()
+                files["sales/salesreport_202608.zip"] = text
+                result = fetch_playstore(
+                    self.config, date(2026, 8, 10), self.table, storage=FakeStorage(files)
+                )
+                self.assertEqual(result, Unavailable("Play Store: no covered sales days"))
+
+    def test_wrong_layout_or_month_cannot_establish_coverage(self):
+        for text in ("Changed Header", SALES_HEADER + "\n2026-09-01,30,USD,Charged"):
+            with self.subTest(text=text):
+                files = self._files()
+                files["sales/salesreport_202608.zip"] = text
+                result = fetch_playstore_daily(
+                    self.config, date(2026, 8, 10), self.table, storage=FakeStorage(files)
+                )
+                self.assertEqual(result, Unavailable("Play Store: invalid sales layout"))
 
     def test_a_currency_outside_any_seed_list_still_yields_a_factor(self):
         """The live failure: real months carry ~56 currencies.
@@ -164,7 +290,8 @@ class FetchPlayStoreTest(unittest.TestCase):
     def test_an_unpriceable_currency_names_itself_rather_than_shrinking_the_figure(self):
         files = self._files()
         files["sales/salesreport_202608.zip"] = "\n".join(
-            [SALES_HEADER, "2026-08-01,300,USD,Charged", "2026-08-02,99,XYZ,Charged"]
+            [SALES_HEADER, "2026-08-01,300,USD,Charged", "2026-08-02,99,XYZ,Charged",
+             "2026-08-03,100,USD,Charged"]
         )
         result = fetch_playstore(
             self.config, date(2026, 8, 10), self.table, storage=FakeStorage(files)

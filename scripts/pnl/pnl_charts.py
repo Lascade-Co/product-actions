@@ -1,8 +1,7 @@
 """Render daily and cumulative marketing-net comparison charts as PNGs.
 
-Charts use complete calendar days only: App Store reports stop at yesterday,
-so today's Play Store value is deliberately excluded. The summary card keeps
-its existing, fresher per-source windows; each chart states its own boundary.
+Both series stop at the last covered day. Only the projection extends beyond it.
+The summary card keeps the fresher per-source windows.
 """
 
 from __future__ import annotations
@@ -35,31 +34,17 @@ def _month_days(value: date) -> int:
     return calendar.monthrange(value.year, value.month)[1]
 
 
-def _dates_through_yesterday(today: date) -> list[date]:
-    end = today - timedelta(days=1)
-    if (end.year, end.month) != (today.year, today.month):
-        return []
-    start = today.replace(day=1)
-    return [start + timedelta(days=index) for index in range((end - start).days + 1)]
-
-
 def build_marketing_net_chart_data(
     today: date,
     revenue: dict,
     spend: dict,
     benchmark: dict,
+    *,
+    cutoffs: dict[str, date] | None = None,
 ) -> dict:
     """Build graph-ready net series without ever plotting a partial source."""
     labels = categories(benchmark["exclusions"])
     revenue_labels, spend_labels = labels["revenue"], labels["spend"]
-    benchmark_daily = {}
-    for day_text, item in benchmark["days"].items():
-        day = date.fromisoformat(day_text).day
-        benchmark_daily[day] = (
-            sum((item["revenue"][label] for label in revenue_labels), Decimal("0"))
-            - sum((item["spend"][label] for label in spend_labels), Decimal("0"))
-        )
-
     unavailable = []
     sources = {
         **{label: revenue.get(label) for label in revenue_labels},
@@ -72,7 +57,13 @@ def build_marketing_net_chart_data(
             unavailable.append(f"{label}: {safe_reason(value)}")
 
     current_daily = {}
-    complete_dates = _dates_through_yesterday(today)
+    # A trailing unpublished day is outside the window. An interior gap is a
+    # real error and must still suppress both the series and the projection.
+    if cutoffs is None:
+        cutoffs = {label: max(rows) for label, rows in sources.items() if isinstance(rows, dict) and rows}
+    end = min(today, *(cutoffs.get(label, today) for label in sources))
+    start = today.replace(day=1)
+    complete_dates = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     if not unavailable and not complete_dates:
         unavailable.append("No complete current-month calendar day yet")
     if not unavailable:
@@ -100,6 +91,16 @@ def build_marketing_net_chart_data(
         running += value
         current_cumulative[day] = running
 
+    benchmark_daily = {}
+    for day_text, item in benchmark["days"].items():
+        day = date.fromisoformat(day_text).day
+        if day > end.day:
+            continue
+        benchmark_daily[day] = (
+            sum((item["revenue"][label] for label in revenue_labels), Decimal("0"))
+            - sum((item["spend"][label] for label in spend_labels), Decimal("0"))
+        )
+
     benchmark_cumulative = {}
     running = Decimal("0")
     for day in sorted(benchmark_daily):
@@ -115,10 +116,17 @@ def build_marketing_net_chart_data(
             for day in range(through, _month_days(today) + 1)
         }
 
+    through_label = end.strftime("%b %-d") if current_daily else None
+    if through_label and any(
+        getattr(spend[label], "estimated_from", None) and spend[label].estimated_from <= end
+        for label in spend_labels
+    ):
+        through_label += " (includes estimated ad spend)"
+
     return {
         "current_label": f"{today:%b %Y}",
         "benchmark_label": f"{benchmark['month']:%b %Y}",
-        "through_label": complete_dates[-1].strftime("%b %-d") if current_daily else None,
+        "through_label": through_label,
         "current_month_days": _month_days(today),
         "benchmark_month_days": _month_days(benchmark["month"]),
         "current_daily": current_daily,
@@ -318,11 +326,11 @@ def render_daily_marketing_net_png(data: dict) -> bytes:
     if data["current_daily"]:
         legend.insert(0, (data["current_label"], CURRENT, False))
     _legend(draw, legend)
-    maximum_day = max(data["current_month_days"], data["benchmark_month_days"])
+    maximum_day = max(data["benchmark_daily"], default=1)
     values = [*data["current_daily"].values(), *data["benchmark_daily"].values()]
     low, high = _axes(draw, values, maximum_day)
     baseline = _y(Decimal("0"), low, high)
-    slot = (RIGHT - LEFT) / max(maximum_day - 1, 1)
+    slot = (RIGHT - LEFT) / max(maximum_day - 1, 10)
     bar_width = max(slot * 0.28, 3)
     for day in range(1, maximum_day + 1):
         centre = _x(day, maximum_day)

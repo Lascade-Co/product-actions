@@ -57,10 +57,15 @@ def fetch_head_spend_daily(
     api_key: str,
     head: str,
     today: date,
+    *,
+    pnl_today: date,
     get: Optional[Callable] = None,
 ):
     """Fetch exact current-month spend per calendar day from PNL."""
+    # The API only accepts a day number, with no month or year selector.
     first = today.replace(day=1)
+    if first != pnl_today.replace(day=1):
+        return Unavailable("outside PNL’s current month")
     dates = [first + timedelta(days=index) for index in range((today - first).days + 1)]
     result = {}
     for current in dates:

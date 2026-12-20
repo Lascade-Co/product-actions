@@ -1,24 +1,35 @@
 """Meta Ads month-to-date spend from the Graph API.
 
-Explicit include list: only the accounts named in ``account_ids`` count. One
-account failing degrades only itself — the others still contribute.
+Only the accounts named in ``account_ids`` count. Every account must answer
+before we can compare their aggregate with the benchmark.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Callable, Optional
 
 import requests
 
+from pnl_ad_days import DailyAdSpend, spend_window
 from pnl_fx import RateTable, convert_all
 from pnl_money import Amount, SourceValue, Unavailable, to_decimal
 
 API_VERSION = "v26.0"
 _BASE = f"https://graph.facebook.com/{API_VERSION}"
 _TIMEOUT = 120
+
+
+def _account_zone(token: str, account_id: str) -> str:
+    response = requests.get(
+        f"{_BASE}/act_{account_id}",
+        params={"fields": "timezone_name", "access_token": token},
+        timeout=_TIMEOUT,
+    )
+    response.raise_for_status()
+    return response.json()["timezone_name"]
 
 
 def _insights(token: str, account_id: str, start: date, end: date) -> list:
@@ -98,17 +109,31 @@ def fetch_meta_ads_daily(
     today: date,
     table: RateTable,
     insights: Optional[Callable[[str, str, date, date], list]] = None,
+    *,
+    now: datetime | None = None,
 ):
-    """Return current-month spend grouped by Meta's ``date_start``."""
+    """Use the slowest account's refresh window, even when its rows are sparse."""
     insights = insights or _daily_insights
     accounts = [str(value).replace("act_", "") for value in creds.get("account_ids", [])]
     if not accounts:
         return Unavailable("Meta Ads: no account ids configured")
 
+    zones = []
+    if now is not None:
+        try:
+            zones = [_account_zone(creds["token"], account) for account in accounts]
+        except Exception:
+            return Unavailable("ad account timezone unavailable")
+    today, ready = spend_window(today, now, zones)
+    if isinstance(ready, Unavailable):
+        return ready
     start = today.replace(day=1)
     by_day = {}
+    account_days = []
     failures = []
     for account_id in accounts:
+        days = set()
+        account_days.append(days)
         try:
             for row in insights(creds["token"], account_id, start, today):
                 day_text = row.get("date_start")
@@ -117,11 +142,12 @@ def fetch_meta_ads_daily(
                         f"Meta Ads: account {account_id} returned no date_start"
                     )
                 current = date.fromisoformat(day_text)
+                if row.get("spend") is None or not start <= current <= today:
+                    return Unavailable("incomplete daily spend")
                 code = row.get("account_currency", "USD")
                 bucket = by_day.setdefault(current, {})
-                bucket[code] = bucket.get(code, Decimal("0")) + to_decimal(
-                    row.get("spend", "0")
-                )
+                bucket[code] = bucket.get(code, Decimal("0")) + to_decimal(row["spend"])
+                days.add(current)
         except Exception as exc:
             failures.append(f"{account_id} ({type(exc).__name__})")
     if failures:
@@ -129,7 +155,7 @@ def fetch_meta_ads_daily(
 
     dates = [
         start + timedelta(days=index)
-        for index in range((today - start).days + 1)
+        for index in range((ready - start).days + 1)
     ]
     result = {}
     blocked_codes = set()
@@ -143,4 +169,4 @@ def fetch_meta_ads_daily(
         return Unavailable(
             f"Meta Ads: no USD rate for {', '.join(sorted(blocked_codes))}"
         )
-    return result
+    return DailyAdSpend(result, account_days)

@@ -66,8 +66,7 @@ def _strokes(bars, marks, strips, top, bottom):
 def _plot(data: dict) -> str:
     current = data["current_cumulative"]
     days = sorted(current)
-    # The PNG also plots a projection and the rest of the benchmark month.
-    # Neither belongs in the email or in the calculation of its shared scale.
+    # The projection belongs only in the PNG and must not affect this scale.
     bars = [current[day] for day in days]
     marks = [data["benchmark_cumulative"][day] for day in days]
     top, bottom = K.shared_scale(bars, marks)

@@ -13,9 +13,11 @@ from notify import escape
 from pnl_money import (
     Amount,
     SourceValue,
+    Unavailable,
     format_delta_usd,
     format_usd,
     headline,
+    spend_label,
 )
 
 _LIMIT = 4096
@@ -54,6 +56,8 @@ def _line(label: str, value: SourceValue) -> str:
 def report_notes(report: dict) -> list[str]:
     """Use the same comparison and scope disclosures on the card and in text."""
     notes = []
+    if report["spend"].get("Influencer") == Unavailable("outside PNL’s current month"):
+        notes.append(f"Influencer spend is missing for {report['month_label']}.")
     excluded = report.get("benchmark_exclusions")
     if excluded:
         notes.append(f"Comparison excludes {', '.join(excluded)} from both periods.")
@@ -64,9 +68,15 @@ def report_notes(report: dict) -> list[str]:
             notes.append(f"Apple Ads includes ${adjustment.usd:,.2f} for app {app} outside Metrics.")
         else:
             notes.append(f"Apple Ads spend outside Metrics for app {app} is unavailable.")
-    window = report.get("appstore_window_label")
-    if window:
-        notes.append(f"App Store {window}. Other sources through today.")
+    cutoffs = report.get("cutoffs") or {}
+    coverage = [
+        f"{label} through {cutoffs[label]:%b %-d}."
+        for label in (*report["revenue"], *report["spend"]) if label in cutoffs
+    ]
+    # Two dated sources fit on one line of the PNG card.
+    notes.extend(" ".join(coverage[i:i + 2]) for i in range(0, len(coverage), 2))
+    if "Play Store" in report["revenue"]:
+        notes.append("Play Store gives no completion signal. We omit its latest sales day.")
     return notes
 
 
@@ -83,8 +93,9 @@ def render(report: dict) -> str:
     ]
     parts += [_line(label, value) for label, value in figures.revenue.items()]
     parts += ["", f"<b>Spend · {escape(_shown(figures.spend_total))}</b>"]
-    parts += [_line(label, value) for label, value in figures.spend.items()]
-    parts += ["", f"<b>Net · {escape(_shown(figures.net))}</b>"]
+    parts += [_line(spend_label(report, label), value) for label, value in figures.spend.items()]
+    net_label = "Partial net" if figures.partial else "Net"
+    parts += ["", f"<b>{net_label} · {escape(_shown(figures.net))}</b>"]
 
     comparison = report.get("comparison")
     if comparison:

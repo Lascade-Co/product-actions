@@ -1,9 +1,8 @@
 """App Store Connect month-to-date net proceeds.
 
-One request per day. Reports publish next-day around 05:00 PT, so the window is
-the 1st through yesterday; asking for today books a spurious zero on every run.
-A 404 day is either a sale-less day or one Apple has not published — counted as
-zero, never cached, never fatal.
+One request per day. Reports publish next-day around 05:00 PT. A 404 may
+indicate a sale-less day or one Apple has not published. Only fill such gaps
+through the last published report, and never cache them.
 """
 
 from __future__ import annotations
@@ -11,16 +10,17 @@ from __future__ import annotations
 import csv
 import gzip
 import io
+import re
 import time
 from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Callable, Optional
 
 import jwt
 import requests
 
 from pnl_fx import RateTable, convert_all
-from pnl_money import Amount, SourceValue, Unavailable, to_decimal
+from pnl_money import Amount, SourceValue, Unavailable
 
 _API = "https://api.appstoreconnect.apple.com/v1/salesReports"
 _AUDIENCE = "appstoreconnect-v1"
@@ -52,25 +52,36 @@ def make_token(config: dict, now: Optional[int] = None) -> str:
     )
 
 
+class _MalformedRow(ValueError):
+    """Do not publish or cache part of a day's proceeds."""
+
+
 def parse_sales_tsv(text: str) -> dict:
     """Sum ``Developer Proceeds`` x ``Units`` per currency.
 
     Proceeds are per unit, not per row. Units are signed — refunds are negative.
-    An unrecognised layout yields ``{}`` rather than raising; the caller turns a
-    whole window of nothing into a warning.
+    An unrecognised layout yields ``{}`` and the caller warns.
     """
     totals: dict = {}
-    reader = csv.DictReader(io.StringIO(text), delimiter="\t")
+    reader = csv.DictReader(io.StringIO(text), delimiter="\t", strict=True)
+    fields = reader.fieldnames or []
+    if len(set(fields)) != len(fields) or not {_PROCEEDS, _UNITS, _CURRENCY}.issubset(fields):
+        return {}
     for row in reader:
-        if _PROCEEDS not in row or _UNITS not in row or _CURRENCY not in row:
-            return {}
-        try:
-            proceeds = to_decimal(row[_PROCEEDS])
-            units = int(to_decimal(row[_UNITS]))
-        except (InvalidOperation, ValueError, TypeError):
-            continue
-        code = (row[_CURRENCY] or "").strip().upper()
-        totals[code] = totals.get(code, Decimal("0")) + proceeds * units
+        if None in row or None in row.values():
+            raise _MalformedRow
+        proceeds = row[_PROCEEDS].strip()
+        units = row[_UNITS].strip()
+        code = row[_CURRENCY].strip().upper()
+        if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", proceeds) or not re.fullmatch(
+            r"[+-]?\d+(?:\.0+)?", units
+        ):
+            raise _MalformedRow
+        amount = Decimal(proceeds) * Decimal(units)
+        # Free installs can legitimately have no proceeds currency.
+        if (code or amount) and not re.fullmatch(r"[A-Z]{3}", code):
+            raise _MalformedRow
+        totals[code] = totals.get(code, Decimal("0")) + amount
     return totals
 
 
@@ -169,7 +180,12 @@ def fetch_appstore(
     fetch_day: Optional[Callable[[dict, date], Optional[str]]] = None,
     cache: Optional[DayCache] = None,
 ) -> SourceValue:
-    daily = fetch_appstore_daily(config, today, table, fetch_day=fetch_day, cache=cache)
+    """Total for the current month through yesterday."""
+    if today.day == 1:
+        return Unavailable("App Store: no published days in the window yet")
+    daily = fetch_appstore_daily(
+        config, today - timedelta(days=1), table, fetch_day=fetch_day, cache=cache
+    )
     if isinstance(daily, Unavailable):
         return daily
     return Amount(sum(daily.values(), Decimal("0")))
@@ -177,50 +193,46 @@ def fetch_appstore(
 
 def fetch_appstore_daily(
     config: dict,
-    today: date,
+    report_day: date,
     table: RateTable,
     fetch_day: Optional[Callable[[dict, date], Optional[str]]] = None,
     cache: Optional[DayCache] = None,
 ):
-    """Return complete calendar-day proceeds through yesterday, in USD.
+    """Request through report_day inclusive, returning USD through the last 200.
 
-    The daily chart and the month-to-date card share this one read so their
-    totals cannot drift. A source-level failure remains ``Unavailable``; a 404
-    for one date is the existing, explicit zero-day exception.
+    max(result) is the covered date shared by the report, benchmark and charts.
     """
     fetch_day = fetch_day or _fetch_day
-    days = window_days(today)
-    if not days:
-        return Unavailable("App Store: no published days in the window yet")
+    days = [*window_days(report_day), report_day]
 
     by_day: dict = {}
-    parsed_any = False
     try:
         for day in days:
             totals = cache.get(day) if cache else None
-            if totals is None:
+            if not totals:
                 text = fetch_day(config, day)
                 if text is None:
-                    by_day[day] = {}
                     continue  # 404: sale-less or not yet published. Never cached.
                 totals = parse_sales_tsv(text)
+                if not totals:
+                    return Unavailable("App Store: invalid report layout")
                 if cache:
                     cache.put(day, totals)
-            if totals:
-                parsed_any = True
             by_day[day] = totals
+    except (_MalformedRow, csv.Error):
+        return Unavailable("App Store: malformed monetary row")
     except Exception as exc:
         return Unavailable(f"App Store request failed: {type(exc).__name__}")
 
-    if not parsed_any:
-        # A renamed column parses to zero rows with a 200. Never report that as $0.
-        return Unavailable(
-            f"App Store: no rows parsed across {len(days)} days — check the report layout"
-        )
+    if not by_day:
+        return Unavailable("App Store: no published days in the window yet")
 
     result = {}
     blocked_codes = set()
+    covered = max(by_day)
     for day in days:
+        if day > covered:
+            break
         total, blocked = convert_all(by_day.get(day, {}), table)
         if total is None:
             blocked_codes.update(blocked)

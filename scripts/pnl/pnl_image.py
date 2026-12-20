@@ -17,7 +17,7 @@ from typing import Optional
 
 from PIL import Image, ImageDraw, ImageFont
 
-from pnl_money import Amount, SourceValue, format_delta_usd, format_usd, headline
+from pnl_money import Amount, SourceValue, format_delta_usd, format_usd, headline, spend_label
 from pnl_telegram import report_notes
 
 WIDTH = 900
@@ -86,7 +86,7 @@ def _rows(report: dict) -> list:
 
     rows.append(("section", "Spend", "", MUTED))
     for label, value in figures.spend.items():
-        rows.append(("row", label, _shown(value), TEXT))
+        rows.append(("row", spend_label(report, label), _shown(value), TEXT))
     rows.append(("total", "Total", _shown(figures.spend_total), TEXT))
 
     # Colour carries confidence, not just sign. Green on an incomplete figure
@@ -99,7 +99,7 @@ def _rows(report: dict) -> list:
             colour = WARN
         else:
             colour = POSITIVE if net.usd >= 0 else NEGATIVE
-    rows.append(("net", "Net", _shown(net), colour))
+    rows.append(("net", "Partial net" if figures.partial else "Net", _shown(net), colour))
 
     comparison = report.get("comparison")
     if comparison:

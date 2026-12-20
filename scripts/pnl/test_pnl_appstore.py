@@ -1,5 +1,5 @@
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 from pnl_appstore import fetch_appstore, fetch_appstore_daily, parse_sales_tsv, window_days
@@ -62,13 +62,54 @@ class FetchAppStoreTest(unittest.TestCase):
             return tsv(f"APPLE\t{day.day}.00\t1\tUSD")
 
         result = fetch_appstore_daily(
-            self.config, date(2026, 8, 4), self.table, fetch_day=fetch_day
+            self.config, date(2026, 8, 3), self.table, fetch_day=fetch_day
         )
         self.assertEqual(result, {
             date(2026, 8, 1): Decimal("1.00"),
             date(2026, 8, 2): Decimal("2.00"),
             date(2026, 8, 3): Decimal("3.00"),
         })
+
+    def test_dec_16_requests_through_15_and_trims_only_trailing_404s(self):
+        morning = date(2026, 12, 16)
+        expected = [date(2026, 12, n) for n in range(1, 16)]
+        for published in (15, 14, 12):
+            with self.subTest(last_published=published):
+                requested = []
+
+                def fetch_day(config, day):
+                    requested.append(day)
+                    if day.day == 5 or day.day > published:
+                        return None
+                    return tsv("APPLE\t2\t3\tUSD")
+
+                daily = fetch_appstore_daily(
+                    self.config, morning - timedelta(days=1), self.table, fetch_day=fetch_day
+                )
+                self.assertEqual(requested, expected)
+                self.assertEqual(list(daily), expected[:published])
+                self.assertEqual(max(daily), date(2026, 12, published))
+                self.assertEqual(daily[date(2026, 12, 5)], Decimal("0"))
+                self.assertEqual(sum(daily.values()), Decimal(6 * (published - 1)))
+
+    def test_dec_31_is_included_on_january_1(self):
+        requested = []
+
+        def fetch_day(config, day):
+            requested.append(day)
+            return tsv("APPLE\t1\t1\tUSD")
+
+        daily = fetch_appstore_daily(
+            self.config, date(2026, 12, 31), self.table, fetch_day=fetch_day
+        )
+        self.assertEqual(requested, [date(2026, 12, n) for n in range(1, 32)])
+        self.assertEqual(sum(daily.values()), Decimal("31"))
+
+    def test_all_404s_are_unpublished_instead_of_zero(self):
+        result = fetch_appstore_daily(
+            self.config, date(2026, 12, 2), self.table, fetch_day=lambda c, d: None
+        )
+        self.assertEqual(result, Unavailable("App Store: no published days in the window yet"))
 
     def test_404_day_counts_as_zero_and_does_not_abort(self):
         def fetch_day(config, day):
@@ -123,6 +164,37 @@ class DayCacheTest(unittest.TestCase):
     def setUp(self):
         self.table = RateTable({}, date(2026, 8, 9))
         self.config = {"issuer_id": "i", "key_id": "k", "p8": "p", "vendor_number": "v"}
+
+    def test_partial_report_never_establishes_coverage_or_enters_cache(self):
+        import tempfile
+
+        from pnl_appstore import DayCache
+
+        day = date(2026, 8, 1)
+        for bad in (
+            "APPLE\tinvalid\t1\tUSD",
+            "APPLE\tNaN\t1\tUSD",
+            "APPLE\t\t1\tUSD",
+            "APPLE\t2\t\tUSD",
+            "APPLE\t2\t1.5\tUSD",
+            "APPLE\t2\t1\t",
+            "APPLE\t2\t1",
+            "APPLE\t2\t1\tUSD\textra",
+        ):
+            with self.subTest(row=bad), tempfile.TemporaryDirectory() as directory:
+                cache = DayCache(directory)
+
+                def fetch(text):
+                    return fetch_appstore_daily(
+                        self.config, day, self.table, fetch_day=lambda *_: text, cache=cache
+                    )
+
+                result = fetch(tsv("APPLE\t3\t1\tUSD", bad))
+                self.assertEqual(result, Unavailable("App Store: malformed monetary row"))
+                self.assertIsNone(cache.get(day))
+                fixed = fetch(tsv("APPLE\t3\t1\tUSD", "APPLE\t4\t2\tUSD"))
+                self.assertEqual(fixed, {day: Decimal(11)})
+                self.assertEqual(cache.get(day), {"USD": Decimal(11)})
 
     def test_cached_day_is_not_refetched(self):
         import tempfile

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Marketing net — month-to-date revenue minus month-to-date marketing spend.
 
-Composes seven independent sources for Telegram or a manual email test. The
+Composes seven independent sources for Telegram and email. The
 PNL app deliberately refuses to book revenue for a month still in progress,
 and this must never become a way around that.
 """
@@ -12,11 +12,17 @@ import base64
 import json
 import os
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
+import requests
+
+import gate
+import hold
+import pnl_editions
 from pnl_appleads import UNMAPPED_ADAM_ID, fetch_apple_ads_daily, load_ads_creds
-from pnl_appstore import DayCache, fetch_appstore_daily, window_days
+from pnl_appstore import DayCache, fetch_appstore_daily
 from pnl_benchmark import (
     BenchmarkError, ReportArgumentParser, comparison, decode_benchmark, run_cli, safe_reason,
 )
@@ -30,7 +36,7 @@ from pnl_googleads import fetch_google_ads_daily
 from pnl_metaads import fetch_meta_ads_daily
 from pnl_money import Amount, SourceValue, Unavailable
 from pnl_playstore import fetch_playstore_daily
-from pnl_spend import fetch_head_spend, fetch_head_spend_daily
+from pnl_spend import fetch_head_spend_daily
 from pnl_stripe import DEFAULT_ACCOUNTS, REPORTING_TZ, fetch_stripe_daily
 from pnl_image import render_png
 from notify import NotifyError, telegram_send, telegram_send_media_group, telegram_send_photo
@@ -103,7 +109,7 @@ def load_config(env: dict) -> dict:
     }
 
 
-def _call(source) -> SourceValue:
+def _call(source):
     try:
         return source()
     except Exception as exc:
@@ -116,7 +122,8 @@ def _daily_total(value) -> SourceValue:
     return Amount(sum(value.values(), Decimal("0")))
 
 
-def build_report(config: dict, today: date, sources: dict, table=None, *, apple_scope_daily=None) -> dict:
+def build_report(config: dict, today: date, sources: dict, table=None, *,
+                 apple_scope_daily=None, cutoffs=None) -> dict:
     revenue = {
         "App Store": _call(sources["appstore"]),
         "Play Store": _call(sources["playstore"]),
@@ -138,12 +145,18 @@ def build_report(config: dict, today: date, sources: dict, table=None, *, apple_
     # Missing currency codes also originate in provider data.
     if getattr(table, "missing", None):
         warnings.append("USD exchange rates unavailable for one or more currencies")
-    days = window_days(today)
+    if cutoffs is not None:
+        for label, tolerance, reason in (
+            ("App Store", 1, "publication more than one day behind"),
+            ("Play Store", 0, "trailing sales days excluded"),
+        ):
+            if label in cutoffs and (today - cutoffs[label]).days > tolerance:
+                warnings.append(f"{label}: {safe_reason(Unavailable(reason))}")
     report = {
         "month_label": f"{today:%b} 1–{today.day}",
         "revenue": revenue,
         "spend": spend,
-        "appstore_window_label": f"to {days[-1]:%b %-d}" if days else None,
+        "cutoffs": cutoffs,
         "warnings": warnings,
         "benchmark_exclusions": sorted(config["benchmark"]["exclusions"]),
         "apple_scope_adam_id": UNMAPPED_ADAM_ID,
@@ -157,96 +170,119 @@ def build_report(config: dict, today: date, sources: dict, table=None, *, apple_
     return report
 
 
-def _email_test(report: dict, chart_data: dict, today: date, dry_run: bool) -> int:
-    # Keep the scheduled Telegram path independent of the email renderer.
+def collect(config: dict, report_day: date, now: datetime) -> tuple[dict, dict]:
+    # ADR-0006: one rate table for the run, even when recovering a past report.
+    pnl_today = now.astimezone(REPORTING_TZ).date()
+    table = build_rate_table([], rate_date(pnl_today))
+    ads = config["ads"]
+    scope_daily = {}
+    revenue = {
+        "App Store": _call(lambda: fetch_appstore_daily(
+            config["appstore"], report_day, table, cache=DayCache(APPSTORE_CACHE_DIR)
+        )),
+        "Play Store": _call(lambda: fetch_playstore_daily(config["playstore"], report_day, table)),
+        "Web (Stripe)": _call(lambda: fetch_stripe_daily(config["stripe"], report_day, table)),
+    }
+    spend = {
+        "Influencer": _call(lambda: fetch_head_spend_daily(
+            PNL_BASE_URL, config["pnl_api_key"], HEAD, report_day, pnl_today=pnl_today
+        )),
+        "Google Ads": _call(lambda: fetch_google_ads_daily(ads["google"], report_day, table, now=now)),
+        "Meta Ads": _call(lambda: fetch_meta_ads_daily(ads["meta"], report_day, table, now=now)),
+        "Apple Search Ads": _call(lambda: fetch_apple_ads_daily(
+            ads.get("apple"), report_day, table, now=now, scope_daily=scope_daily
+        )),
+    }
+    cutoffs = {}
+    for section in (revenue, spend):
+        for label, daily in section.items():
+            if isinstance(daily, Unavailable):
+                continue
+            if not daily:
+                section[label] = Unavailable("no covered days yet")
+            else:
+                cutoffs[label] = max(daily)
+
+    sources = {
+        "appstore": lambda: _daily_total(revenue["App Store"]),
+        "playstore": lambda: _daily_total(revenue["Play Store"]),
+        "stripe": lambda: _daily_total(revenue["Web (Stripe)"]),
+        "influencer": lambda: _daily_total(spend["Influencer"]),
+        "google": lambda: _daily_total(spend["Google Ads"]),
+        "meta": lambda: _daily_total(spend["Meta Ads"]),
+        "apple": lambda: _daily_total(spend["Apple Search Ads"]),
+    }
+    report = build_report(config, report_day, sources, table,
+                          apple_scope_daily=scope_daily, cutoffs=cutoffs)
+    # Preserve which trailing zeros were inferred before summing the daily
+    # series. This metadata travels with the sealed report on recovery.
+    report["estimated_from"] = {
+        label: daily.estimated_from for label, daily in spend.items()
+        if getattr(daily, "estimated_from", None)
+    }
+    for label, first in report["estimated_from"].items():
+        reason = safe_reason(Unavailable("missing spend rows estimated at $0"))
+        report["warnings"].append(f"{label}: {reason} from {first:%b %-d}")
+    chart_data = build_marketing_net_chart_data(
+        report_day, revenue, spend, config["benchmark"], cutoffs=cutoffs,
+    )
+    return report, chart_data
+
+
+def prepare_email(report, chart_data, report_day, delivery_day, *, test=False, dry_run=False):
     import delivery
     import pnl_email
 
-    subject, html, text = pnl_email.render(report, chart_data, today)
-    delivery.write_preview("marketing-net", "test", subject, html, text)
+    subject, html, text = pnl_email.render(report, chart_data, report_day)
+    edition = "test" if test else "daily"
+    delivery.write_preview("marketing-net", edition, subject, html, text)
     if dry_run:
-        return 0
-    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
-        raise ConfigError("Email tests require a manual dispatch")
-    _require(os.environ, ("RESEND_API_KEY", "GITHUB_RUN_ID"))
-    key = delivery.idempotency_key(
-        "marketing-net", "manual", test_to=EMAIL_TO, run_id=os.environ["GITHUB_RUN_ID"],
-    )
-    # Both addresses are pinned, including when MAIL_FROM is missing.
-    path = delivery.freeze_envelope("out/frozen-marketing-net-test.json", key, {
+        return
+    if test:
+        if os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+            raise ConfigError("Email tests require a manual dispatch")
+        _require(os.environ, ("GITHUB_RUN_ID",))
+        key = delivery.idempotency_key(
+            "marketing-net", "manual", test_to=EMAIL_TO, run_id=os.environ["GITHUB_RUN_ID"],
+        )
+    else:
+        key = delivery.idempotency_key("marketing-net", "daily", delivery_day.isoformat())
+    path = delivery.freeze_envelope(f"out/frozen-marketing-net-{edition}.json", key, {
         "from": EMAIL_FROM, "to": [EMAIL_TO], "subject": subject, "html": html, "text": text,
     })
-    delivery.send_frozen(path, os.environ["RESEND_API_KEY"])
-    return 0
+
+    def send():
+        _require(os.environ, ("RESEND_API_KEY",))
+        delivery.send_frozen(path, os.environ["RESEND_API_KEY"])
+
+    return send
 
 
-def main(argv=None) -> int:
-    parser = ReportArgumentParser(description="Post the marketing net to Telegram or test the email.")
-    parser.add_argument("--dry-run", action="store_true", help="render but do not send")
-    parser.add_argument("--email-only", action="store_true", help="manual email test, skip Telegram")
-    args = parser.parse_args(argv)
+def _no_telegram_retry(_seconds):
+    # notify calls its sleep hook before a second POST. A read timeout
+    # could already have delivered the album. Leave the attempt unresolved.
+    raise NotifyError("Telegram acceptance unknown; reconciliation required")
 
-    config = load_config(os.environ)
-    today = datetime.now(REPORTING_TZ).date()
-    # Seeded with nothing: every code is fetched the first time a report shows it.
-    table = build_rate_table([], rate_date(today))
 
-    appstore_daily = _call(
-        lambda: fetch_appstore_daily(
-            config["appstore"], today, table, cache=DayCache(APPSTORE_CACHE_DIR)
-        )
-    )
-    playstore_daily = _call(
-        lambda: fetch_playstore_daily(config["playstore"], today, table)
-    )
-    stripe_daily = _call(
-        lambda: fetch_stripe_daily(config["stripe"], today, table)
-    )
-    influencer_total = _call(
-        lambda: fetch_head_spend(PNL_BASE_URL, config["pnl_api_key"], HEAD)
-    )
-    influencer_daily = _call(
-        lambda: fetch_head_spend_daily(
-            PNL_BASE_URL, config["pnl_api_key"], HEAD, today
-        )
-    )
-    google_daily = _call(
-        lambda: fetch_google_ads_daily(config["ads"]["google"], today, table)
-    )
-    meta_daily = _call(
-        lambda: fetch_meta_ads_daily(config["ads"]["meta"], today, table)
-    )
-    scope_daily = {}
-    apple_daily = _call(
-        lambda: fetch_apple_ads_daily(
-            config["ads"].get("apple"), today, table, scope_daily=scope_daily
-        )
-    )
-    sources = {
-        "appstore": lambda: _daily_total(appstore_daily),
-        "playstore": lambda: _daily_total(playstore_daily),
-        "stripe": lambda: _daily_total(stripe_daily),
-        "influencer": lambda: influencer_total,
-        "google": lambda: _daily_total(google_daily),
-        "meta": lambda: _daily_total(meta_daily),
-        "apple": lambda: _daily_total(apple_daily),
-    }
+def _telegram_post(*args, **kwargs):
+    return requests.post(*args, **kwargs, allow_redirects=False)
 
-    report = build_report(config, today, sources, table, apple_scope_daily=scope_daily)
-    chart_data = build_marketing_net_chart_data(
-        today,
-        {"App Store": appstore_daily, "Play Store": playstore_daily, "Web (Stripe)": stripe_daily},
-        {
-            "Influencer": influencer_daily,
-            "Google Ads": google_daily,
-            "Meta Ads": meta_daily,
-            "Apple Search Ads": apple_daily,
-        },
-        config["benchmark"],
-    )
-    if args.email_only:
-        return _email_test(report, chart_data, today, args.dry_run)
 
+def send_telegram(html, png, chart_images):
+    _require(os.environ, ("TELEGRAM_BOT_TOKEN", "MARKETING_NET_CHAT_ID"))
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["MARKETING_NET_CHAT_ID"]
+    album = [("marketing-net.png", png), *chart_images] if png else []
+    single = {"sleep": _no_telegram_retry, "post": _telegram_post}
+    if len(album) >= 2:
+        telegram_send_media_group(token, chat_id, album, **single)
+    elif png:
+        telegram_send_photo(token, chat_id, png, filename="marketing-net.png", **single)
+    else:
+        telegram_send(token, chat_id, html, parse_mode="HTML", **single)
+
+
+def prepare_telegram(report, chart_data, *, dry_run=False):
     html = render(report)
     with open("message.html", "w", encoding="utf-8") as handle:
         handle.write(html)
@@ -274,30 +310,192 @@ def main(argv=None) -> int:
         except Exception as exc:
             print(f"{filename} rendering failed: {safe_reason(exc)}", file=sys.stderr)
 
-    if args.dry_run:
+    if dry_run:
         print(html)
         print(f"[dry run] image: {'message.png' if png else 'unavailable'}")
         for filename, _ in chart_images:
             print(f"[dry run] chart: {filename}")
-        return 0
+        return
 
-    # TELEGRAM_CHAT_ID belongs to the PNL app's own alerting in the same
-    # Infisical project. Never fall back to it when this chat is missing.
+    return lambda: send_telegram(html, png, chart_images)
+
+
+def _encode_value(value):
+    if isinstance(value, Amount):
+        return {"usd": str(value.usd)}
+    if isinstance(value, Unavailable):
+        return {"reason": value.reason}
+    if isinstance(value, Decimal):
+        return {"decimal": str(value)}
+    if isinstance(value, date):
+        return {"date": value.isoformat()}
+    raise TypeError("Unsupported report value")
+
+
+def _decode_value(obj):
+    if obj.keys() == {"usd"}:
+        return Amount(Decimal(obj["usd"]))
+    if obj.keys() == {"reason"}:
+        return Unavailable(obj["reason"])
+    if obj.keys() == {"decimal"}:
+        return Decimal(obj["decimal"])
+    if obj.keys() == {"date"}:
+        return date.fromisoformat(obj["date"])
+    # JSON stringifies the integer day numbers in the chart series.
+    return {int(k) if k.isdigit() else k: v for k, v in obj.items()}
+
+
+def _prepare_channel(channel, day):
+    # Read a fresh copy for each renderer. Neither can change the other's
+    # inputs, even if it fails part way through preparing a message.
+    data = json.loads(Path("out/report.json").read_text(), object_hook=_decode_value)
+    if data["delivery_day"] != day:
+        raise ConfigError("Wrong snapshot date")
+    if channel == "email":
+        prepare_email(data["report"], data["charts"], day - timedelta(days=1), day)
+    else:
+        prepare_telegram(data["report"], data["charts"])
+
+
+def prepare_snapshot(report, charts, day):
+    """Seal the shared renderer inputs even if one or both templates fail."""
+    Path("out").mkdir(exist_ok=True, mode=0o700)
+    Path("out/delivery-date").write_text(day.isoformat())
+    Path("out/report.json").write_text(json.dumps({
+        "delivery_day": day, "report": report, "charts": charts,
+    }, default=_encode_value))
+    for channel in pnl_editions.CHANNELS:
+        try:
+            _prepare_channel(channel, day)
+        except Exception as exc:
+            # Preflight can retry this renderer from the sealed data. A
+            # missing file alone is never permission to replace a payload.
+            Path(f"out/retry-{channel}").touch()
+            print(f"{channel} preparation failed: {safe_reason(exc)}", file=sys.stderr)
+
+
+def snapshot_sender(channel, day):
+    """Read the original payload and use credentials only from the environment."""
+    import delivery
+
+    if Path("out/delivery-date").read_text() != day.isoformat():
+        raise ConfigError("Wrong snapshot date")
+    retry = Path(f"out/retry-{channel}")
+    if retry.exists():
+        _prepare_channel(channel, day)
+        retry.unlink()
+    if channel == "email":
+        _require(os.environ, ("RESEND_API_KEY",))
+        path = "out/frozen-marketing-net-daily.json"
+        envelope = delivery._read_envelope(path)
+        body = json.loads(envelope["body"])
+        if (envelope["key"] != delivery.idempotency_key("marketing-net", "daily", day.isoformat())
+                or body.get("to") != [EMAIL_TO] or body.get("from") != EMAIL_FROM
+                or set(body) != {"to", "from", "subject", "html", "text"}):
+            raise ConfigError("Unexpected frozen email")
+        return lambda: delivery.send_frozen(path, os.environ["RESEND_API_KEY"], session=ReleaseSession(day))
+
     _require(os.environ, ("TELEGRAM_BOT_TOKEN", "MARKETING_NET_CHAT_ID"))
-    token, chat_id = os.environ["TELEGRAM_BOT_TOKEN"], os.environ["MARKETING_NET_CHAT_ID"]
+    text = Path("message.html").read_text(encoding="utf-8")
+    card = Path("message.png")
+    png = card.read_bytes() if card.exists() else None
+    charts = [(name, Path(name).read_bytes())
+              for name in ("cumulative-marketing-net.png", "daily-marketing-net.png")
+              if Path(name).exists()]
+    return lambda: send_telegram(text, png, charts)
+
+
+class ReleaseSession:
+    """Keep even Resend's idempotent retries inside the scheduled release minute."""
+
+    def __init__(self, day):
+        self.day = day
+
+    def post(self, *args, **kwargs):
+        check_deadline(self.day)
+        return requests.post(*args, **kwargs)
+
+
+def check_deadline(day):
+    if os.environ["GITHUB_EVENT_NAME"] == "schedule":
+        elapsed = gate.now_utc() - pnl_editions.release(day)
+        if not timedelta(0) <= elapsed < timedelta(minutes=1):
+            raise ConfigError("Outside scheduled release minute")
+
+
+def _before_transport(channel, day, preflight):
+    send = snapshot_sender(channel, day)
+    scheduled = os.environ["GITHUB_EVENT_NAME"] == "schedule"
+    if not scheduled and not (os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+                              and os.environ.get("RECOVERY") == "true"):
+        raise ConfigError("Only scheduled delivery or explicit recovery can send")
+    if day < pnl_editions.FIRST_LIVE:
+        raise ConfigError("No production snapshot before rollout")
+    if preflight:
+        if scheduled:
+            hold.hold_until(day, pnl_editions.zone_for(day), "05:58")
+            if gate.now_utc() >= pnl_editions.release(day):
+                raise ConfigError("Missed scheduled release")
+        return
+    pnl_editions.verify_attempt(day, channel, os.environ)
+    if scheduled:
+        if gate.now_utc() >= pnl_editions.release(day):
+            raise ConfigError("Overdue scheduled delivery requires explicit recovery")
+        hold.hold_until(day, pnl_editions.zone_for(day), pnl_editions.RELEASE)
+        check_deadline(day)
+    return send
+
+
+def release_snapshot(channel, day, *, preflight=False):
     try:
-        album = [("marketing-net.png", png), *chart_images] if png else []
-        if len(album) >= 2:
-            telegram_send_media_group(token, chat_id, album)
-        elif png:
-            telegram_send_photo(token, chat_id, png, filename="marketing-net.png")
+        send = _before_transport(channel, day, preflight)
+    except Exception:
+        if not preflight:
+            gate.emit(no_transport="true")
+        raise
+    # No exception from here on can prove the provider did not accept it.
+    if send:
+        send()
+
+
+def main(argv=None) -> int:
+    parser = ReportArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="render but do not send")
+    parser.add_argument("--delivery-date", type=date.fromisoformat)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--email-only", action="store_true", help="manual email test, skip Telegram")
+    mode.add_argument("--daily", action="store_true", help="one shared build for email and Telegram")
+    mode.add_argument("--preflight", choices=pnl_editions.CHANNELS)
+    mode.add_argument("--send", choices=pnl_editions.CHANNELS)
+    args = parser.parse_args(argv)
+    if args.send or args.preflight:
+        if not args.delivery_date or args.dry_run:
+            raise ConfigError("A production delivery date is required")
+        release_snapshot(args.send or args.preflight, args.delivery_date, preflight=bool(args.preflight))
+        return 0
+    if os.environ.get("GITHUB_ACTIONS") == "true" and not (args.daily or args.email_only or args.dry_run):
+        raise ConfigError("Untracked Telegram delivery is disabled in Actions")
+    now = datetime.now(REPORTING_TZ)
+    delivery_day = args.delivery_date or pnl_editions.latest_delivery(now)
+    report_day = delivery_day - timedelta(days=1)
+    report, charts = collect(load_config(os.environ), report_day, now)
+    if args.daily:
+        if args.dry_run:
+            prepare_email(report, charts, report_day, delivery_day, dry_run=True)
+            prepare_telegram(report, charts, dry_run=True)
         else:
-            telegram_send(token, chat_id, html, parse_mode="HTML")
-    except NotifyError as exc:
-        # The only red condition: no message means no surface carrying the
-        # warnings, so the workflow status is the sole remaining signal.
-        print(f"Telegram delivery failed: {safe_reason(exc)}", file=sys.stderr)
-        return 1
+            prepare_snapshot(report, charts, delivery_day)
+        return 0
+    if args.email_only:
+        send = prepare_email(report, charts, report_day, delivery_day, test=True, dry_run=args.dry_run)
+    else:
+        send = prepare_telegram(report, charts, dry_run=args.dry_run)
+    if send:
+        try:
+            send()
+        except NotifyError as exc:
+            print(f"Telegram delivery failed: {safe_reason(exc)}", file=sys.stderr)
+            return 1
     return 0
 
 
