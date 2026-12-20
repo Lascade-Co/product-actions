@@ -1,6 +1,7 @@
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
+from unittest.mock import Mock, call, patch
 
 from pnl_fx import RateTable
 from pnl_metaads import fetch_meta_ads, fetch_meta_ads_daily
@@ -71,6 +72,38 @@ class FetchMetaAdsDailyTest(unittest.TestCase):
     def setUp(self):
         self.table = RateTable({"INR": Decimal("0.01")}, date(2026, 8, 3))
         self.creds = {"token": "t", "account_ids": ["111", "222"]}
+
+    def test_uses_real_account_timezones_and_the_same_earliest_closed_end(self):
+        def account_info(url, *, params, timeout):
+            self.assertEqual(params["fields"], "timezone_name")
+            zone = {"act_111": "America/Los_Angeles", "act_222": "Asia/Dubai"}[url.split("/")[-1]]
+            response = Mock()
+            response.json.return_value = {"timezone_name": zone}
+            return response
+
+        insights = Mock(side_effect=[[], [{"date_start": "2026-12-14", "spend": "4"}]])
+        with patch("pnl_metaads.requests.get", side_effect=account_info) as get:
+            result = fetch_meta_ads_daily(
+                self.creds, date(2026, 12, 15), self.table, insights=insights,
+                now=datetime(2026, 12, 16, tzinfo=timezone.utc),
+            )
+        self.assertEqual(get.call_count, 2)
+        end = date(2026, 12, 14)
+        self.assertEqual(insights.call_args_list, [
+            call("t", account, date(2026, 12, 1), end) for account in ("111", "222")
+        ])
+        self.assertEqual(max(result), end)
+        self.assertEqual(sum(result.values()), Decimal("4"))
+
+    def test_account_metadata_failure_excludes_the_whole_source(self):
+        insights = Mock()
+        with patch("pnl_metaads._account_zone", side_effect=["Asia/Dubai", OSError("private")]):
+            result = fetch_meta_ads_daily(
+                self.creds, date(2026, 12, 15), self.table, insights=insights,
+                now=datetime(2026, 12, 16, tzinfo=timezone.utc),
+            )
+        self.assertEqual(result, Unavailable("ad account timezone unavailable"))
+        insights.assert_not_called()
 
     def test_groups_accounts_by_date_start_and_converts(self):
         def insights(token, account_id, start, end):

@@ -67,14 +67,14 @@ def sum_earnings_csv(text: str) -> dict:
 def _sum_sales_daily_csv(text: str):
     """Group sales by charged date, preserving the total parser's symmetry.
 
-    ``None`` means the layout changed. An empty dict means the report is valid
-    but has no rows yet, which is a real zero for an in-progress month.
+    ``None`` means the layout changed. An empty dict gives no coverage evidence.
     """
     result: dict = {}
     required = ("Order Charged Date", _SALES_AMOUNT, _SALES_CURRENCY)
-    for row in csv.DictReader(io.StringIO(text)):
-        if any(column not in row for column in required):
-            return None
+    reader = csv.DictReader(io.StringIO(text))
+    if not set(required).issubset(reader.fieldnames or []):
+        return None
+    for row in reader:
         try:
             day = date.fromisoformat((row["Order Charged Date"] or "")[:10])
             amount = to_decimal((row[_SALES_AMOUNT] or "0").replace(",", ""))
@@ -199,16 +199,21 @@ def fetch_playstore(config: dict, today: date, table: RateTable, storage=None) -
     return Amount(sum(daily.values(), Decimal("0")))
 
 
-def fetch_playstore_daily(config: dict, today: date, table: RateTable, storage=None):
-    """Return estimated net revenue per current-month calendar day, in USD."""
+def fetch_playstore_daily(config: dict, report_day: date, table: RateTable, storage=None):
+    """Estimate net through report_day inclusive, limited to covered sales days.
+
+    Google provides no completeness flag. Exclude the latest observed charged
+    date as potentially partial, then fill quiet dates only inside that window.
+    max(result) gives the inclusive cutoff for the benchmark and charts.
+    """
     storage = storage or GcsStorage(config["bucket"], config["credentials"])
     try:
         sales_names = _index_by_month(storage.list("sales/"))
         earnings_names = _index_by_month(storage.list("earnings/"))
 
-        current = f"{today:%Y%m}"
+        current = f"{report_day:%Y%m}"
         if current not in sales_names:
-            return Unavailable(f"Play Store: no sales report for {current}")
+            return Unavailable("Play Store: no sales report")
 
         # Read only what is needed. Building a full month map would download all
         # ~35 sales archives and ~34 earnings archives on every single run.
@@ -229,13 +234,17 @@ def fetch_playstore_daily(config: dict, today: date, table: RateTable, storage=N
         by_day = {}
         for name in sales_names[current]:
             parsed = _sum_sales_daily_csv(storage.read_zip_csv(name))
-            if parsed is None:
-                return Unavailable(f"Play Store: no daily rows parsed from {name}")
+            if parsed is None or any(f"{day:%Y%m}" != current for day in parsed):
+                return Unavailable("Play Store: invalid sales layout")
             _merge_daily(by_day, parsed)
 
+        latest = max(by_day, default=None)
+        if latest is None or latest.day == 1:
+            return Unavailable("Play Store: no covered sales days")
+        covered = min(report_day, latest - timedelta(days=1))
         result = {}
         blocked_codes = set()
-        for day in _window_days(today):
+        for day in _window_days(covered):
             gross, blocked = convert_all(by_day.get(day, {}), table)
             if gross is None:
                 blocked_codes.update(blocked)

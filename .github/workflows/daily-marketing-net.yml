@@ -11,20 +11,35 @@ on:
         description: Test the email instead of posting to Telegram
         type: boolean
         default: false
+      recovery:
+        description: Retry only missing production deliveries for both channels
+        type: boolean
+        default: false
+      report_date:
+        description: Local delivery morning YYYY-MM-DD (defaults to the latest 06:00)
+        type: string
+        default: ''
   schedule:
-    # 14:00 UTC. Apple publishes the previous day around 05:00 PT, which under
-    # PST is 13:00 UTC exactly — 13:00 would sit on the publication boundary.
-    - cron: '0 14 * * *'
+    # Build at 23:35 UTC the night before IST, 13:05 UTC (PST) or 12:05 UTC (PDT).
+    # 13:23 / 02:11 lead by 10h12 / 10h54 (9h54 PDT), within 2 x 340m
+    # even on time, with room for the observed 14:00 -> 22:08 delay.
+    # 07:23 / 20:11 also cover 14:00 -> 04:56 the next day (+14h56).
+    # On time those check for missed deliveries. Two later backups per zone.
+    - cron: '23 7,13,16,19 * * *'
+    - cron: '11 2,5,8,20 * * *'
 
 permissions:
   contents: read
-
-concurrency:
-  # A test dispatch must never replace a pending Telegram card.
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.email_only && 'daily-marketing-net-email' || 'daily-marketing-net' }}
-  cancel-in-progress: false
+  actions: read
 
 env:
+  EVENT: ${{ github.event_name }}
+  SCHEDULE: ${{ github.event.schedule }}
+  WORKFLOW: daily-marketing-net.yml
+  INPUT_DATE: ${{ inputs.report_date }}
+  RECOVERY: ${{ inputs.recovery }}
+  EMAIL_ONLY: ${{ inputs.email_only }}
+  DRY_RUN: ${{ inputs.dry_run }}
   PYTHONPATH: scripts/common:scripts/adspend:scripts/pnl
   # Hardcoded deliberately, and NOT named TELEGRAM_CHAT_ID: that key exists in
   # the pnl Infisical project for the PNL app's own alerting, and
@@ -36,10 +51,83 @@ defaults:
     shell: "seal-bash-e {0}"
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      proceed: ${{ steps.timing.outputs.proceed }}
+      report_date: ${{ steps.settings.outputs.report_date }}
+      timezone: ${{ steps.settings.outputs.timezone }}
+      sent_step: ${{ steps.settings.outputs.sent_step }}
+      mode: ${{ steps.settings.outputs.mode }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/common
+      - name: Choose the local delivery morning
+        id: settings
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/common/pnl_editions.py settings
+      - name: First timing gate
+        id: timing
+        if: steps.settings.outputs.dormant == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZONE: ${{ steps.settings.outputs.timezone }}
+          SENT_STEP: ${{ steps.settings.outputs.sent_step }}
+          REPORT_DATE: ${{ steps.settings.outputs.report_date }}
+        run: |
+          python3 scripts/common/gate.py --phase 1 --event "$EVENT" --workflow "$WORKFLOW" \
+            --sent-step "$SENT_STEP" --tz "$ZONE" --target 05:05 --report-date "$REPORT_DATE"
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  gate2:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    outputs:
+      proceed: ${{ steps.timing.outputs.proceed }}
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/common
+      - name: Second timing gate
+        id: timing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZONE: ${{ needs.gate.outputs.timezone }}
+          SENT_STEP: ${{ needs.gate.outputs.sent_step }}
+          REPORT_DATE: ${{ needs.gate.outputs.report_date }}
+        run: |
+          python3 scripts/common/gate.py --phase 2 --event "$EVENT" --workflow "$WORKFLOW" \
+            --sent-step "$SENT_STEP" --tz "$ZONE" --target 05:05 --report-date "$REPORT_DATE"
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
   post:
+    needs: [gate, gate2]
+    if: needs.gate2.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.email_only && 75 || 20 }}
+    # 55m to release + 20m setup/build allowance for late starts + 5m
+    # concurrent retries (247s / 93s) + 20m history, sealing and uploads.
+    timeout-minutes: 100
+    concurrency:
+      group: daily-marketing-net-${{ needs.gate.outputs.mode }}-${{ needs.gate.outputs.report_date }}
+      cancel-in-progress: false
+    env:
+      REPORT_DATE: ${{ needs.gate.outputs.report_date }}
     steps:
       - name: Seal job output
         uses: Lascade-Co/actions/actions/seal@seal-v1
@@ -53,6 +141,13 @@ jobs:
             scripts/common
             scripts/adspend
             scripts/pnl
+
+      - name: Check both receipts inside the delivery lock
+        id: pending
+        if: needs.gate.outputs.mode == 'real'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/common/pnl_editions.py pending
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -109,32 +204,54 @@ jobs:
           secret-path: /marketing-net/stripe
           export-type: env
 
-      - name: Post the marketing net
-        if: ${{ !inputs.email_only }}
+      # --daily builds once, calls hold.py's hold_until for 06:00 local,
+      # then starts both sends together. Preserve each success on partial failure.
+      - name: Build and deliver the marketing net
+        id: daily
+        if: steps.pending.outputs.send_email == 'true' || steps.pending.outputs.send_telegram == 'true'
+        env:
+          SEND_EMAIL: ${{ steps.pending.outputs.send_email }}
+          SEND_TELEGRAM: ${{ steps.pending.outputs.send_telegram }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+        run: python3 scripts/pnl/marketing_net.py --daily --delivery-date "$REPORT_DATE"
+
+      - name: ${{ steps.pending.outputs.email_step || 'Email receipt' }}
+        if: ${{ !cancelled() && steps.daily.outputs.email == 'accepted' }}
+        run: echo "Email accepted"
+
+      - name: ${{ steps.pending.outputs.telegram_step || 'Telegram receipt' }}
+        if: ${{ !cancelled() && steps.daily.outputs.telegram == 'accepted' }}
+        run: echo "Telegram accepted"
+
+      - name: ${{ steps.pending.outputs.pair_step || 'Combined receipt' }}
+        if: >-
+          success() && steps.pending.outcome == 'success' &&
+          (steps.pending.outputs.send_email == 'false' || steps.daily.outputs.email == 'accepted') &&
+          (steps.pending.outputs.send_telegram == 'false' || steps.daily.outputs.telegram == 'accepted')
+        run: echo "Both deliveries verified"
+
+      - name: Preview the report or test Telegram
+        if: needs.gate.outputs.mode != 'real' && !inputs.email_only
         run: |
-          ARGS=()
-          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS+=(--dry-run); fi
+          ARGS=(--delivery-date "$REPORT_DATE")
+          if [ "$DRY_RUN" = true ]; then ARGS+=(--daily --dry-run); fi
           python3 scripts/pnl/marketing_net.py "${ARGS[@]}"
 
       - name: Test the marketing net email
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.email_only }}
+        if: github.event_name == 'workflow_dispatch' && inputs.email_only
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           MAIL_FROM: ${{ secrets.MAIL_FROM }}
         run: |
-          ARGS=(--email-only)
-          if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS+=(--dry-run); fi
+          ARGS=(--email-only --delivery-date "$REPORT_DATE")
+          if [ "$DRY_RUN" = true ]; then ARGS+=(--dry-run); fi
           python3 scripts/pnl/marketing_net.py "${ARGS[@]}"
 
       - name: Seal the rendered report
         id: pack_1
         if: always()
         run: |
-          if [ "${{ inputs.email_only }}" = "true" ]; then
-            seal-pack --allow-empty marketing-net-message out
-          else
-            seal-pack --allow-empty marketing-net-message message.png message.html cumulative-marketing-net.png daily-marketing-net.png
-          fi
+          seal-pack --allow-empty marketing-net-message out message.png message.html cumulative-marketing-net.png daily-marketing-net.png
 
       - name: Upload the rendered report
         if: always()

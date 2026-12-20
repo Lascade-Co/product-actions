@@ -33,6 +33,8 @@ def daily_report(today, missing, exclusions):
                 report[key][label] = series[label]
             else:
                 report[key][label] = Amount(sum(days.values()))
+    report["cutoffs"] = {label: max(rows) for label, rows in {**revenue, **spend}.items()
+                         if isinstance(rows, dict)}
     report["comparison"] = comparison(report, reference, today)
     return report, build_marketing_net_chart_data(today, revenue, spend, reference)
 

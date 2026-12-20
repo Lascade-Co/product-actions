@@ -63,6 +63,41 @@ def live(today):
 
 
 class MarketingNetChartDataTest(unittest.TestCase):
+    def test_earliest_included_cutoff_limits_both_series_and_projection_denominator(self):
+        today = date(2026, 12, 5)
+        for slower in ("App Store", "Play Store", "Google Ads"):
+            with self.subTest(slower=slower):
+                revenue, spend = live(today)
+                sources = {**revenue, **spend}
+                cutoffs = {name: max(days) for name, days in sources.items()}
+                cutoffs["Apple Search Ads"] = date(2026, 12, 1)  # excluded
+                cutoffs[slower] = date(2026, 12, 2)
+                for day in list(sources[slower]):
+                    if day > cutoffs[slower]:
+                        del sources[slower][day]
+                data = build_marketing_net_chart_data(
+                    today, revenue, spend, benchmark("Apple Search Ads"), cutoffs=cutoffs
+                )
+                self.assertIsNone(data["warning"])
+                self.assertEqual(data["through_label"], "Dec 2")
+                self.assertEqual(data["current_daily"], {1: Decimal(6), 2: Decimal(10)})
+                self.assertEqual(data["current_cumulative"], {1: Decimal(6), 2: Decimal(16)})
+                self.assertEqual(data["benchmark_daily"], {1: Decimal(6), 2: Decimal(10)})
+                self.assertEqual(data["benchmark_cumulative"], {1: Decimal(6), 2: Decimal(16)})
+                self.assertEqual(data["estimate"][31], Decimal(248))  # 16 / 2 * 31
+
+    def test_report_day_is_inclusive_and_missing_rows_inside_coverage_still_fail(self):
+        today = date(2026, 12, 4)
+        revenue, spend = live(today)
+        cutoffs = dict.fromkeys({**revenue, **spend}, today)
+        data = build_marketing_net_chart_data(today, revenue, spend, benchmark(), cutoffs=cutoffs)
+        self.assertIn("2026-12-04", data["warning"])
+        self.assertFalse(data["estimate"])
+        revenue["App Store"][today] = Decimal(8)
+        data = build_marketing_net_chart_data(today, revenue, spend, benchmark(), cutoffs=cutoffs)
+        self.assertEqual(data["through_label"], "Dec 4")
+        self.assertEqual(data["current_daily"][4], Decimal(15))
+
     def test_subtracts_all_four_spend_sources_per_complete_day(self):
         today = date(2026, 8, 4)
         data = build_marketing_net_chart_data(today, *live(today), benchmark())

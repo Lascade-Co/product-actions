@@ -1,24 +1,35 @@
 """Meta Ads month-to-date spend from the Graph API.
 
-Explicit include list: only the accounts named in ``account_ids`` count. One
-account failing degrades only itself — the others still contribute.
+Only the accounts named in ``account_ids`` count. Every account must answer
+before we can compare their aggregate with the benchmark.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Callable, Optional
 
 import requests
 
+from pnl_ad_days import closed_through
 from pnl_fx import RateTable, convert_all
 from pnl_money import Amount, SourceValue, Unavailable, to_decimal
 
 API_VERSION = "v26.0"
 _BASE = f"https://graph.facebook.com/{API_VERSION}"
 _TIMEOUT = 120
+
+
+def _account_zone(token: str, account_id: str) -> str:
+    response = requests.get(
+        f"{_BASE}/act_{account_id}",
+        params={"fields": "timezone_name", "access_token": token},
+        timeout=_TIMEOUT,
+    )
+    response.raise_for_status()
+    return response.json()["timezone_name"]
 
 
 def _insights(token: str, account_id: str, start: date, end: date) -> list:
@@ -98,13 +109,23 @@ def fetch_meta_ads_daily(
     today: date,
     table: RateTable,
     insights: Optional[Callable[[str, str, date, date], list]] = None,
+    *,
+    now: datetime | None = None,
 ):
-    """Return current-month spend grouped by Meta's ``date_start``."""
+    """Spend through the requested day, capped at the last closed day when live."""
     insights = insights or _daily_insights
     accounts = [str(value).replace("act_", "") for value in creds.get("account_ids", [])]
     if not accounts:
         return Unavailable("Meta Ads: no account ids configured")
 
+    if now is not None:
+        try:
+            zones = [_account_zone(creds["token"], account) for account in accounts]
+        except Exception:
+            return Unavailable("ad account timezone unavailable")
+        today = closed_through(today, now, zones)
+        if isinstance(today, Unavailable):
+            return today
     start = today.replace(day=1)
     by_day = {}
     failures = []

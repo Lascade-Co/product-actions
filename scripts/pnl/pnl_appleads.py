@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 
 import adspend_fetch
+from pnl_ad_days import closed_through
 from pnl_fx import RateTable
 from pnl_money import Unavailable
 
@@ -39,14 +40,33 @@ def fetch_apple_ads_daily(
     table: RateTable,
     *,
     scope_daily: dict[date, Decimal] | None = None,
+    now: datetime | None = None,
 ) -> dict[date, Decimal] | Unavailable:
     """Return all campaigns and optionally record the dashboard gap from the same rows."""
-    rows = adspend_fetch.fetch_apple(creds, today.replace(day=1), today)
+    zones = []
+
+    def account_get(url, headers):
+        # The shared reader omits idle campaigns. Retain the account's timezone
+        # even for an empty report, without repeating authentication or lookup.
+        payload = adspend_fetch._get_apple(url, headers)
+        if "/ad-accounts/" in url:
+            zones.append(payload["result"].get("timezone"))
+        return payload
+
+    opts = {"get": account_get} if now is not None else {}
+    rows = adspend_fetch.fetch_apple(creds, today.replace(day=1), today, **opts)
     if isinstance(rows, Unavailable):
         return rows
-    daily = {today.replace(day=n): Decimal("0") for n in range(1, today.day + 1)}
+    end = today
+    if now is not None:
+        end = closed_through(today, now, zones or [row.timezone for row in rows])
+        if isinstance(end, Unavailable):
+            return end
+    daily = {today.replace(day=n): Decimal("0") for n in range(1, end.day + 1)}
     unmapped = daily.copy()
     for row in rows:
+        if end < row.day <= today:
+            continue
         if row.day not in daily:
             return Unavailable("Campaign date outside the requested month-to-date range")
         if row.spend and not (row.adam_id or "").isdecimal():

@@ -1,5 +1,5 @@
 import unittest
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 
 from pnl_fx import RateTable
@@ -82,6 +82,46 @@ class FetchGoogleAdsDailyTest(unittest.TestCase):
             {"customerClient": {"id": "111", "currencyCode": "USD"}},
             {"customerClient": {"id": "222", "currencyCode": "INR"}},
         ]
+
+    def test_all_queries_end_when_the_last_child_closes_even_if_idle(self):
+        calls = []
+
+        def search(token, account, query):
+            calls.append((account, query))
+            if account == CREDS["login_customer_id"]:
+                return [
+                    {"customerClient": {"id": "111", "timeZone": "Asia/Dubai"}},
+                    {"customerClient": {"id": "222", "timeZone": "America/Los_Angeles"}},
+                    {"customerClient": {"id": "2222222222"}},  # skipped
+                ]
+            return [] if account == "222" else [
+                {"segments": {"date": "2026-12-14"}, "metrics": {"costMicros": "3000000"}},
+            ]
+
+        day = date(2026, 12, 15)
+        for hour, end in ((0, 14), (8, 15)):  # 05:30 IST, then exactly midnight PST
+            calls.clear()
+            result = fetch_google_ads_daily(
+                CREDS, day, self.table, search=search,
+                now=datetime(2026, 12, 16, hour, tzinfo=timezone.utc),
+            )
+            self.assertIn("customer_client.time_zone", calls[0][1])
+            self.assertEqual([account for account, _ in calls[1:]], ["111", "222"])
+            for _, query in calls[1:]:
+                self.assertIn(f"BETWEEN '2026-12-01' AND '2026-12-{end}'", query)
+            self.assertEqual(max(result), day.replace(day=end))
+            self.assertEqual(sum(result.values()), Decimal("3"))
+
+    def test_missing_account_zone_and_open_first_day_never_book_zero(self):
+        now = datetime(2026, 12, 2, tzinfo=timezone.utc)
+        for zone, message in ((None, "ad account timezone unavailable"),
+                              ("bad/zone", "ad account timezone unavailable"),
+                              ("America/Los_Angeles", "no closed ad days yet")):
+            children = [{"customerClient": {"id": "111", "timeZone": zone}}]
+            result = fetch_google_ads_daily(
+                CREDS, date(2026, 12, 1), self.table, search=searcher(children, {}), now=now,
+            )
+            self.assertEqual(result, Unavailable(message))
 
     def test_groups_accounts_by_segments_date_and_converts(self):
         costs = {

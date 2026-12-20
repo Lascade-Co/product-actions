@@ -10,12 +10,13 @@ API version, and all this needs is two queries.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Callable, Optional
 
 import requests
 
+from pnl_ad_days import closed_through
 from pnl_fx import RateTable, convert_all
 from pnl_money import Amount, SourceValue, Unavailable, to_decimal
 
@@ -26,7 +27,7 @@ _MICROS = Decimal("1000000")
 _TIMEOUT = 120
 
 CHILDREN_QUERY = """
-    SELECT customer_client.id, customer_client.currency_code
+    SELECT customer_client.id, customer_client.currency_code, customer_client.time_zone
     FROM customer_client
     WHERE customer_client.manager = FALSE AND customer_client.status = 'ENABLED'
 """
@@ -130,8 +131,10 @@ def fetch_google_ads_daily(
     today: date,
     table: RateTable,
     search: Optional[Callable[[str, str, str], list]] = None,
+    *,
+    now: datetime | None = None,
 ):
-    """Return current-month spend grouped by ``segments.date``."""
+    """Spend through the requested day, capped at the last closed day when live."""
     manager = str(creds["login_customer_id"])
     skip = {str(value) for value in creds.get("skip_customer_ids", [])}
     try:
@@ -145,14 +148,20 @@ def fetch_google_ads_daily(
 
         children = search(token, manager, CHILDREN_QUERY)
         accounts = []
+        zones = []
         for row in children:
             client = row.get("customerClient", {})
             customer_id = str(client.get("id", ""))
             if customer_id and customer_id not in skip:
                 accounts.append((customer_id, client.get("currencyCode", "USD")))
+                zones.append(client.get("timeZone"))
         if not accounts:
             return Unavailable("Google Ads: the MCC returned no eligible child accounts")
 
+        if now is not None:
+            today = closed_through(today, now, zones)
+            if isinstance(today, Unavailable):
+                return today
         start = today.replace(day=1)
         query = DAILY_COST_QUERY.format(start=start.isoformat(), end=today.isoformat())
         by_day = {}

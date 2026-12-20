@@ -6,7 +6,7 @@ import runpy
 import tempfile
 import unittest
 from contextlib import chdir, redirect_stderr, redirect_stdout
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock, mock_open, patch
@@ -127,7 +127,8 @@ class BuildReportTest(unittest.TestCase):
         )))
         today = date(2026, 12, 21)
         for amount in ("0.00", "13.17"):
-            report = build_report(config, today, self.sources(), apple_scope_daily={today: Decimal(amount)})
+            report = build_report(config, today, self.sources(), apple_scope_daily={today: Decimal(amount)},
+                                  cutoffs={"App Store": date(2026, 12, 20)})
             self.assertEqual(report["apple_scope_adjustment"], Amount(Decimal(amount)))
             self.assertEqual(report["benchmark_exclusions"], ["Apple Search Ads", "Web (Stripe)"])
             html = render(report)
@@ -207,7 +208,7 @@ class FixedDateReportTest(unittest.TestCase):
         now = datetime(2026, 12, 21, 18, tzinfo=pnl_stripe.REPORTING_TZ)
 
         def daily(amount):
-            values = {today.replace(day=d): Decimal("0") for d in range(1, 22)}
+            values = {today.replace(day=d): Decimal("0") for d in range(1, 21)}
             values[completed] = Decimal(amount)
             return values
 
@@ -241,7 +242,6 @@ class FixedDateReportTest(unittest.TestCase):
             build_rate_table=Mock(return_value=RateTable({}, completed)),
             fetch_appstore_daily=Mock(return_value=daily("100")),
             fetch_playstore_daily=Mock(return_value=daily("50")),
-            fetch_head_spend=Mock(return_value=Amount(Decimal("1.2345"))),
             fetch_head_spend_daily=Mock(return_value=daily("1.2345")),
             fetch_meta_ads_daily=Mock(return_value=daily("2")),
             fetch_google_ads_daily=Mock(return_value=daily("3")),
@@ -266,6 +266,74 @@ class FixedDateReportTest(unittest.TestCase):
         self.assertEqual(data["current_daily"][20], Decimal("140.1955"))
         self.assertNotIn(21, data["current_daily"])
 
+    def test_ist_build_uses_real_coverage_and_the_run_rate_date(self):
+        # At the gate it is still the 15th in UTC. Dubai and IST have rolled.
+        now = datetime(2026, 12, 15, 23, 35, tzinfo=timezone.utc)
+        report_day = date(2026, 12, 15)
+        dates = [date(2026, 12, n) for n in range(1, 16)]
+        config = load_config(ENV)
+        table = RateTable({}, report_day)
+
+        def rows(end, value):
+            return dict.fromkeys(dates[:end], Decimal(value))
+
+        self.enterContext(patch.multiple(
+            marketing_net, DayCache=Mock(return_value=None), build_rate_table=Mock(return_value=table),
+            fetch_playstore_daily=Mock(return_value=rows(13, 20)),
+            fetch_stripe_daily=Mock(return_value=rows(15, 8)),
+            fetch_head_spend_daily=Mock(return_value=rows(15, 1)),
+            fetch_google_ads_daily=Mock(return_value=rows(14, 2)),
+            fetch_meta_ads_daily=Mock(return_value=rows(14, 3)),
+            fetch_apple_ads_daily=Mock(return_value=rows(15, 5)),
+        ))
+        for available in (15, 14, 12):
+            with self.subTest(app_store_through=available):
+                requested = []
+
+                def fetch_day(config, day):
+                    requested.append(day)
+                    if day.day <= available:
+                        return "Provider\tDeveloper Proceeds\tUnits\tCurrency of Proceeds\nA\t10\t1\tUSD\n"
+
+                with patch("pnl_appstore._fetch_day", side_effect=fetch_day):
+                    report, charts = marketing_net.collect(config, report_day, now)
+                self.assertEqual(requested, dates)
+                self.assertEqual(report["cutoffs"]["App Store"], dates[available - 1])
+                self.assertEqual(report["cutoffs"]["Play Store"], dates[12])
+                # Live and March both use the exact same rates per day here.
+                expected = 10 * available + 20 * 13 + 8 * 15 - (1 + 5) * 15 - (2 + 3) * 14
+                self.assertEqual(report["comparison"]["current_net"], Amount(Decimal(expected)))
+                self.assertEqual(report["comparison"]["reference_net"], Amount(Decimal(expected)))
+                warnings = ["Play Store: trailing sales days excluded"]
+                if available < 14:
+                    warnings.insert(0, "App Store: publication more than one day behind")
+                self.assertEqual(report["warnings"], warnings)
+                self.assertEqual(max(charts["current_daily"]), min(13, available))
+                self.assertEqual(charts["estimate"][31], Decimal(27 * 31))
+                marketing_net.build_rate_table.assert_called_with([], report_day)
+                marketing_net.fetch_playstore_daily.assert_called_with(config["playstore"], report_day, table)
+                marketing_net.fetch_google_ads_daily.assert_called_with({}, report_day, table, now=now)
+
+    def test_recovering_december_in_january_uses_run_fx_and_refuses_current_month_spend(self):
+        report_day = date(2026, 12, 29)
+        run = datetime(2027, 1, 3, 6, tzinfo=pnl_stripe.REPORTING_TZ)
+        table = RateTable({}, date(2027, 1, 2))
+        days = {report_day.replace(day=n): Decimal(1) for n in range(1, 30)}
+        with patch("pnl_spend.fetch_head_spend") as spend, patch.multiple(
+            marketing_net, DayCache=Mock(), build_rate_table=Mock(return_value=table),
+            fetch_appstore_daily=Mock(return_value=days), fetch_playstore_daily=Mock(return_value=days),
+            fetch_stripe_daily=Mock(return_value=days), fetch_google_ads_daily=Mock(return_value=days),
+            fetch_meta_ads_daily=Mock(return_value=days), fetch_apple_ads_daily=Mock(return_value=days),
+        ):
+            report, charts = marketing_net.collect(load_config(ENV), report_day, run)
+            marketing_net.build_rate_table.assert_called_once_with([], date(2027, 1, 2))
+            self.assertIs(marketing_net.fetch_playstore_daily.call_args.args[2], table)
+        spend.assert_not_called()
+        self.assertEqual(report["month_label"], "Dec 1–29")
+        self.assertEqual(report["warnings"], ["Influencer: outside PNL’s current month"])
+        self.assertEqual(charts["warning"], "Influencer: outside PNL’s current month")
+        self.assertIsInstance(report["comparison"]["value"], Unavailable)
+
 
 class PublicDiagnosticsTest(unittest.TestCase):
     marker = "private-fixture-value"
@@ -275,20 +343,23 @@ class PublicDiagnosticsTest(unittest.TestCase):
         # Capture both bytes and the text drawn into each PNG, since reading
         # a compressed file alone cannot detect a credential drawn as pixels.
         output = mock_open()
+        # Keep Google as the single unavailable source in all three images.
+        covered = {date(2026, 12, n): Decimal(0) for n in range(1, 21)}
         self.enterContext(patch.object(marketing_net, "os", environ=ENV))
         self.enterContext(patch.object(marketing_net, "open", output, create=True))
-        self.enterContext(patch.object(marketing_net, "datetime")).now.return_value = datetime(2026, 12, 21)
+        self.enterContext(patch.object(marketing_net, "datetime")).now.return_value = datetime(
+            2026, 12, 21, 6, tzinfo=timezone.utc
+        )
         self.enterContext(patch.multiple(
             marketing_net, DayCache=Mock(),
             build_rate_table=Mock(return_value=RateTable({}, date(2026, 12, 20), missing={self.reason})),
-            fetch_appstore_daily=Mock(return_value={}),
-            fetch_playstore_daily=Mock(return_value={}),
-            fetch_stripe_daily=Mock(return_value={}),
-            fetch_head_spend=Mock(return_value=Amount(Decimal("0"))),
-            fetch_head_spend_daily=Mock(return_value={}),
-            fetch_meta_ads_daily=Mock(return_value={}),
+            fetch_appstore_daily=Mock(return_value=covered),
+            fetch_playstore_daily=Mock(return_value=covered),
+            fetch_stripe_daily=Mock(return_value=covered),
+            fetch_head_spend_daily=Mock(return_value=covered),
+            fetch_meta_ads_daily=Mock(return_value=covered),
             fetch_google_ads_daily=Mock(return_value=Unavailable(self.reason)),
-            fetch_apple_ads_daily=Mock(return_value={}),
+            fetch_apple_ads_daily=Mock(return_value=covered),
         ))
         send = self.enterContext(patch.object(
             marketing_net, "telegram_send_media_group", side_effect=marketing_net.NotifyError(self.reason),
@@ -343,7 +414,9 @@ class ChannelTest(unittest.TestCase):
         self.env = dict(ENV, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="123")
         del self.env["TELEGRAM_BOT_TOKEN"], self.env["MARKETING_NET_CHAT_ID"]
         self.enterContext(patch.object(marketing_net, "os", environ=self.env))
-        self.enterContext(patch.object(marketing_net, "datetime")).now.return_value = datetime(2026, 11, 3)
+        self.enterContext(patch.object(marketing_net, "datetime")).now.return_value = datetime(
+            2026, 11, 4, 18, tzinfo=pnl_stripe.REPORTING_TZ
+        )
 
         def daily(value, end=3):
             return Mock(return_value={date(2026, 11, day): Decimal(value) for day in range(1, end + 1)})
@@ -352,7 +425,7 @@ class ChannelTest(unittest.TestCase):
         self.enterContext(patch.multiple(
             marketing_net, DayCache=Mock(), build_rate_table=Mock(return_value=None),
             fetch_appstore_daily=daily(40, 2), fetch_playstore_daily=daily(20),
-            fetch_stripe_daily=daily(10), fetch_head_spend=Mock(return_value=Amount(Decimal(9))),
+            fetch_stripe_daily=daily(10),
             fetch_head_spend_daily=daily(3), fetch_google_ads_daily=daily(2),
             fetch_meta_ads_daily=daily(4), fetch_apple_ads_daily=daily(1),
             render_png=Mock(return_value=b"card"),
@@ -363,6 +436,78 @@ class ChannelTest(unittest.TestCase):
             telegram_send_photo=Mock(side_effect=AssertionError),
         ))
         self.post = self.enterContext(patch("delivery.requests.post", return_value=Mock(status_code=200)))
+
+    def test_daily_build_once_then_release_both_with_the_dated_key(self):
+        self.env.update(GITHUB_EVENT_NAME="schedule", RESEND_API_KEY="example", MAIL_TO="ignored",
+                        TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1",
+                        SEND_EMAIL="true", SEND_TELEGRAM="true")
+
+        def release(*args):
+            self.assertTrue(Path("out/marketing-net-daily.html").exists())
+            self.assertTrue(Path("message.png").exists())
+            self.post.assert_not_called()
+            self.album.assert_not_called()
+
+        with patch("hold.hold_until", side_effect=release) as hold, patch("gate.emit") as emit:
+            self.assertEqual(marketing_net.main(["--daily", "--delivery-date", "2026-11-04"]), 0)
+        hold.assert_called_once_with(date(2026, 11, 4), "America/Los_Angeles", "06:00")
+        self.album.assert_called_once()
+        self.post.assert_called_once()
+        self.assertCountEqual([c.kwargs for c in emit.call_args_list],
+                              [{"email": "accepted"}, {"telegram": "accepted"}])
+        request = self.post.call_args.kwargs
+        self.assertEqual(request["headers"]["Idempotency-Key"], "marketing-net/daily/2026-11-04")
+        body = json.loads(request["data"])
+        self.assertEqual(body["to"], ["cherian@lascade.com"])
+        self.assertIn("Tue, 03 Nov", body["subject"])
+        self.assertIn("$140", body["html"])
+        self.assertIn("Net · $140", Path("message.html").read_text())
+        for fetch in (marketing_net.fetch_appstore_daily, marketing_net.fetch_playstore_daily,
+                      marketing_net.fetch_stripe_daily, marketing_net.fetch_head_spend_daily,
+                      marketing_net.fetch_google_ads_daily, marketing_net.fetch_meta_ads_daily,
+                      marketing_net.fetch_apple_ads_daily):
+            fetch.assert_called_once()
+            self.assertIn(date(2026, 11, 3), fetch.call_args.args)
+
+    def test_daily_telegram_credential_failure_records_email_and_only_retries_telegram(self):
+        self.env.update(GITHUB_EVENT_NAME="schedule", RESEND_API_KEY="example",
+                        SEND_EMAIL="true", SEND_TELEGRAM="true")
+        with patch("hold.hold_until"), patch("gate.emit") as emit:
+            self.assertEqual(marketing_net.main(["--daily"]), 1)
+            emit.assert_called_once_with(email="accepted")
+            self.album.assert_not_called()
+            self.env.update(SEND_EMAIL="false", TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1")
+            emit.reset_mock()
+            self.assertEqual(marketing_net.main(["--daily"]), 0)
+            emit.assert_called_once_with(telegram="accepted")
+        self.album.assert_called_once()
+        self.post.assert_called_once()
+
+    def test_daily_resend_credential_failure_records_telegram_and_only_retries_email(self):
+        self.env.update(GITHUB_EVENT_NAME="schedule", TELEGRAM_BOT_TOKEN="t", MARKETING_NET_CHAT_ID="-1",
+                        SEND_EMAIL="true", SEND_TELEGRAM="true")
+        with patch("hold.hold_until"), patch("gate.emit") as emit:
+            self.assertEqual(marketing_net.main(["--daily"]), 1)
+            emit.assert_called_once_with(telegram="accepted")
+            self.post.assert_not_called()
+            self.env.update(SEND_TELEGRAM="false", RESEND_API_KEY="example")
+            emit.reset_mock()
+            # Recovery runs use a fresh checkout.
+            with tempfile.TemporaryDirectory() as work, chdir(work):
+                self.assertEqual(marketing_net.main(["--daily"]), 0)
+            emit.assert_called_once_with(email="accepted")
+        self.album.assert_called_once()
+        self.post.assert_called_once()
+
+    def test_daily_preview_has_no_hold_or_receipts(self):
+        with patch("hold.hold_until") as hold, patch("gate.emit") as emit:
+            self.assertEqual(marketing_net.main(["--daily", "--dry-run"]), 0)
+        hold.assert_not_called()
+        emit.assert_not_called()
+        self.post.assert_not_called()
+        self.album.assert_not_called()
+        self.assertTrue(Path("out/marketing-net-daily.html").exists())
+        self.assertTrue(Path("message.png").exists())
 
     def test_email_dispatch_without_telegram_credentials_uses_fixed_addresses(self):
         self.env.update(RESEND_API_KEY="example", MAIL_TO="other@example.org")

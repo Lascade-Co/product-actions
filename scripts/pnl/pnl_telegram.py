@@ -64,9 +64,15 @@ def report_notes(report: dict) -> list[str]:
             notes.append(f"Apple Ads includes ${adjustment.usd:,.2f} for app {app} outside Metrics.")
         else:
             notes.append(f"Apple Ads spend outside Metrics for app {app} is unavailable.")
-    window = report.get("appstore_window_label")
-    if window:
-        notes.append(f"App Store {window}. Other sources through today.")
+    cutoffs = report.get("cutoffs") or {}
+    coverage = [
+        f"{label} through {cutoffs[label]:%b %-d}."
+        for label in (*report["revenue"], *report["spend"]) if label in cutoffs
+    ]
+    # Two dated sources fit on one line of the PNG card.
+    notes.extend(" ".join(coverage[i:i + 2]) for i in range(0, len(coverage), 2))
+    if "Play Store" in report["revenue"]:
+        notes.append("Play Store gives no completion signal. We omit its latest sales day.")
     return notes
 
 

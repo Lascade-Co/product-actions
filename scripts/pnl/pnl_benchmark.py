@@ -30,8 +30,19 @@ _PUBLIC_REASONS = {
     "OSError": "OSError",
     "TimeoutError": "TimeoutError",
     "App Store: no published days in the window yet": "no published days yet",
+    "App Store: invalid report layout": "sales report layout changed",
+    "publication more than one day behind": "publication more than one day behind",
+    "no covered days yet": "no covered days yet",
     "Play Store: no net factor derivable — excluded": "no settled net factor",
+    "Play Store: no covered sales days": "no complete sales days yet",
+    "Play Store: no sales report": "sales report unavailable",
+    "Play Store: invalid sales layout": "sales report layout changed",
+    "trailing sales days excluded": "trailing sales days excluded",
     "PNL daily spend attribution is unavailable": "daily attribution unavailable",
+    "outside PNL’s current month": "outside PNL’s current month",
+    "ad account timezone unavailable": "ad account timezone unavailable",
+    "no closed ad days yet": "no closed ad days yet",
+    "Apple Search Ads: ad account timezone unavailable": "ad account timezone unavailable",
     "Apple Search Ads: not configured": "account not configured",
     "Apple Search Ads: missing daily metrics or inconsistent spend": "incomplete daily spend",
     "Apple Search Ads: missing daily metrics or inconsistent installs": "incomplete daily installs",
@@ -201,33 +212,30 @@ def _validate(payload: dict, version: int) -> dict:
     }
 
 
-def benchmark_report(benchmark: dict, today: date) -> dict:
-    """Build the same per-source windows as the live month-to-date report.
-
-    App Store stops one day earlier; every other source includes the comparison
-    day. This is the same deliberate window mismatch shown in the live card.
-    """
+def benchmark_report(benchmark: dict, today: date, *, cutoffs: dict[str, date] | None = None) -> dict:
+    """Mirror each live source's inclusive day of month in the closed period."""
     month = benchmark["month"]
     last_day = calendar.monthrange(month.year, month.month)[1]
     through = min(today.day, last_day)
     labels = categories(benchmark["exclusions"])
     revenue = dict.fromkeys(labels["revenue"], Decimal("0"))
     spend = dict.fromkeys(labels["spend"], Decimal("0"))
+    ends = {
+        label: min(through, (cutoffs or {}).get(label, today).day)
+        for label in revenue.keys() | spend.keys()
+    }
 
     for day_text, item in benchmark["days"].items():
         day_number = date.fromisoformat(day_text).day
-        if day_number > through:
-            continue
-        for label in revenue:
-            if label != "App Store" or day_number < through:
-                revenue[label] += item["revenue"][label]
-        for label in spend:
-            spend[label] += item["spend"][label]
+        for section, totals in (("revenue", revenue), ("spend", spend)):
+            for label in totals:
+                if day_number <= ends[label]:
+                    totals[label] += item[section][label]
 
     return {
         "revenue": {label: Amount(value) for label, value in revenue.items()},
         "spend": {label: Amount(value) for label, value in spend.items()},
-        "through": through,
+        "through": max(ends.values()),
     }
 
 
@@ -246,7 +254,7 @@ def displayed_net(report: dict, included=frozenset(SOURCES)):
 
 
 def comparison(report: dict, benchmark: dict, today: date) -> dict:
-    reference = benchmark_report(benchmark, today)
+    reference = benchmark_report(benchmark, today, cutoffs=report.get("cutoffs"))
     included = included_sources(benchmark)
     current_net = displayed_net(report, included)
     reference_net = displayed_net(reference, included)

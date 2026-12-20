@@ -9,7 +9,7 @@ from pnl_telegram import report_notes
 
 TITLE = "Marketing net"
 PLAY_NOTE = (
-    "Play Store revenue is an estimate based on this month’s sales and the share "
+    "Play Store revenue is an estimate based on reported sales and the share "
     "of sales paid out in the last settled month."
 )
 
