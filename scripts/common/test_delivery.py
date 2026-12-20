@@ -1,5 +1,6 @@
 """Resend delivery payload, frozen-envelope, and public-log safety tests."""
 import contextlib
+from datetime import timedelta
 import hashlib
 import io
 import json
@@ -9,7 +10,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import audience
 import delivery
+
+DAY = timedelta(days=1)
 
 
 @contextlib.contextmanager
@@ -25,6 +29,48 @@ def _chdir(path):
 class DeliveryTests(unittest.TestCase):
     def _module(self):
         return delivery
+
+    def _assert_digest_envelope(self, digest, edition, date, expected_to, expected_key, test_to=""):
+        with tempfile.TemporaryDirectory() as directory, _chdir(directory), \
+             patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key", "MAIL_FROM": "from@example.com",
+                                     "GITHUB_RUN_ID": "42"}), \
+             patch.object(delivery, "send_frozen") as send:
+            path = Path("out") / f"frozen-{digest}-{edition}.json"
+            if not expected_to:
+                with self.assertRaisesRegex(delivery.DeliveryError, "No recipients configured"):
+                    delivery.send_digest(digest, edition, "subject", "body", report_date=date)
+                self.assertFalse(path.exists())
+                send.assert_not_called()
+                return
+            delivery.send_digest(digest, edition, "subject", "body", report_date=date, test_to=test_to)
+            send.assert_called_once_with(str(path), "re_test_key")
+            envelope = json.loads(path.read_text())
+            self.assertEqual(envelope["key"], expected_key)
+            self.assertEqual(json.loads(envelope["body"])["to"], expected_to)
+
+    def test_digest_envelopes_at_ist_move_boundaries(self):
+        config = delivery.load_config()["digests"]
+        cherian = [audience.MOVE]
+        for digest in sorted(audience.REPORTS - {"install_paid"}):
+            team = config[digest]["recipients"]["ist"]
+            for date, pt, ist in (
+                (audience.START - 2 * DAY, cherian, team),
+                (audience.START - DAY, cherian, team),
+                (audience.START, [], team + cherian),
+                (audience.HANDOVER - DAY, [], team + cherian),
+                (audience.HANDOVER, cherian, team + cherian),  # Deliberate handover overlap.
+                (audience.HANDOVER + DAY, cherian, team),
+            ):
+                for edition, expected in (("pt", pt), ("ist", ist)):
+                    with self.subTest(digest=digest, date=date, edition=edition):
+                        self._assert_digest_envelope(digest, edition, date.isoformat(), expected,
+                                                     f"{digest}/{edition}/{date}")
+
+    def test_explicit_test_envelopes_bypass_ist_move(self):
+        for edition in ("pt", "ist"):
+            with self.subTest(edition=edition):
+                self._assert_digest_envelope("revenue", edition, audience.START.isoformat(), ["test@example.com"],
+                                             f"revenue/{edition}/test/42", test_to="test@example.com")
 
     def test_transport_encodes_subject_and_test_recipient_without_logging_content(self):
         delivery = self._module()

@@ -1,12 +1,15 @@
-"""Static wiring checks for the install-to-paid and watchdog workflows."""
+"""Settings and wiring checks for the install-to-paid and watchdog workflows."""
+import datetime as dt
 from pathlib import Path
 
 import pytest
 import yaml
 
 import workflow as W
+from audience import HANDOVER, START
 
 ROOT = Path(__file__).resolve().parents[2]
+DAY = dt.timedelta(days=1)
 
 
 def load(name):
@@ -19,6 +22,19 @@ WATCH = load("install-paid-watchdog.yml")
 
 def runs(job):
     return "\n".join(step.get("run", "") for step in job["steps"])
+
+
+def settings(monkeypatch, capsys, now, **overrides):
+    import ip_workflow
+
+    env = {"EVENT": "workflow_dispatch", "INPUT_EDITION": "pt", "INPUT_DATE": "", "REPORT_DATE": "",
+           "RECOVERY": "false", "FORCE_RESEND": "false", "DRY_RUN": "false", "GITHUB_OUTPUT": "",
+           "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REF": "refs/heads/main",
+           "NOW": now, "RUN_CREATED_AT": now, **overrides}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert ip_workflow.main(["settings"]) == 0
+    return dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
 
 
 class TestDailyWorkflow:
@@ -34,6 +50,67 @@ class TestDailyWorkflow:
         text = runs(DAILY["jobs"][name])
         assert "scripts/common/gate.py" in text and "--target 05:05" in text
         assert "catchup" not in text
+
+    def test_settings_date_reaches_both_gates_build_and_sender(self):
+        jobs = DAILY["jobs"]
+        for name, source in (("gate", "${{ steps.settings.outputs.report_date }}"),
+                             ("gate2", "${{ needs.gate.outputs.report_date }}")):
+            gate = next(step for step in jobs[name]["steps"] if step.get("id") == "gate")
+            assert jobs[name]["outputs"]["report_date"] == source
+            assert gate["env"]["REPORT_DATE"] == source
+            assert '--report-date "$REPORT_DATE"' in gate["run"]
+        steps = jobs["email"]["steps"]
+        dates = next(step for step in steps if step.get("id") == "dates")
+        assert dates["env"]["REPORT_DATE"] == "${{ needs.gate2.outputs.report_date }}"
+        for script in ("ip_main.py", "ip_send.py"):
+            step = next(step for step in steps if script in step.get("run", ""))
+            assert step["env"]["REPORT_DATE"] == "${{ steps.dates.outputs.report_date }}"
+            assert '--report-date "$REPORT_DATE"' in step["run"]
+
+    def test_blank_recovery_keeps_the_gate_date_across_ist_cutoff(self, monkeypatch, capsys):
+        previous = (START - DAY).isoformat()
+        gate = settings(monkeypatch, capsys, f"{previous}T23:29:00Z", INPUT_EDITION="ist", RECOVERY="true")
+        assert gate["report_date"] == previous
+        email = settings(monkeypatch, capsys, f"{previous}T23:31:00Z", INPUT_EDITION="ist", RECOVERY="true",
+                         REPORT_DATE=gate["report_date"])
+        assert email["report_date"] == previous
+
+    def test_dormant_editions_skip_both_gates_and_email_without_failure(self):
+        jobs = DAILY["jobs"]
+        timing = next(step for step in jobs["gate"]["steps"] if step.get("id") == "gate")
+        assert timing["if"] == "steps.settings.outputs.dormant != 'true'"
+        assert jobs["gate"]["outputs"]["proceed"] == (
+            "${{ steps.settings.outputs.dormant == 'true' && 'false' || steps.gate.outputs.proceed }}")
+        assert jobs["gate2"]["if"] == "needs.gate.outputs.proceed == 'true'"
+        assert jobs["gate2"]["outputs"]["proceed"] == "${{ steps.gate.outputs.proceed }}"
+        assert jobs["email"]["if"] == "needs.gate2.outputs.proceed == 'true'"
+        assert jobs["notify"]["if"] == "${{ failure() }}"
+
+    @pytest.mark.parametrize("day,pt_dormant", [
+        (START - 2 * DAY, False), (START - DAY, False), (START, True),
+        (HANDOVER - DAY, True), (HANDOVER, False), (HANDOVER + DAY, False),
+    ])
+    @pytest.mark.parametrize("cron", [item["cron"] for item in DAILY["on"]["schedule"]])
+    def test_each_cron_uses_the_edition_report_day(self, monkeypatch, capsys, day, pt_dormant, cron):
+        minute, hour = map(int, cron.split()[:2])
+        edition = "pt" if minute == 41 else "ist"
+        # IST preparation starts the previous UTC evening.
+        date = day - DAY if edition == "ist" else day
+        now = f"{date}T{hour:02d}:{minute:02d}:00Z"
+        gate = settings(monkeypatch, capsys, now, EVENT="schedule", SCHEDULE=cron)
+        assert gate["edition"] == edition
+        assert gate["report_date"] == day.isoformat()
+        assert gate["dormant"] == ("true" if edition == "pt" and pt_dormant else "false")
+
+    @pytest.mark.parametrize("inputs,dormant", [
+        ({"RECOVERY": "true"}, "true"), ({"FORCE_RESEND": "true"}, "true"),
+        ({}, "false"), ({"DRY_RUN": "true"}, "false"),
+        ({"DRY_RUN": "true", "RECOVERY": "true"}, "false"),
+        ({"RECOVERY": "true", "INPUT_EDITION": "ist"}, "false"),
+    ])
+    def test_only_real_pt_dispatches_sleep(self, monkeypatch, capsys, inputs, dormant):
+        gate = settings(monkeypatch, capsys, f"{START + DAY}T00:00:00Z", INPUT_DATE=START.isoformat(), **inputs)
+        assert gate["dormant"] == dormant
 
     def test_hold_runs_between_build_and_dedupe_then_deliver(self):
         steps = [step.get("name", "") for step in DAILY["jobs"]["email"]["steps"]]
