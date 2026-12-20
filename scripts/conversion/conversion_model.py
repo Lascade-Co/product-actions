@@ -7,7 +7,7 @@ from dates import SHORT_MONTHS, long_date
 
 
 def format_pct(rate):
-    return f"{rate:.1f}"
+    return "n/a" if rate is None else f"{rate:.1f}%"
 
 
 def format_num(n):
@@ -48,21 +48,26 @@ def build_model(apps_config, app_data, now_dt, display_tz=None, *, date_from, da
 
     for app_cfg in apps_config:
         name = app_cfg["name"]
-        data = app_data.get(name, {"overall_rate": 0.0, "total_installs": 0,
-                                    "total_paid": 0, "cohorts": []})
+        data = app_data.get(name, {})
+        installs = data.get("total_installs")
+        paid = data.get("total_paid")
+        rate = data.get("overall_rate")
+        available = None not in (installs, paid, rate)
 
         apps.append({
             "name": name,
-            "overall_rate": data.get("overall_rate", 0.0),
-            "total_installs": data.get("total_installs", 0),
-            "installs_per_day": round(data.get("total_installs", 0) / window_days),
-            "total_paid": data.get("total_paid", 0),
+            "overall_rate": rate if available else None,
+            "total_installs": installs,
+            "installs_per_day": round(installs / window_days) if available else None,
+            "total_paid": paid,
             "cohorts": data.get("cohorts", []),
-            "has_data": data.get("total_installs", 0) > 0,
+            "has_data": available,
         })
 
     disp_now = now_dt.astimezone(display_tz) if display_tz else now_dt
     date_str = long_date(disp_now)
+    if display_tz:
+        date_str += f" · Install dates in {str(display_tz).split('/')[-1]} time"
 
     return {
         "apps": apps,

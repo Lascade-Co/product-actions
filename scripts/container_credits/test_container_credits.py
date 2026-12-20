@@ -1,0 +1,93 @@
+"""Offline checks for Dubai calendar-day credit totals and unavailable readings."""
+from datetime import date
+import json
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
+
+from container_credits_fetch import fetch_credit_revenue
+from container_credits_model import build_model
+from container_credits_render import render
+
+PRODUCTS = json.loads((Path(__file__).resolve().parents[2] / "data/container_credits.json").read_text())
+DAY = date(2026, 12, 31)
+
+
+def chart(field, *values):
+    rows = [{"title": product["name"], "value": value}
+            for product, value in zip(PRODUCTS, values)]
+    rows.append({"title": "Other item", "value": 999})
+    return Mock(status_code=200, **{"json.return_value": {"data": {field: {"data": rows}}}})
+
+
+def fetch(revenue, counts):
+    with patch("requests.post", side_effect=[revenue, counts]) as post:
+        result = fetch_credit_revenue("fixture", DAY.isoformat(), DAY.isoformat(), PRODUCTS, tz="Asia/Dubai")
+    for call in post.call_args_list:
+        assert call.kwargs["headers"]["Adapty-Tz"] == "Asia/Dubai"
+        assert call.kwargs["json"]["filters"]["date"] == ["2026-12-31", "2026-12-31"]
+    return result
+
+
+def test_only_configured_packs_count_towards_dubai_day_and_month():
+    data = fetch(chart("net_revenue", 1.5, 3, 0), chart("common", 1, 2, 0))
+    tail, html = render(build_model(PRODUCTS, data, data, DAY))
+    assert tail == "$4.50 (3 purchases)"
+    assert "Thursday, 31 December 2026 · Dubai calendar day" in html
+    assert "1–31 Dec 2026" in html
+    assert "Since" not in html
+    assert "Today" not in html
+
+
+def test_explicit_zero_remains_zero():
+    data = fetch(chart("net_revenue", 0, 0, 0), chart("common", 0, 0, 0))
+    tail, html = render(build_model(PRODUCTS, data, data, DAY))
+    assert tail == "$0.00 (0 purchases)"
+    assert "No purchases" in html
+    assert "n/a" not in html
+
+
+def test_failed_request_and_missing_series_do_not_become_no_purchases():
+    data = fetch(requests.Timeout(), chart("wrong_series", 0, 0, 0))
+    tail, html = render(build_model(PRODUCTS, data, data, DAY))
+    assert tail == "n/a (n/a purchases)"
+    assert "n/a month to date" in html
+    assert "n/a net revenue" in html
+    assert "No purchases" not in html
+    assert "$n/a" not in html
+    assert "$0.00" not in html
+
+
+def test_omitted_pack_prevents_partial_total_but_preserves_known_values():
+    data = fetch(chart("net_revenue", 3, 4), chart("common", 1, 2, 3))
+    tail, html = render(build_model(PRODUCTS, data, data, DAY))
+    assert tail == "n/a (6 purchases)"
+    assert "$3.00" in html
+    assert "$7.00" not in html
+    assert "10 Container Credits" in html
+
+
+def test_failed_count_does_not_hide_known_revenue():
+    data = fetch(chart("net_revenue", 1, 3, 4), Mock(status_code=503))
+    tail, html = render(build_model(PRODUCTS, data, data, DAY))
+    assert tail == "$8.00 (n/a purchases)"
+    assert "$4.00" in html
+    assert "No purchases" not in html
+
+
+def test_absent_read_and_invalid_row_are_not_zero():
+    data = fetch(chart("net_revenue", 2, 1, None), chart("common", 1, 1, 1))
+    tail, html = render(build_model(PRODUCTS, data, {}, DAY))
+    assert tail == "n/a (3 purchases)"
+    assert "n/a month to date" in html
+    assert "No purchases" not in html
+
+
+def test_ambiguous_pack_revenue_cannot_overwrite_the_original_amount():
+    revenue = chart("net_revenue", 1, 2, 3)
+    rows = revenue.json.return_value["data"]["net_revenue"]["data"]
+    rows.append({"title": PRODUCTS[0]["name"], "value": 4})
+    data = fetch(revenue, chart("common", 1, 1, 1))
+    assert data["total_revenue"] is None
+    assert data["total_count"] == 3

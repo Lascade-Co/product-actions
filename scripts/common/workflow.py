@@ -257,12 +257,55 @@ def settings(env=None, now=None):
     }
 
 
+def data_date_for(report_date, delivery_tz, data_tz):
+    """Last complete calendar day at the frozen edition cutoff, even on recovery."""
+    cutoff = G.target_for(report_date, delivery_tz, (5, 0))
+    return cutoff.astimezone(ZoneInfo(data_tz)).date() - dt.timedelta(days=1)
+
+
+def frozen_model(directory, digest, data_date, build):
+    """Build once per Dubai day for editions sharing a private snapshot directory.
+
+    Only the render model is stored, including unavailable figures. Separate
+    Actions runners need shared storage for this to work across jobs.
+    """
+    if directory is None:
+        return build()
+
+    import fcntl
+    import tempfile
+
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = directory / f"{digest}-{data_date.isoformat()}.json"
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        model = build()
+        # Only publish a complete model. A failed write must never look like a
+        # missing series or give a later edition a partially written total.
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            tmp = Path(staging) / path.name
+            tmp.write_text(json.dumps(model, allow_nan=False), encoding="utf-8")
+            tmp.replace(path)
+        return model
+
+
 def digest_args(digest, resolved):
-    entry = load_config()["digests"][digest]
+    config = load_config()
+    entry = config["digests"][digest]
     if resolved["edition"] not in ("pt", "ist") or not resolved["report_date"]:
         raise ValueError("build requires one edition and report date")
-    return ["-m", entry["module"], *entry["extra_args"],
+    args = ["-m", entry["module"], *entry["extra_args"],
             "--edition", resolved["edition"], "--report-date", resolved["report_date"], "--dry-run"]
+    if "data_tz" in entry:
+        day = data_date_for(dt.date.fromisoformat(resolved["report_date"]),
+                            config["editions"][resolved["edition"]]["tz"], entry["data_tz"])
+        # A preview must never supply production figures.
+        snapshots = Path(os.environ.get("DIGEST_SNAPSHOT_DIR", ".cache/digest-snapshots"))
+        args.extend(["--data-date", day.isoformat(),
+                     "--snapshot-dir", str(snapshots / resolved["mode"])])
+    return args
 
 
 def digest_dedupe(resolved, digest):
