@@ -377,9 +377,9 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual(body["to"], ["cherian@lascade.com"])
         # Live: 2*40 + 3*(20+10-3-2-4-1) = 140. March: 2*10 + 3*(20+8-11) = 71.
         self.assertEqual(body["subject"], "Marketing net · Tue, 03 Nov — $140, $69 above March")
-        for part in ("html", "text"):
-            self.assertIn("$140", body[part])
-            self.assertIn("+$69", body[part])
+        self.assertIn("$140", body["html"])
+        self.assertIn("+$69", body["html"])
+        self.assertIn("$140, $69 above March", body["text"])
 
     def test_dry_run_needs_no_channel_credentials_and_cannot_send(self):
         self.assertEqual(marketing_net.main(["--email-only", "--dry-run"]), 0)

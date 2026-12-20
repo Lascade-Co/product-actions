@@ -135,20 +135,22 @@ class ComparisonTest(unittest.TestCase):
     def test_returns_signed_difference_from_same_day_in_march(self):
         result = comparison(self.report, self.benchmark, date(2026, 8, 10))
         # Current: 350 - 80 = 270. Benchmark: 92 + 203 + 43 - 60 - 28 = 250.
+        self.assertEqual(result["current_net"], Amount(Decimal("270")))
         self.assertEqual(result["value"], Amount(Decimal("20")))
         self.assertEqual(result["label"], "vs Mar 1–10")
 
     def test_exclusions_affect_both_sides_but_leave_the_headline_whole(self):
         today = date(2026, 12, 10)
-        for exclusions, difference in (
-            (["Web (Stripe)"], "13"),
-            (["Apple Search Ads"], "12"),
-            (["Web (Stripe)", "Apple Search Ads"], "5"),
+        for exclusions, current, difference in (
+            (["Web (Stripe)"], "220", "13"),
+            (["Apple Search Ads"], "290", "12"),
+            (["Web (Stripe)", "Apple Search Ads"], "240", "5"),
         ):
             with self.subTest(exclusions=exclusions):
                 benchmark = decode_benchmark(encoded(payload(exclusions=exclusions)))
                 self.assertEqual(benchmark["exclusions"], set(exclusions))
                 result = comparison(self.report, benchmark, today)
+                self.assertEqual(result["current_net"], Amount(Decimal(current)))
                 self.assertEqual(result["value"], Amount(Decimal(difference)))
                 self.assertEqual(displayed_net(self.report), Amount(Decimal("270")))
 
@@ -156,11 +158,13 @@ class ComparisonTest(unittest.TestCase):
         benchmark = decode_benchmark(encoded(payload(exclusions=["Web (Stripe)"])))
         self.report["revenue"]["Web (Stripe)"] = Unavailable("missing invoice")
         result = comparison(self.report, benchmark, date(2026, 12, 10))
+        self.assertEqual(result["current_net"], Amount(Decimal("220")))
         self.assertEqual(result["value"], Amount(Decimal("13")))
 
     def test_incomplete_current_report_refuses_comparison(self):
         self.report["spend"]["Meta Ads"] = Unavailable("expired")
         result = comparison(self.report, self.benchmark, date(2026, 8, 10))
+        self.assertEqual(result["current_net"], Unavailable("comparison requires Meta Ads"))
         self.assertIsInstance(result["value"], Unavailable)
 
 

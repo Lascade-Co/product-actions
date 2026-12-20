@@ -41,10 +41,12 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
     summary = "Net unavailable"
     if isinstance(totals.net, Amount):
         summary = f"{net_label} {net}" if partial else net
-        # Only pair the net with a delta in the inbox when both count the
-        # same sources. The body explains exclusions beside the comparison.
-        if not report.get("benchmark_exclusions"):
-            summary += f", {wording}"
+        # Use the exact total behind the delta. The chart stops a day earlier.
+        if report.get("benchmark_exclusions") and isinstance(delta, Amount):
+            if not partial:
+                summary += " net"
+            summary += f' · Comparable net {_shown(comparison["current_net"])}'
+        summary += f", {wording}"
     subject = f"{TITLE} · {today:%a, %d %b} — {summary}"
 
     # Keep the amount cards short enough for the shell's fixed-width mobile row.
@@ -65,7 +67,7 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
         E.cell(grid),
         chart_block(chart_data),
     ]
-    text = [f"{TITLE} · {window}", f"{net_label}: {net}", f"{label}: {gap}", "", chart_text(chart_data)]
+    text = [f"{TITLE} · {window} {label}", summary, "", chart_text(chart_data)]
 
     for title, sources, total in (
         ("Revenue", totals.revenue, totals.revenue_total),
