@@ -299,12 +299,67 @@ def verify_attempt(day, channel, env):
     _verify_marker(env, attempt_step(day, channel), deadline)
 
 
+def alert(env, post=None) -> int:
+    """Say on Telegram that a marketing net run failed.
+
+    States what is known - a run failed, at which stage - and never that a
+    delivery was missed: five starts are armed each morning and several are
+    MEANT to exit, so a failed start often sits beside a successful delivery.
+    Confirming a genuinely missing delivery would mean reading the very
+    history this run could not reach.
+
+    Deliberately does no date resolution: a run can die before a report date
+    exists, and an alert that needs the broken machinery is not an alert.
+    Uses urllib, not requests, so the alert needs no package install.
+    """
+    token, chat = env.get("TOKEN", "").strip(), env.get("CHAT", "").strip()
+    if not token or not chat:
+        # GitHub supplies an empty string for a missing secret, so a blank
+        # credential must fail loudly rather than look like a sent alert.
+        print("alert-failed: missing Telegram credentials", file=sys.stderr)
+        return 1
+
+    day = env.get("REPORT_DATE") or "an unresolved date"
+    stage = env.get("FAILED_STAGE") or "unknown stage"
+    mode = (env.get("MODE") or "").strip()
+    lead = "Marketing net ALERT TEST" if env.get("TEST_ALERT") == "true" else (
+        f"Marketing net {mode} run" if mode and mode != "real" else "Marketing net")
+    message = (f"{lead} for {day} failed ({stage}). "
+               f"Delivery not confirmed either way. Run: {env.get('RUN_URL', '')}")
+
+    import json as _json
+    import urllib.error
+    import urllib.request
+
+    if post is None:
+        def post(url, payload):
+            request = urllib.request.Request(
+                url, data=_json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status
+    try:
+        status = post(f"https://api.telegram.org/bot{token}/sendMessage",
+                      {"chat_id": chat, "text": message})
+    except (urllib.error.URLError, OSError, ValueError):
+        print("alert-failed: transport", file=sys.stderr)
+        return 1
+    if status != 200:
+        print(f"alert-failed: HTTP {status}", file=sys.stderr)
+        return 1
+    print("alert-sent")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("settings", "elect", "confirm", "wait", "snapshot", "pending"))
+    parser.add_argument("command",
+                        choices=("settings", "elect", "confirm", "wait", "snapshot", "pending", "notify"))
     parser.add_argument("--channel", choices=CHANNELS)
     args = parser.parse_args()
     env = os.environ
+    if args.command == "notify":
+        return alert(env)                # never gated: a failure must still speak
     try:
         now = gate.now_utc()
         if args.command == "settings":
@@ -329,4 +384,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

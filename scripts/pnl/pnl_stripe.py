@@ -83,8 +83,20 @@ def _utc_day_of(created: int) -> date:
     return datetime.fromtimestamp(created, tz=timezone.utc).date()
 
 
+# Pin the API version instead of inheriting each account's dashboard setting.
+# Stripe removed the Charge object's `invoice` field in 2025-03-31.basil; the
+# marineradar account runs 2026-07-29.dahlia, which is where we met it, while
+# lascade runs 2024-11-20.acacia and kept working. Unpinned,
+# every MarineRadar charge raised "invoice association unavailable" and the whole
+# Stripe source went unavailable, so web revenue vanished from the report while
+# the other account worked. Verified 2026-12-20: with this pin all three accounts
+# return the field. A version is a contract; an account setting is not ours.
+STRIPE_VERSION = "2024-11-20.acacia"
+
+
 def _get(key, path, params=None):
-    return requests.get(f"{_BASE}/{path}", params=params, auth=(key, ""), timeout=30)
+    return requests.get(f"{_BASE}/{path}", params=params, auth=(key, ""), timeout=30,
+                        headers={"Stripe-Version": STRIPE_VERSION})
 
 
 def _payload(response):
@@ -180,6 +192,14 @@ def _invoice_tax(key, charge, txn):
         if not rate.is_finite() or rate <= 0:
             raise _Incomplete("invoice tax exchange rate unavailable")
         # Exchange rates convert major units. Convert minor units on both ends.
+        # UNRESOLVED, do not "fix" without evidence that discriminates: a review
+        # argued Stripe's rate maps minor units directly, which would make this
+        # line a 100x error against a zero-decimal currency. Live sampling on
+        # 2026-12-20 could NOT settle it - every observed pair (usd/sgd/qar ->
+        # aed) is 2-decimal to 2-decimal, where this factor is exactly 1, so the
+        # data fits both readings. Settling it needs a real conversion involving
+        # a zero-decimal currency (JPY, KRW), or Stripe's own statement of which
+        # units exchange_rate relates.
         rate = rate * _minor_units(settlement) / _minor_units(currency)
     if txn["type"] in REFUNDS:
         # Prorate using gross amounts in a single currency, independent of fees.
