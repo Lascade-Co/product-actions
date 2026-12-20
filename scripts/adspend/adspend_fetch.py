@@ -247,6 +247,9 @@ def fetch_google(creds: dict, start: date, end: date, post: Callable = _post_jso
 
 _APPLE_PAGE = 100
 
+# One cent: far above Apple's rounding noise, far below a missing day.
+_APPLE_SPEND_TOLERANCE = _dec("0.01")
+
 
 def _apple_secret(creds: dict) -> str:
     import jwt  # PyJWT, installed by the workflow; a missing key or library must not leak
@@ -262,7 +265,13 @@ def _check_apple_totals(totals: dict, daily: list[Row]) -> None:
     if money.get("currency") and any(row.currency != money["currency"] for row in daily):
         raise FetchError(f"{APPLE}: inconsistent daily currency")
     if money.get("amount") is not None:
-        if sum(row.spend for row in daily) != _dec(money["amount"]):
+        # Apple rounds the campaign total and the daily rows independently, so
+        # they disagree by a fraction of a cent on most campaigns. Measured live
+        # on 2026-12-20 over Dec 1-19: 28 campaigns, every difference 0.0001 or
+        # 0.0002, worst 0.0002. Demanding exact equality made Apple Search Ads
+        # permanently unavailable, which suppressed the whole March comparison.
+        # The guard exists to catch MISSING daily rows, which differ by dollars.
+        if abs(sum(row.spend for row in daily) - _dec(money["amount"])) > _APPLE_SPEND_TOLERANCE:
             raise FetchError(f"{APPLE}: missing daily metrics or inconsistent spend")
     if totals.get("totalInstalls") is not None:
         if sum(row.installs for row in daily) != _dec(totals["totalInstalls"]):
