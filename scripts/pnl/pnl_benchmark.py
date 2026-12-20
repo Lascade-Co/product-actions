@@ -255,4 +255,9 @@ def comparison(report: dict, benchmark: dict, today: date) -> dict:
         Amount(current_net.usd - reference_net.usd)
         if isinstance(current_net, Amount) else current_net
     )
-    return {"label": label, "current_net": current_net, "value": delta}
+    return {
+        "label": label,
+        "current_net": current_net,
+        "reference_net": reference_net,
+        "value": delta,
+    }

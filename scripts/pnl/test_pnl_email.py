@@ -12,11 +12,13 @@ from pnl_money import Amount, Unavailable
 from test_pnl_charts import benchmark, live
 
 
-def fixture(today, *, extra_sales=0, extra_spend=0, exclusions=()):
+def fixture(today, *, extra_sales=0, extra_spend=0, extra_march_sales=0, exclusions=()):
     revenue, spend = live(today)
     revenue["Play Store"][today] += Decimal(extra_sales)
     spend["Meta Ads"][today.replace(day=1)] += Decimal(extra_spend)
     reference = benchmark(*exclusions)
+    reference["days"]["2026-03-01"]["revenue"]["Play Store"] += Decimal(extra_march_sales)
+
     def total(daily):
         return lambda: Amount(sum(daily.values()))
 
@@ -47,6 +49,21 @@ def test_subject(sales, spend, expected):
     report, data = fixture(today, extra_sales=sales, extra_spend=spend)
     subject, _, _ = render(report, data, today)
     assert subject == f"Marketing net · Tue, 04 Aug — {expected}"
+    assert len(subject) <= 60
+
+
+def test_phone_subject_with_exclusions_uses_the_comparable_difference():
+    today = date(2026, 8, 4)
+    # A five-digit net and four-digit difference. Both totals fall below
+    # March, but only the comparable total gives the correct difference.
+    report, data = fixture(today, extra_sales=12000, extra_march_sales=15000,
+                           exclusions=("Web (Stripe)", "Apple Search Ads"))
+    subject, html, text = render(report, data, today)
+    assert subject == "Marketing net · Tue, 04 Aug — $12,028, $3,000 below March"
+    assert len(subject) <= 60
+    summary = "$12,028 net · Comparable net $12,020, $3,000 below March"
+    assert E.open_body(f"Aug 1–4 · {summary}") in html
+    assert summary in text.splitlines()
 
 
 def test_layout_notes_and_warnings_in_both_parts():
