@@ -2,12 +2,15 @@ import base64
 import io
 import json
 import tempfile
+import traceback
 import unittest
 from contextlib import redirect_stdout
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
+
+import requests
 
 from build_marketing_benchmark import (
     BuildError,
@@ -77,6 +80,30 @@ class AppStoreDailyTest(unittest.TestCase):
 
 
 class PlayStoreDailyTest(unittest.TestCase):
+    def test_refuses_mixed_valid_and_malformed_sales_before_computing_factor(self):
+        for bad in (
+            "bad-date,200,USD,Charged",
+            "2026-03-02,invalid,USD,Charged",
+            "2026-03-02,,USD,Charged",
+            "2026-03-02,NaN,USD,Charged",
+            "2026-03-02,200,,Charged",
+            '2026-03-02,"2,00",USD,Charged',
+            "2026-03-02,200,USD",
+            "2026-03-02,200,USD,Charged,extra",
+            "2026-04-01,200,USD,Charged",
+        ):
+            files = {
+                "sales/sales_202603_a.zip": "\n".join([
+                    SALES_HEADER, "2026-03-01,100,USD,Charged", bad,
+                ]),
+                "earnings/earnings_202603_555-1.zip": EARNINGS_HEADER,
+            }
+            with self.subTest(row=bad), patch("build_marketing_benchmark.derive_net_factor") as factor:
+                with self.assertRaisesRegex(BuildError, "Play Store: .*sales"):
+                    fetch_playstore_daily({}, month_dates(date(2026, 3, 1)),
+                                          RateTable({}, date(2026, 3, 31)), storage=FakeStorage(files))
+                factor.assert_not_called()
+
     def test_uses_settled_target_month_factor_per_sales_day(self):
         files = {
             "sales/sales_202603_a.zip": "\n".join([
@@ -147,6 +174,23 @@ class GoogleAdsDailyTest(unittest.TestCase):
 
 
 class MetaAdsDailyTest(unittest.TestCase):
+    def test_request_and_http_failures_do_not_expose_urls_in_tracebacks(self):
+        url = "https://example.invalid/?access_token=private-fixture"
+        for stage in ("transport", "status"):
+            with self.subTest(stage=stage), patch("build_marketing_benchmark.requests.get") as get:
+                if stage == "transport":
+                    get.side_effect = requests.ConnectionError(url)
+                else:
+                    get.return_value.raise_for_status.side_effect = requests.HTTPError(url)
+                try:
+                    fetch_meta_ads_daily({"token": "t", "account_ids": ["111"]},
+                                         [date(2026, 3, 1)], RateTable({}, date(2026, 3, 31)))
+                except BuildError as exc:
+                    self.assertTrue(exc.__suppress_context__)
+                    self.assertNotIn("private-fixture", traceback.format_exc())
+                else:
+                    self.fail("Expected a sanitized Meta Ads failure")
+
     def test_groups_rows_by_date_across_accounts(self):
         rows = {
             "111": [{
@@ -239,6 +283,8 @@ class RebuildTest(unittest.TestCase):
         self.assertEqual(main(self.args + flags), 0)
         self.write.assert_called_once()
         raw = self.write.call_args.args[0]
+        self.assertEqual(json.loads(raw)["schema_version"], 2)
+        self.assertIn("raw UTF-8 JSON", self.log.getvalue())
         return decode_benchmark(base64.b64encode(raw.encode()).decode())
 
     def test_retains_each_daily_value_and_reports_diff_with_exclusion(self):
@@ -282,6 +328,24 @@ class RebuildTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(BuildError, "separate"):
                 self.rebuild(["--asa-zero", "--stripe-exclude"])
+        self.write.assert_not_called()
+
+    def test_all_input_paths_are_protected_before_fetching_or_reading(self):
+        for original in ("--from-v1", "--influencer-daily-json"):
+            inputs = {
+                original: "original.json",
+                "--ads-credentials-json": "credentials.json",
+                "--asa-daily-json": "asa.json",
+                "--stripe-daily-json": "stripe.json",
+            }
+            args = ["--month", "2026-03"]
+            for flag, path in inputs.items():
+                args.extend([flag, path])
+            for path in inputs.values():
+                with self.subTest(original=original, output=path):
+                    with self.assertRaisesRegex(BuildError, "separate"):
+                        main(args + ["--output", f"subdir/../{path}"])
+        self.read.assert_not_called()
         self.write.assert_not_called()
 
     def test_rejects_missing_or_conflicting_flags(self):

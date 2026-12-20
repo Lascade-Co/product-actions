@@ -301,6 +301,7 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
                 adam_id = meta.get("promotedObjectId") or meta.get("adamId")
                 # A single day returns only totalMetrics, with no date of its own.
                 metrics = [r["totalMetrics"]] if start == end else r.get("granularMetrics") or []
+                before = len(rows)
                 for g in metrics:
                     if "localSpend" not in g:  # an idle day may come as {"date": ...} only
                         continue
@@ -313,6 +314,12 @@ def fetch_apple(creds, start: date, end: date, post: Callable = _post_apple, get
                     rows.append(Row(APPLE, account, tz, g["localSpend"]["currency"], str(meta["id"]),
                                     meta.get("name", ""), day, spend, installs,
                                     adam_id=str(adam_id) if adam_id else None))
+                if start != end and len(rows) == before:
+                    # A campaign total cannot replace an absent daily breakdown.
+                    totals = r.get("totalMetrics") or {}
+                    spend = _dec((totals.get("localSpend") or {}).get("amount"))
+                    if spend or _dec(totals.get("totalInstalls")):
+                        raise FetchError(f"{APPLE}: missing daily metrics for active campaign")
             offset += len(page)
             if offset >= total:
                 return rows

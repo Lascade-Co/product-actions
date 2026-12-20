@@ -596,6 +596,22 @@ def test_fetch_apple_pages_and_parses():
     assert b1["pagination"]["offset"] == 0 and b2["pagination"]["offset"] == 1
 
 
+def test_fetch_apple_active_campaign_without_daily_metrics_fails_whole_channel():
+    good = _asa_item(1, "TA", [("2026-09-22", "2", 1)])
+    for daily in ({}, {"granularMetrics": []}, {"granularMetrics": [{"date": "2026-09-21"}]}):
+        for totals in ({"localSpend": {"amount": "4.85", "currency": "USD"}}, {"totalInstalls": 1}):
+            incomplete = {"metadata": {"id": 2}, "totalMetrics": totals, **daily}
+            post, get, _ = _asa_fakes([_asa_page([good, incomplete], 2)])
+            result = f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get)
+            assert isinstance(result, Unavailable) and "missing daily metrics" in result.reason
+
+
+def test_fetch_apple_idle_campaign_without_daily_metrics_still_counts_as_quiet():
+    idle = {"metadata": {"id": 2}, "totalMetrics": {"localSpend": {"amount": "0.00"}, "totalInstalls": 0}}
+    post, get, _ = _asa_fakes([_asa_page([idle], 1)])
+    assert f.fetch_apple(ASA_CREDS, d(1), AD, post=post, get=get) == []
+
+
 def test_fetch_apple_single_day_reads_undated_totals_without_granularity():
     first = AD.replace(day=1)
     campaign = {"metadata": {"id": 33, "adamId": 6504743785},

@@ -107,7 +107,8 @@ def _call(source) -> SourceValue:
     try:
         return source()
     except Exception as exc:
-        return Unavailable(f"{type(exc).__name__}: {exc}")
+        # HTTP errors may contain credential-bearing URLs or response bodies.
+        return Unavailable(type(exc).__name__)
 
 
 def _daily_total(value) -> SourceValue:
@@ -222,7 +223,7 @@ def main(argv=None) -> int:
         with open("message.png", "wb") as handle:
             handle.write(png)
     except Exception as exc:
-        print(f"image rendering failed, falling back to text: {exc}", file=sys.stderr)
+        print(f"image rendering failed, falling back to text: {type(exc).__name__}", file=sys.stderr)
 
     chart_data = build_marketing_net_chart_data(
         today,
@@ -246,7 +247,7 @@ def main(argv=None) -> int:
                 handle.write(rendered)
             chart_images.append((filename, rendered))
         except Exception as exc:
-            print(f"{filename} rendering failed: {exc}", file=sys.stderr)
+            print(f"{filename} rendering failed: {type(exc).__name__}", file=sys.stderr)
 
     if args.dry_run:
         print(html)

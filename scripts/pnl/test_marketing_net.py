@@ -164,11 +164,16 @@ class BuildReportTest(unittest.TestCase):
 
     def test_a_raising_source_does_not_abort_the_run(self):
         def boom():
-            raise OSError("503")
+            raise OSError("https://example.invalid/?access_token=private-fixture")
 
         report = build_report(load_config(ENV), date(2026, 8, 10), self.sources(google=boom))
-        self.assertIsInstance(report["spend"]["Google Ads"], Unavailable)
-        self.assertEqual(len(report["warnings"]), 1)
+        self.assertEqual(report["spend"]["Google Ads"], Unavailable("OSError"))
+        self.assertEqual(report["warnings"], ["Google Ads: OSError"])
+        self.assertNotIn("private-fixture", render(report))
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True,
+                          side_effect=ImageDraw.ImageDraw.text) as draw:
+            marketing_net.render_png(report)
+            self.assertNotIn("private-fixture", " ".join(c.args[2] for c in draw.call_args_list))
 
     def test_a_currency_nobody_could_price_is_reported(self):
         table = RateTable({}, date(2026, 8, 9), missing={"XYZ"})
@@ -216,7 +221,7 @@ class FixedDateReportTest(unittest.TestCase):
                 "type": "charge", "created": int(datetime(
                     2026, 12, 20, 1, tzinfo=pnl_stripe.REPORTING_TZ
                 ).timestamp()),
-                "currency": "usd", "net": 1120, "source": {"invoice": {"tax": 120}},
+                "currency": "usd", "net": 1120, "source": {"invoice": {"tax": 120, "currency": "usd"}},
             }] if key == "b" else []
             response = Mock(status_code=200)
             response.json.return_value = {"data": rows, "has_more": False}

@@ -9,9 +9,18 @@ record the evidence privately. Supply each successful series as a JSON object
 mapping YYYY-MM-DD to a USD decimal string. Only after failed extraction, use
 --*-zero with evidence of no activity, or --*-exclude for unknown history.
 
-Keep inputs and output private (e.g. *.local.json). Read the per-source diff
-before publishing the base64 output to MARKETING_NET_BENCHMARK_V2_B64 in
-Infisical. Keep the v1 secret for rollback.
+Keep all files private (e.g. *.local.json). Follow these steps for publication.
+
+1. --output writes raw UTF-8 JSON. Review the per-source diff and confirm
+   that all five retained daily series are unchanged.
+2. Encode the exact file bytes once as standard base64, without line wrapping.
+   In a private session use base64.b64encode(Path(output).read_bytes()).decode("ascii")
+   and validate that string with pnl_benchmark.decode_benchmark. Never log it.
+3. Before merging or deploying the v2 reader, store that single-line string
+   under MARKETING_NET_BENCHMARK_V2_B64 at Infisical pnl/prod path /.
+   Leave MARKETING_NET_BENCHMARK_B64 (v1) unchanged.
+4. Deploy the v2 reader and its new secret name together, then dry-run the
+   report. For rollback restore the previous code and its v1 secret name together.
 """
 
 from __future__ import annotations
@@ -23,6 +32,7 @@ import csv
 import io
 import json
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -53,7 +63,6 @@ from pnl_playstore import (
     _read_totals,
     derive_net_factor,
     sum_earnings_csv,
-    sum_sales_csv,
 )
 
 _GOOGLE_DAILY_QUERY = """
@@ -107,18 +116,23 @@ def fetch_appstore_daily(
 
 def _sales_daily_csv(text: str) -> dict[date, dict]:
     result: dict = {}
-    required = ("Order Charged Date", "Charged Amount", "Currency of Sale")
-    for row in csv.DictReader(io.StringIO(text)):
-        if any(column not in row for column in required):
-            return {}
-        try:
-            day = date.fromisoformat((row["Order Charged Date"] or "")[:10])
-            amount = to_decimal((row["Charged Amount"] or "0").replace(",", ""))
-        except (InvalidOperation, ValueError, TypeError):
-            continue
-        code = (row["Currency of Sale"] or "").strip().upper()
-        bucket = result.setdefault(day, {})
-        bucket[code] = bucket.get(code, Decimal("0")) + amount
+    reader = csv.DictReader(io.StringIO(text), strict=True)
+    try:
+        for row in reader:
+            day = datetime.fromisoformat(row["Order Charged Date"] or "").date()
+            raw = (row["Charged Amount"] or "").strip()
+            code = (row["Currency of Sale"] or "").strip().upper()
+            if (
+                None in row or None in row.values()
+                or not re.fullmatch(r"[A-Z]{3}", code)
+                or not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?", raw)
+            ):
+                raise ValueError
+            amount = Decimal(raw.replace(",", ""))
+            bucket = result.setdefault(day, {})
+            bucket[code] = bucket.get(code, Decimal("0")) + amount
+    except (csv.Error, InvalidOperation, KeyError, ValueError):
+        raise BuildError(f"Play Store: malformed sales row {reader.line_num}") from None
     return result
 
 
@@ -142,20 +156,26 @@ def fetch_playstore_daily(
     if target not in sales_names or target not in earnings_names:
         raise BuildError(f"Play Store: {target} is not settled")
 
-    factor = derive_net_factor(
-        {target: _read_totals(storage, sales_names[target], sum_sales_csv)},
-        {target: _read_totals(storage, earnings_names[target], sum_earnings_csv)},
-        table,
-    )
-    if factor is None:
-        raise BuildError(f"Play Store: no net factor derivable for {target}")
-
+    # Derive the denominator from the same validated rows that feed the daily series.
     by_day = {}
     for name in sales_names[target]:
         parsed = _sales_daily_csv(storage.read_zip_csv(name))
         if not parsed:
             raise BuildError(f"Play Store: no daily rows parsed from {name}")
+        if any(day not in dates for day in parsed):
+            raise BuildError("Play Store: sales date outside the requested month")
         _merge_daily(by_day, parsed)
+    sales = {}
+    for totals in by_day.values():
+        for code, amount in totals.items():
+            sales[code] = sales.get(code, Decimal("0")) + amount
+    factor = derive_net_factor(
+        {target: sales},
+        {target: _read_totals(storage, earnings_names[target], sum_earnings_csv)},
+        table,
+    )
+    if factor is None:
+        raise BuildError(f"Play Store: no net factor derivable for {target}")
     return {
         day: _convert(by_day.get(day, {}), table, f"Play Store {day}") * factor
         for day in dates
@@ -220,9 +240,13 @@ def _meta_daily_rows(token: str, account_id: str, start: date, end: date) -> lis
     }
     rows = []
     while url:
-        response = requests.get(url, params=params, timeout=pnl_metaads._TIMEOUT)
-        response.raise_for_status()
-        payload = response.json()
+        try:
+            response = requests.get(url, params=params, timeout=pnl_metaads._TIMEOUT)
+            response.raise_for_status()
+            payload = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            # Both the initial URL and pagination links can contain the token.
+            raise BuildError(f"Meta Ads request failed: {type(exc).__name__}") from None
         rows.extend(payload.get("data", []))
         url = payload.get("paging", {}).get("next")
         params = None
@@ -401,7 +425,7 @@ def main(argv=None) -> int:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--month", required=True, help="closed month in YYYY-MM")
-    parser.add_argument("--output", required=True)
+    parser.add_argument("--output", required=True, type=Path, help="raw UTF-8 JSON output file")
     parser.add_argument(
         "--ads-credentials-json",
         help="local ignored JSON file; otherwise ADS_CREDENTIALS_JSON_B64 is used",
@@ -422,6 +446,18 @@ def main(argv=None) -> int:
         group.add_argument(f"--{flag}-exclude", action="store_true", help=f"exclude {label}")
     args = parser.parse_args(argv)
 
+    output = args.output
+    inputs = (args.from_v1, args.ads_credentials_json, args.influencer_daily_json,
+              args.asa_daily_json, args.stripe_daily_json)
+    for path in inputs:
+        if path is None:
+            continue
+        source = Path(path)
+        if output.resolve() == source.resolve() or (
+            output.exists() and source.exists() and output.samefile(source)
+        ):
+            raise BuildError("output must be separate from all input files")
+
     try:
         month = datetime.strptime(args.month, "%Y-%m").date().replace(day=1)
     except ValueError as exc:
@@ -440,10 +476,7 @@ def main(argv=None) -> int:
                 label, getattr(args, f"{flag}_daily_json"), dates, getattr(args, f"{flag}_zero")
             )
 
-    output = Path(args.output)
     if args.from_v1:
-        if output.exists() and output.samefile(args.from_v1):
-            raise BuildError("output must be separate from the v1 input")
         previous = _read_v1(args.from_v1, month)
         series.update(_retained_series(previous))
     else:
@@ -458,7 +491,8 @@ def main(argv=None) -> int:
     if args.from_v1:
         _verify_retained(previous, rebuilt)
     output.write_text(raw, encoding="utf-8")
-    print(f"wrote {args.output} ({len(dates)} days, {len(encoded)} base64 characters)")
+    print(f"wrote raw UTF-8 JSON to {output} "
+          f"({len(dates)} days, {len(encoded)} characters after base64 encoding)")
     return 0
 
 

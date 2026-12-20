@@ -65,7 +65,7 @@ def test_daily_balances_and_boundaries(monkeypatch):
     calls = serve(monkeypatch, {
         LASCADE: [
             page(
-                txn(net=1100, source={"invoice": {"tax": 100}}),
+                txn(net=1100, source={"invoice": {"tax": 100, "currency": "aed"}}),
                 txn("payment", None, None, amount=1020, fee=20,
                     source={"description": "com.example.two"}),
                 txn("charge", 9900, "ESIM_ENTITY 12.99"),
@@ -138,10 +138,106 @@ def test_post_cutover_rounding_tolerance_for_matching_bundles(monkeypatch):
     assert abs(result[day] - sum(map(sum, recorded.values()))) == tolerance
 
 
+@pytest.mark.parametrize("rate, expected", [(3.6725, "90.00"), ("3.50", "90.47")])
+def test_usd_invoice_tax_uses_transaction_rate_before_subtracting_from_aed(monkeypatch, rate, expected):
+    charge = txn(net=36725, exchange_rate=rate, source={"invoice": {"currency": "usd", "tax": 1000}})
+    serve(monkeypatch, {LASCADE: [page(charge)]})
+    result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
+    assert result[date(2026, 9, 1)] == Decimal(expected)
+
+
+@pytest.mark.parametrize("amount, expected", [(1000, "0.00"), (400, "5.40")])
+def test_refund_reverses_only_its_share_of_invoice_tax(monkeypatch, amount, expected):
+    when = "2026-09-02T12:00:00"
+    charge = {"amount": 1000, "currency": "usd", "invoice": "in_origin"}
+    calls = serve(monkeypatch, {MARINE: [page(
+        txn(net=1000, currency="usd", when=when, source=charge),
+        txn("refund", -amount, currency="usd", when=when,
+            source={"charge": "ch_origin", "amount": amount}),
+    )]}, {"charges/ch_origin": charge, "invoices/in_origin": {"currency": "usd", "tax": 100}})
+    result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
+    assert result[date(2026, 9, 2)] == Decimal(expected)
+    assert sum(path == "charges/ch_origin" for path, _, _ in calls) == 1
+
+
+def test_partial_refund_uses_gross_and_its_own_fx_rate_on_refund_day(monkeypatch):
+    charge = {"description": "com.example.one", "amount": 10000, "currency": "usd",
+              "invoice": {"currency": "usd", "tax": 1000}}
+    serve(monkeypatch, {LASCADE: [page(
+        txn("refund", -17550, None, amount=-17500, fee=50, exchange_rate="3.50",
+            source={"amount": 5000, "currency": "usd", "charge": charge}),
+    )]})
+    # AED -175.50 plus AED 17.50 of reversed tax, converted at 3.6725.
+    assert stripe.fetch_stripe_daily(KEYS, TODAY, None)[date(2026, 9, 1)] == Decimal("-43.02")
+
+
+def test_refund_tax_rejects_mixed_gross_currencies(monkeypatch):
+    charge = {"description": "com.example.one", "amount": 1000, "currency": "usd",
+              "invoice": {"currency": "usd", "tax": 100}}
+    serve(monkeypatch, {LASCADE: [page(
+        txn("refund", -500, None, exchange_rate="3.50",
+            source={"amount": 500, "currency": "eur", "charge": charge}),
+    )]})
+    result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
+    assert isinstance(result, Unavailable)
+    assert "currencies disagree" in result.reason
+
+
+@pytest.mark.parametrize("kind, net, expected", [
+    ("refund_failure", 1000, "2.45"),
+    ("payment_reversal", -1000, "-2.45"),
+])
+def test_reversal_sign_tax_and_shared_account_ownership(monkeypatch, kind, net, expected):
+    origins = {
+        "charges/ch_app": {"description": "com.example.one", "amount": 1000,
+                           "invoice": {"tax": 100, "currency": "aed"}},
+        "charges/ch_esim": {"description": "ESIM_ENTITY"},
+    }
+    serve(monkeypatch, {LASCADE: [page(
+        txn(kind, net, None, amount=net, source={"charge": "ch_app"}),
+        txn(kind, net, "com.example.one", amount=net, source={"charge": "ch_esim"}),
+    )]}, origins)
+    result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
+    assert result[date(2026, 9, 1)] == Decimal(expected)
+
+
+def test_payment_reversal_with_expanded_charge_and_failed_refund_cancel_tax(monkeypatch):
+    charge = {"object": "charge", "description": "com.example.one", "amount": 1000,
+              "invoice": {"currency": "aed", "tax": 100}}
+    serve(monkeypatch, {LASCADE: [page(
+        txn(net=1000, source=charge),
+        txn("refund", -300, None, source={"charge": charge, "amount": 300}),
+        txn("refund_failure", 300, None, source={"charge": charge, "amount": 300}),
+        txn("payment_reversal", -1000, None, amount=-1000, source=charge),
+    )]})
+    assert stripe.fetch_stripe_daily(KEYS, TODAY, None)[date(2026, 9, 1)] == Decimal("0")
+
+
+def test_linked_charge_controls_dispute_even_if_description_looks_like_a_bundle(monkeypatch):
+    calls = serve(monkeypatch, {LASCADE: [page(
+        txn("dispute", -500, "user@example.com", source={"charge": "ch_esim"}),
+        txn("dispute", -500, "com.example.one", source={"charge": "ch_esim"}),
+        txn("dispute", -1000, "ESIM_ENTITY", source={"charge": {"description": "com.example.one"}}),
+    )]}, {"charges/ch_esim": {"description": "ESIM_ENTITY"}})
+    result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
+    assert result[date(2026, 9, 1)] == Decimal("-2.72")
+    assert any(path == "charges/ch_esim" for path, _, _ in calls)
+
+
+def test_email_domains_urls_and_prices_are_not_shared_account_bundles(monkeypatch):
+    descriptions = ("user@example.com", "buyer@sub.example.com", "www.example.com",
+                    "https://com.example.one/", "ESIM_ENTITY 9.99", "example.com")
+    serve(monkeypatch, {LASCADE: [page(
+        *(txn(description=value) for value in descriptions),
+        txn(description="Renewal (com.example.one)"),
+    )]})
+    assert stripe.fetch_stripe_daily(KEYS, TODAY, None)[date(2026, 9, 1)] == Decimal("2.72")
+
+
 def test_400_drops_only_invoice_expand_and_recovers_tax(monkeypatch):
     calls = serve(monkeypatch, {LASCADE: [
         400, page(txn(net=1100, source={"invoice": "in_test"}), more=True), page(),
-    ]}, {"invoices/in_test": {"tax": 100}})
+    ]}, {"invoices/in_test": {"tax": 100, "currency": "aed"}})
     result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
     assert result[date(2026, 9, 1)] == Decimal("2.72")
     expands = [params["expand[]"] for path, key, params in calls
@@ -166,7 +262,7 @@ def test_resolve_shared_account_reversal_and_exclude_esim(monkeypatch, kind):
 def test_source_bundle_and_invoice_despite_generic_description(monkeypatch, field):
     source = {
         "description": "com.example.two",
-        "invoice": {field: [{"amount": 20}, {"amount": 80}]},
+        "invoice": {"currency": "aed", field: [{"amount": 20}, {"amount": 80}]},
     }
     serve(monkeypatch, {LASCADE: [page(txn(net=1100, description="Payment", source=source))]})
     result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
@@ -181,6 +277,8 @@ def test_source_bundle_and_invoice_despite_generic_description(monkeypatch, fiel
     (LASCADE, txn("dispute", -100, None, source={"charge": "ch_missing"}), "404"),
     (LASCADE, txn(source={"invoice": "in_missing"}), "404"),
     (LASCADE, txn(source={"invoice": {}}), "tax"),
+    (LASCADE, txn(source={"invoice": {"tax": 100}}), "tax currency"),
+    (LASCADE, txn(source={"invoice": {"currency": "usd", "tax": 100}}), "exchange rate"),
     (LASCADE, txn(currency="usd"), "currency"),
     (TRAVEL, txn(currency="eur"), "currency"),
     (MARINE, txn(currency="usd", when="2026-09-01T23:59:59"), "currency"),

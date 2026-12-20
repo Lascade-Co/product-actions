@@ -40,10 +40,14 @@ DEFAULT_ACCOUNTS = (
 )
 REPORTING_TZ = ZoneInfo("Asia/Dubai")
 CHARGES = {"charge", "payment"}
-REVENUE_TYPES = CHARGES | {
-    "refund", "payment_refund", "payment_failure_refund", "adjustment", "dispute",
+REFUNDS = {
+    "refund", "payment_refund", "payment_failure_refund", "refund_failure", "payment_reversal",
 }
-DESCRIPTION_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+\b")
+REVENUE_TYPES = CHARGES | REFUNDS | {"adjustment", "dispute"}
+# A standalone reverse-DNS app identifier, never part of an email or URL.
+DESCRIPTION_RE = re.compile(
+    r"(?<![\w.@/+-])(?!www\.)[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*){2,}(?![\w.@/-])"
+)
 _UNITS_PER_USD = {"aed": Decimal("3.6725"), "usd": Decimal("1")}
 _MAX_PAGES = 1000
 _BASE = "https://api.stripe.com/v1"
@@ -103,37 +107,78 @@ def _transactions(key, first, last):
     raise _Incomplete("transaction page limit exceeded")
 
 
-def _belongs_to_lascade(key, txn, source):
-    # The shared account also settles an eSIM project with undotted entity codes.
-    descriptions = [(row.get("description") or "").strip() for row in (txn, source)]
-    if any(DESCRIPTION_RE.search(text) for text in descriptions):
-        return True
-    if txn["type"] in CHARGES:
-        if not any(descriptions):
-            raise _Incomplete("missing shared-account charge description")
-        return False
-    # A refund or dispute may only say "Refund" and refer to a charge
-    # from an earlier month. Resolve the original before classifying it.
+def _originating_charge(key, kind, source):
+    if kind in CHARGES or source.get("object") == "charge":
+        return source
+    # An earlier-month charge may only be available by id. Resolve once for
+    # both ownership and tax, even when the reversal has its own description.
     charge = source.get("charge")
     if isinstance(charge, str) and charge:
         charge = _payload(_get(key, f"charges/{charge}"))
-    if not isinstance(charge, dict) or not (charge.get("description") or "").strip():
+    if charge is None and kind == "adjustment":
+        return None
+    if not isinstance(charge, dict):
         raise _Incomplete("unresolved originating charge")
-    return DESCRIPTION_RE.search(charge["description"]) is not None
+    return charge
 
 
-def _invoice_tax(key, source):
-    invoice = source.get("invoice")
-    if invoice is None:
-        return 0
-    if isinstance(invoice, str):
-        invoice = _payload(_get(key, f"invoices/{invoice}"))
+def _belongs_to_lascade(txn, source, charge):
+    # A linked charge is authoritative. The reversal may mention an unrelated app.
+    rows = (txn, source) if txn["type"] in CHARGES or charge is None else (charge,)
+    descriptions = [(row.get("description") or "").strip() for row in rows]
+    if not any(descriptions):
+        raise _Incomplete("missing shared-account charge description")
+    return any(DESCRIPTION_RE.search(text) for text in descriptions)
+
+
+def _tax_amount(invoice):
     if invoice.get("tax") is not None:
         return invoice["tax"]
     for field in ("total_tax_amounts", "total_taxes"):
         if isinstance(invoice.get(field), list):
             return sum(item["amount"] for item in invoice[field])
     raise _Incomplete("invoice tax unavailable")
+
+
+def _invoice_tax(key, charge, txn):
+    """Return tax in settlement minor units, retaining fractions until daily rounding."""
+    invoice = charge.get("invoice")
+    if invoice is None:
+        return Decimal("0")
+    if isinstance(invoice, str):
+        invoice = _payload(_get(key, f"invoices/{invoice}"))
+    tax = Decimal(_tax_amount(invoice))
+    if not tax:
+        return tax
+    currency = (invoice.get("currency") or charge.get("currency") or "").lower()
+    if not currency:
+        raise _Incomplete("invoice tax currency unavailable")
+    # The transaction rate only converts from the payment's own currency.
+    source = txn["source"]
+    for item in (charge, source):
+        if item.get("currency") and item["currency"].lower() != currency:
+            raise _Incomplete("invoice and payment currencies disagree")
+    rate = Decimal("1")
+    if currency != txn["currency"].lower():
+        rate = Decimal(str(txn.get("exchange_rate") or 0))
+        if not rate.is_finite() or rate <= 0:
+            raise _Incomplete("invoice tax exchange rate unavailable")
+    if txn["type"] in REFUNDS:
+        # Prorate on gross amounts in the invoice currency. Processing fees
+        # change net, but do not change the fraction of tax being reversed.
+        original = charge.get("amount") or invoice.get("total")
+        if source.get("charge") and source.get("amount") is not None:
+            refunded = abs(source["amount"])
+        else:
+            # A direct payment reversal has only a settlement-side gross amount.
+            refunded = (Decimal(abs(txn["amount"])) / rate).quantize(Decimal("1"), ROUND_HALF_UP)
+        if not original or not 0 < refunded <= original:
+            raise _Incomplete("invalid refund tax allocation")
+        tax = tax * refunded / original
+        # A failed refund restores the original charge, including its tax.
+        if txn["type"] != "refund_failure":
+            tax = -tax
+    return tax * rate
 
 
 def fetch_stripe_daily(
@@ -168,12 +213,13 @@ def fetch_stripe_daily(
                     source = {}
                 if not isinstance(source, dict):
                     raise _Incomplete("transaction source not expanded")
-                if not account.get("owns_bundle") and not _belongs_to_lascade(key, txn, source):
+                charge = _originating_charge(key, txn["type"], source)
+                if not account.get("owns_bundle") and not _belongs_to_lascade(txn, source, charge):
                     continue
                 net = txn.get("net")
                 if net is None:
                     net = txn["amount"] - txn["fee"]
-                tax = _invoice_tax(key, source) if txn["type"] in CHARGES else 0
+                tax = _invoice_tax(key, charge, txn) if txn["type"] in CHARGES | REFUNDS else 0
                 minor[day, currency] += net - tax
 
             for (day, currency), amount in minor.items():
