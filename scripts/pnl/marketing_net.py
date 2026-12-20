@@ -30,7 +30,7 @@ from pnl_metaads import fetch_meta_ads_daily
 from pnl_money import Amount, SourceValue, Unavailable
 from pnl_playstore import fetch_playstore_daily
 from pnl_spend import fetch_head_spend, fetch_head_spend_daily
-from pnl_stripe import ACCOUNT_LABELS, REPORTING_TZ, fetch_stripe_daily
+from pnl_stripe import DEFAULT_ACCOUNTS, REPORTING_TZ, fetch_stripe_daily
 from pnl_image import render_png
 from notify import NotifyError, telegram_send, telegram_send_media_group, telegram_send_photo
 from pnl_telegram import render
@@ -52,7 +52,7 @@ REQUIRED = [
     "PLAYSTORE_SA_JSON_B64",
     "PLAYSTORE_BUCKET",
     "ADS_CREDENTIALS_JSON_B64",
-    "MARKETING_NET_STRIPE_KEY_SETTINGS",
+    *(account["key_setting"] for account in DEFAULT_ACCOUNTS),
     "MARKETING_NET_BENCHMARK_V2_B64",
     "TELEGRAM_BOT_TOKEN",
     # Deliberately not TELEGRAM_CHAT_ID: that key exists in the same Infisical
@@ -80,17 +80,6 @@ def load_config(env: dict) -> dict:
     if missing:
         raise ConfigError(f"Missing required configuration: {', '.join(missing)}")
     try:
-        settings = json.loads(env["MARKETING_NET_STRIPE_KEY_SETTINGS"])
-    except ValueError:
-        raise ConfigError("Invalid MARKETING_NET_STRIPE_KEY_SETTINGS") from None
-    if (not isinstance(settings, dict) or set(settings) != set(ACCOUNT_LABELS)
-            or not all(isinstance(name, str) and "STRIPE" in name for name in settings.values())
-            or len(set(settings.values())) != len(ACCOUNT_LABELS)):
-        raise ConfigError("Expected one distinct Stripe key setting per account")
-    for label, name in settings.items():
-        if not env.get(name):
-            raise ConfigError(f"Missing Stripe credential for {label}")
-    try:
         benchmark = decode_benchmark(env["MARKETING_NET_BENCHMARK_V2_B64"])
     except BenchmarkError as exc:
         raise ConfigError(f"MARKETING_NET_BENCHMARK_V2_B64 is invalid: {exc}") from exc
@@ -107,7 +96,7 @@ def load_config(env: dict) -> dict:
             "credentials": json.loads(_b64(env["PLAYSTORE_SA_JSON_B64"])),
         },
         "ads": load_ads_creds(env),
-        "stripe": {label: env[name] for label, name in settings.items()},
+        "stripe": {account["label"]: env[account["key_setting"]] for account in DEFAULT_ACCOUNTS},
         "benchmark": benchmark,
         "telegram_token": env["TELEGRAM_BOT_TOKEN"],
         "chat_id": env["MARKETING_NET_CHAT_ID"],

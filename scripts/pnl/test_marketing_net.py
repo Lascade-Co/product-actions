@@ -50,12 +50,9 @@ ENV = {
     "PLAYSTORE_BUCKET": "b",
     "ADS_CREDENTIALS_JSON_B64": "eyJnb29nbGUiOiB7fSwgIm1ldGEiOiB7fX0=",
     "MARKETING_NET_BENCHMARK_V2_B64": benchmark_b64(),
-    "MARKETING_NET_STRIPE_KEY_SETTINGS": json.dumps({
-        "Lascade": "TEST_STRIPE_A", "MarineRadar": "TEST_STRIPE_B", "Travel Animator": "TEST_STRIPE_C",
-    }),
-    "TEST_STRIPE_A": "a",
-    "TEST_STRIPE_B": "b",
-    "TEST_STRIPE_C": "c",
+    "STRIPE_API_KEY": "a",
+    "STRIPE_API_KEY_MARINERADAR": "b",
+    "STRIPE_API_KEY_TRAVELANIMATOR": "c",
     "TELEGRAM_BOT_TOKEN": "t",
     "MARKETING_NET_CHAT_ID": "-1",
 }
@@ -91,12 +88,11 @@ class LoadConfigTest(unittest.TestCase):
 
     def test_stripe_requires_all_three_accounts(self):
         self.assertEqual(load_config(ENV)["stripe"], {
-            "Lascade": "a", "MarineRadar": "b", "Travel Animator": "c",
+            "lascade": "a", "marineradar": "b", "travelanimator": "c",
         })
-        with self.assertRaisesRegex(ConfigError, "Travel Animator"):
-            load_config(dict(ENV, TEST_STRIPE_C=""))
-        with self.assertRaisesRegex(ConfigError, "distinct"):
-            load_config(dict(ENV, MARKETING_NET_STRIPE_KEY_SETTINGS="{}"))
+        for key in ("STRIPE_API_KEY", "STRIPE_API_KEY_MARINERADAR", "STRIPE_API_KEY_TRAVELANIMATOR"):
+            with self.subTest(key=key), self.assertRaisesRegex(ConfigError, key):
+                load_config({**ENV, key: ""})
 
     def test_invalid_benchmark_names_the_key_without_echoing_it(self):
         env = dict(ENV, MARKETING_NET_BENCHMARK_V2_B64="very-secret-bad-value")

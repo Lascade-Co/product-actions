@@ -6,8 +6,8 @@ import pytest
 import pnl_stripe as stripe
 from pnl_money import Unavailable
 
-LASCADE, MARINE, TRAVEL = stripe.ACCOUNT_LABELS
-KEYS = {setting: f"test-{index}" for index, setting in enumerate(stripe.ACCOUNT_LABELS)}
+LASCADE, MARINE, TRAVEL = "lascade", "marineradar", "travelanimator"
+KEYS = {LASCADE: "test-a", MARINE: "test-b", TRAVEL: "test-c"}
 TODAY = date(2026, 9, 3)
 
 

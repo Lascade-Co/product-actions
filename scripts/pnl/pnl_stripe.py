@@ -17,7 +17,27 @@ import requests
 from pnl_fx import RateTable
 from pnl_money import Unavailable
 
-ACCOUNT_LABELS = ("Lascade", "MarineRadar", "Travel Animator")
+# Mirror Dashlytics home/stripe.py. Only the shared account needs attribution.
+DEFAULT_ACCOUNTS = (
+    {
+        "label": "lascade",
+        "key_setting": "STRIPE_API_KEY",
+        "currency": "aed",
+    },
+    {
+        "label": "marineradar",
+        "key_setting": "STRIPE_API_KEY_MARINERADAR",
+        "currency": "usd",
+        "former_currencies": {"aed": "2026-09-02"},
+        "owns_bundle": "com.lascade.marinetracker",
+    },
+    {
+        "label": "travelanimator",
+        "key_setting": "STRIPE_API_KEY_TRAVELANIMATOR",
+        "currency": "aed",
+        "owns_bundle": "com.travelanimator.routemap",
+    },
+)
 REPORTING_TZ = ZoneInfo("Asia/Dubai")
 CHARGES = {"charge", "payment"}
 REVENUE_TYPES = CHARGES | {
@@ -25,7 +45,6 @@ REVENUE_TYPES = CHARGES | {
 }
 DESCRIPTION_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+\b")
 _UNITS_PER_USD = {"aed": Decimal("3.6725"), "usd": Decimal("1")}
-_MARINE_USD_START = date(2026, 9, 2)
 _MAX_PAGES = 1000
 _BASE = "https://api.stripe.com/v1"
 
@@ -123,10 +142,11 @@ def fetch_stripe_daily(
     """Use fixed settlement rates, independent of the stores' daily FX table."""
     first = today.replace(day=1)
     daily = {today.replace(day=day): Decimal("0") for day in range(1, today.day + 1)}
-    for account in ACCOUNT_LABELS:
-        key = credentials.get(account)
+    for account in DEFAULT_ACCOUNTS:
+        label = account["label"]
+        key = credentials.get(label)
         if not key:
-            return Unavailable(f"Stripe {account}: missing credential")
+            return Unavailable(f"Stripe {label}: missing credential")
         # Convert only after summing minor units per account, settlement
         # period and day. The dashboard additionally splits this by app.
         minor = defaultdict(int)
@@ -136,8 +156,10 @@ def fetch_stripe_daily(
                     continue
                 day = _day_of(txn["created"])
                 utc_day = _utc_day_of(txn["created"])
-                marine_usd = account == "MarineRadar" and utc_day >= _MARINE_USD_START
-                currency = "usd" if marine_usd else "aed"
+                currency = account["currency"]
+                for former, cutoff in account.get("former_currencies", {}).items():
+                    if utc_day < date.fromisoformat(cutoff):
+                        currency = former
                 if (txn.get("currency") or "").lower() != currency:
                     raise _Incomplete(f"unexpected settlement currency on {utc_day} UTC")
 
@@ -146,7 +168,7 @@ def fetch_stripe_daily(
                     source = {}
                 if not isinstance(source, dict):
                     raise _Incomplete("transaction source not expanded")
-                if account == "Lascade" and not _belongs_to_lascade(key, txn, source):
+                if not account.get("owns_bundle") and not _belongs_to_lascade(key, txn, source):
                     continue
                 net = txn.get("net")
                 if net is None:
@@ -158,8 +180,8 @@ def fetch_stripe_daily(
                 usd = Decimal(amount) / 100 / _UNITS_PER_USD[currency]
                 daily[day] += usd.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         except _Incomplete as exc:
-            return Unavailable(f"Stripe {account}: {exc}")
+            return Unavailable(f"Stripe {label}: {exc}")
         except (requests.RequestException, OSError, ValueError, KeyError,
                 TypeError, AttributeError, ArithmeticError) as exc:
-            return Unavailable(f"Stripe {account}: {type(exc).__name__}")
+            return Unavailable(f"Stripe {label}: {type(exc).__name__}")
     return daily

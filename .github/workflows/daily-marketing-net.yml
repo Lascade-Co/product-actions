@@ -69,8 +69,8 @@ jobs:
         uses: Infisical/secrets-action@v1.0.16
         with:
           method: universal
-          client-id: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_ID }}
-          client-secret: ${{ secrets.MARKETING_NET_INFISICAL_CLIENT_SECRET }}
+          client-id: ${{ secrets.INFISICAL_CLIENT_ID }}
+          client-secret: ${{ secrets.INFISICAL_CLIENT_SECRET }}
           project-slug: pnl
           env-slug: prod
           domain: ${{ secrets.INFISICAL_DOMAIN }}
@@ -102,9 +102,6 @@ jobs:
           export-type: env
 
       - name: Post the marketing net
-        env:
-          # Non-secret label -> key_setting names from Dashlytics DEFAULT_ACCOUNTS.
-          MARKETING_NET_STRIPE_KEY_SETTINGS: ${{ vars.MARKETING_NET_STRIPE_KEY_SETTINGS }}
         run: |
           ARGS=()
           if [ "${{ inputs.dry_run }}" = "true" ]; then ARGS+=(--dry-run); fi
