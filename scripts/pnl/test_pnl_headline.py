@@ -47,23 +47,25 @@ def daily_report(today, missing, exclusions):
 # Excluding Stripe compares 6 with 8. Excluding Apple Ads compares 48 with 40.
 # Excluding both compares 21 with 20, even if Stripe is unavailable.
 @pytest.mark.parametrize("missing, exclusions, net, delta, summary, subject_line", [
-    (None, (), 33, 5, "$33, $5 above March", None),
-    ("Meta Ads", (), 41, None, "Partial net $41, March comparison unavailable", None),
-    ("revenue", (), None, None, "Net unavailable", None),
-    ("spend", (), None, None, "Net unavailable", None),
-    ("all", (), None, None, "Net unavailable", None),
+    (None, (), 33, 5, "$33, $5 above March", "Marketing net · Tue 4 Aug · $33 · $5 above March"),
+    ("Meta Ads", (), 41, None, "Partial net $41, March comparison unavailable",
+     "Marketing net · Tue 4 Aug · Partial net $41 · March comparison unavailable"),
+    ("revenue", (), None, None, "Net unavailable", "Marketing net · Tue 4 Aug · Net unavailable"),
+    ("spend", (), None, None, "Net unavailable", "Marketing net · Tue 4 Aug · Net unavailable"),
+    ("all", (), None, None, "Net unavailable", "Marketing net · Tue 4 Aug · Net unavailable"),
     (None, ("Web (Stripe)",), 33, -2, "$33 net · Comparable net $6, $2 below March",
-     "Marketing net Tue 4 Aug $33 ($6—$2 below March)"),
+     "Marketing net · Tue 4 Aug · $33 net is above March · Comparable net $6 is $2 below March"),
     ("Web (Stripe)", ("Web (Stripe)",), 6, -2, "Partial net $6 · Comparable net $6, $2 below March",
-     "Marketing net · Tue, 04 Aug — Partial net $6, $2 below March"),
+     "Marketing net · Tue 4 Aug · Partial net $6 · $2 below March"),
     (None, ("Apple Search Ads",), 33, 8, "$33 net · Comparable net $48, $8 above March",
-     "Marketing net Tue 4 Aug $33 ($48—$8 above March)"),
+     "Marketing net · Tue 4 Aug · $33 net is below March · Comparable net $48 is $8 above March"),
     (None, ("Web (Stripe)", "Apple Search Ads"), 33, 1,
-     "$33 net · Comparable net $21, $1 above March", "Marketing net Tue 4 Aug $33 ($21—$1 above March)"),
+     "$33 net · Comparable net $21, $1 above March", "Marketing net · Tue 4 Aug · $33 · $1 above March"),
     ("Web (Stripe)", ("Web (Stripe)", "Apple Search Ads"), 6, 1,
      "Partial net $6 · Comparable net $21, $1 above March",
-     "Marketing net Tue 4 Aug Partial net $6 ($21—$1 above March)"),
-    ("Meta Ads", ("Web (Stripe)",), 41, None, "Partial net $41, March comparison unavailable", None),
+     "Marketing net · Tue 4 Aug · Partial net $6 is below March · Comparable net $21 is $1 above March"),
+    ("Meta Ads", ("Web (Stripe)",), 41, None, "Partial net $41, March comparison unavailable",
+     "Marketing net · Tue 4 Aug · Partial net $41 · March comparison unavailable"),
 ])
 def test_headline_and_comparison_across_renderers(missing, exclusions, net, delta, summary, subject_line):
     today = date(2026, 8, 4)
@@ -86,8 +88,7 @@ def test_headline_and_comparison_across_renderers(missing, exclusions, net, delt
     assert rows["comparison"] == change
 
     subject, html, text = pnl_email.render(report, chart, today)
-    expected = subject_line or f"Marketing net · Tue, 04 Aug — {summary}"
-    assert subject == expected
+    assert subject == subject_line
     assert E.open_body(f"Aug 1–4 · {summary}") in html
     assert text.splitlines()[:2] == ["Marketing net · Aug 1–4 vs Mar 1–4", summary]
     assert f'class="stat-value heading-dm">{value if net is not None else "—"}</p>' in html

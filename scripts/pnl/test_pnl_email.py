@@ -49,16 +49,16 @@ def fixture(today, *, extra_sales=0, extra_spend=0, extra_march_sales=0, exclusi
 # Through Aug 4, (12 + 30 + 20) revenue less (4 + 10 + 8 + 12) spend
 # matches the synthetic March net of 28 before the specified changes.
 @pytest.mark.parametrize("sales, spend, expected", [
-    (0, 5, "$23, $5 below March"),
-    (1000, 0, "$1,028, $1,000 above March"),
-    (0, 0, "$28, level with March"),
-    (0, 38, "-$10, $38 below March"),
+    (0, 5, "$23 · $5 below March"),
+    (1000, 0, "$1,028 · $1,000 above March"),
+    (0, 0, "$28 · level with March"),
+    (0, 38, "-$10 · $38 below March"),
 ])
 def test_subject(sales, spend, expected):
     today = date(2026, 8, 4)
     report, data = fixture(today, extra_sales=sales, extra_spend=spend)
     subject, _, _ = render(report, data, today)
-    assert subject == f"Marketing net · Tue, 04 Aug — {expected}"
+    assert subject == f"Marketing net · Tue 4 Aug · {expected}"
     assert len(subject) <= 60
 
 
@@ -69,26 +69,30 @@ def test_phone_subject_with_exclusions_uses_the_comparable_difference():
     report, data = fixture(today, extra_sales=12000, extra_march_sales=15000,
                            exclusions=("Web (Stripe)", "Apple Search Ads"))
     subject, html, text = render(report, data, today)
-    assert subject == "Marketing net Tue 4 Aug $12,028 ($12,020—$3,000 below March)"
+    assert subject == "Marketing net · Tue 4 Aug · $12,028 · $3,000 below March"
+    assert len(subject) == 56
     assert len(subject) <= 60
     summary = "$12,028 net · Comparable net $12,020, $3,000 below March"
     assert E.open_body(f"Aug 1–4 · {summary}") in html
     assert summary in text.splitlines()
 
 
-def test_long_subject_preserves_the_exact_basis_and_difference():
+def test_large_amounts_preserve_the_exact_basis_and_difference():
     today = date(2026, 8, 4)
     report, data = fixture(today, extra_sales=120000, extra_march_sales=150001,
                            exclusions=("Web (Stripe)", "Apple Search Ads"))
-    subject, _, _ = render(report, data, today)
-    assert subject == "Marketing net Tue 4 Aug $120,028 ($120,020—$30,001 below March)"
+    subject, html, text = render(report, data, today)
+    assert subject == "Marketing net · Tue 4 Aug · $120,028 · $30,001 below March"
+    assert len(subject) <= 60
+    summary = "$120,028 net · Comparable net $120,020, $30,001 below March"
+    assert E.open_body(f"Aug 1–4 · {summary}") in html
+    assert summary in text.splitlines()
 
 
 @pytest.mark.parametrize("march_extra, expected", [
     (0, "level with March"),  # Only the comparable amount is level.
     (-5, "$5 above March"),   # Both are above March.
     (8, "$8 below March"),    # Only the headline equals March.
-    (3, "$3 below March"),    # Headline and comparison straddle March.
     (10, "$10 below March"),  # Both are below March.
 ])
 def test_subject_attributes_the_delta_to_the_comparable_basis(march_extra, expected):
@@ -97,9 +101,27 @@ def test_subject_attributes_the_delta_to_the_comparable_basis(march_extra, expec
                            exclusions=("Web (Stripe)", "Apple Search Ads"))
     # $28 minus $20 of Stripe revenue plus $12 of excluded ad spend = $20.
     assert report["comparison"]["current_net"] == Amount(Decimal(20))
-    subject, _, _ = render(report, data, today)
-    assert subject == f"Marketing net Tue 4 Aug $28 ($20—{expected})"
+    subject, html, text = render(report, data, today)
+    assert subject == f"Marketing net · Tue 4 Aug · $28 · {expected}"
     assert len(subject) <= 60
+    summary = f"$28 net · Comparable net $20, {expected}"
+    assert E.open_body(f"Aug 1–4 · {summary}") in html
+    assert summary in text.splitlines()
+
+
+def test_straddle_subject_names_both_directions_even_when_long():
+    today = date(2026, 8, 4)
+    report, data = fixture(today, extra_march_sales=3,
+                           exclusions=("Web (Stripe)", "Apple Search Ads"))
+    assert report["comparison"]["current_net"] == Amount(Decimal(20))
+    assert report["comparison"]["reference_net"] == Amount(Decimal(23))
+    subject, html, text = render(report, data, today)
+    assert subject == ("Marketing net · Tue 4 Aug · $28 net is above March · "
+                       "Comparable net $20 is $3 below March")
+    assert len(subject) > 60
+    summary = "$28 net · Comparable net $20, $3 below March"
+    assert E.open_body(f"Aug 1–4 · {summary}") in html
+    assert summary in text.splitlines()
 
 
 def test_layout_notes_and_warnings_in_both_parts():

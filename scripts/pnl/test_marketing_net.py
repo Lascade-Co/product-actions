@@ -489,7 +489,7 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual(request["headers"]["Idempotency-Key"], "marketing-net/daily/2027-01-31")
         body = json.loads(request["data"])
         self.assertEqual(body["to"], ["cherian@lascade.com"])
-        self.assertIn("Sat, 30 Jan", body["subject"])
+        self.assertEqual(body["subject"], "Marketing net · Sat 30 Jan · $140 · $69 above March")
         self.assertIn("$140", body["html"])
         self.assertIn("Net · $140", Path("message.html").read_text())
         for fetch in (marketing_net.fetch_appstore_daily, marketing_net.fetch_playstore_daily,
@@ -589,7 +589,7 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual(body["from"], "Lascade Marketing Net <noreply@metrics.lascade.com>")
         self.assertEqual(body["to"], ["cherian@lascade.com"])
         # Live: 2*40 + 3*(20+10-3-2-4-1) = 140. March: 2*10 + 3*(20+8-11) = 71.
-        self.assertEqual(body["subject"], "Marketing net · Tue, 03 Nov — $140, $69 above March")
+        self.assertEqual(body["subject"], "Marketing net · Tue 3 Nov · $140 · $69 above March")
         self.assertIn("$140", body["html"])
         self.assertIn("+$69", body["html"])
         self.assertIn("$140, $69 above March", body["text"])
