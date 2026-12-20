@@ -14,7 +14,16 @@ def test_email_is_opt_in_on_dispatch_only():
     assert inputs["email_only"]["default"] == "false"
 
     job = workflow["jobs"]["post"]
-    assert int(job["timeout-minutes"]) > 20
+    # Both the cron and default manual dispatch retain the original Telegram
+    # group and timeout. Only an explicit email test can take the other branch.
+    assert workflow["concurrency"]["cancel-in-progress"] == "false"
+    assert workflow["concurrency"]["group"] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.email_only "
+        "&& 'daily-marketing-net-email' || 'daily-marketing-net' }}"
+    )
+    assert job["timeout-minutes"] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.email_only && 75 || 20 }}"
+    )
     telegram, email = [s for s in job["steps"] if "marketing_net.py" in s.get("run", "")]
     assert telegram["if"] == "${{ !inputs.email_only }}"
     assert "--email-only" not in telegram["run"]

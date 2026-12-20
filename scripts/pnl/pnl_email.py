@@ -34,14 +34,22 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
     comparison = report["comparison"]
     label, delta = comparison["label"], comparison["value"]
     net = _shown(totals.net)
+    partial = totals.partial
+    net_label = "Partial net" if partial else "Net"
     gap = format_delta_usd(delta.usd) if isinstance(delta, Amount) else "unavailable"
     wording, colour = _march(delta)
-    summary = f"{net}, {wording}" if isinstance(totals.net, Amount) else "Net unavailable"
+    summary = "Net unavailable"
+    if isinstance(totals.net, Amount):
+        summary = f"{net_label} {net}" if partial else net
+        # Only pair the net with a delta in the inbox when both count the
+        # same sources. The body explains exclusions beside the comparison.
+        if not report.get("benchmark_exclusions"):
+            summary += f", {wording}"
     subject = f"{TITLE} · {today:%a, %d %b} — {summary}"
 
     # Keep the amount cards short enough for the shell's fixed-width mobile row.
     grid = E.stat_grid([
-        (net if isinstance(totals.net, Amount) else "—", "Net", E.INK),
+        (net if isinstance(totals.net, Amount) else "—", net_label, E.INK),
         (gap if isinstance(delta, Amount) else "—", label, colour),
     ])
     # stat_grid assigns the neutral heading colour to both amounts in dark
@@ -57,7 +65,7 @@ def render(report: dict, chart_data: dict, today: date) -> tuple[str, str, str]:
         E.cell(grid),
         chart_block(chart_data),
     ]
-    text = [f"{TITLE} · {window}", f"Net: {net}", f"{label}: {gap}", "", chart_text(chart_data)]
+    text = [f"{TITLE} · {window}", f"{net_label}: {net}", f"{label}: {gap}", "", chart_text(chart_data)]
 
     for title, sources, total in (
         ("Revenue", totals.revenue, totals.revenue_total),

@@ -92,15 +92,10 @@ def _rows(report: dict) -> list:
     # Colour carries confidence, not just sign. Green on an incomplete figure
     # reads as "healthy" to anyone skimming, and the net is the largest thing on
     # the card — the warnings underneath lose that argument every time.
-    complete = all(
-        isinstance(value, Amount)
-        for section in (figures.revenue, figures.spend)
-        for value in section.values()
-    )
     net = figures.net
     colour = TEXT
     if isinstance(net, Amount):
-        if not complete:
+        if figures.partial:
             colour = WARN
         else:
             colour = POSITIVE if net.usd >= 0 else NEGATIVE

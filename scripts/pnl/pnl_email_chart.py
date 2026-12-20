@@ -19,6 +19,15 @@ def _segment(kind: str, pixels: int) -> str:
             f'line-height:{pixels}px;mso-line-height-rule:exactly">&nbsp;</td></tr>')
 
 
+def _strip(segments, width: str, align: str) -> str:
+    inner = "".join(_segment(kind, pixels) for kind, pixels in segments)
+    return (
+        f'<td width="{width}" valign="{align}" style="padding:0 1px">'
+        '<table role="presentation" cellspacing="0" cellpadding="0" border="0"'
+        f' width="100%" style="table-layout:fixed">{inner}</table></td>'
+    )
+
+
 def _plot(data: dict) -> str:
     current = data["current_cumulative"]
     days = sorted(current)
@@ -28,16 +37,13 @@ def _plot(data: dict) -> str:
     marks = [data["benchmark_cumulative"][day] for day in days]
     top, bottom = K.shared_scale(bars, marks)
     spans = K.line_spans(marks, top, bottom=bottom)
-    width = f"{100 / len(days):.4g}%"
+    # Give each series half the day's width on the same vertical scale.
+    # A steep benchmark stroke can otherwise hide a whole gain or loss.
+    width = f"{50 / len(days):.4g}%"
     columns = []
     for value, span in zip(bars, spans):
-        segments = K.column(value, span, top, bottom=bottom)
-        inner = "".join(_segment(kind, pixels) for kind, pixels in segments)
-        columns.append(
-            f'<td width="{width}" valign="bottom" style="padding:0 1px">'
-            '<table role="presentation" cellspacing="0" cellpadding="0" border="0"'
-            f' width="100%" style="table-layout:fixed">{inner}</table></td>'
-        )
+        columns.append(_strip(K.column(value, None, top, bottom=bottom), width, "bottom"))
+        columns.append(_strip(K.column(None, span, top, bottom=bottom), width, "top"))
     return (
         E.small(format_usd(to_decimal(top)))
         + E.section_open() + "<tr>" + "".join(columns) + "</tr>" + E.section_close()

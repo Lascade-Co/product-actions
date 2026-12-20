@@ -27,7 +27,7 @@ def daily_report(today, missing, exclusions):
     for key, series in (("revenue", revenue), ("spend", spend)):
         report[key] = {}
         for label, days in series.items():
-            if missing in (key, label):
+            if missing in ("all", key, label):
                 series[label] = Unavailable("TimeoutError")
                 report["warnings"].append(f"{label}: TimeoutError")
                 report[key][label] = series[label]
@@ -40,16 +40,17 @@ def daily_report(today, missing, exclusions):
 # Live: (13 + 30 + 27) - (4 + 10 + 8 + 15) = 33.
 # March: (12 + 30 + 20) - (4 + 10 + 8 + 12) = 28.
 # Excluding Stripe compares 6 with 8. Excluding Apple Ads compares 48 with 40.
-@pytest.mark.parametrize("missing, exclusions, net, delta", [
-    (None, (), 33, 5),
-    ("Meta Ads", (), 41, None),
-    ("revenue", (), None, None),
-    ("spend", (), None, None),
-    (None, ("Web (Stripe)",), 33, -2),
-    ("Web (Stripe)", ("Web (Stripe)",), 6, -2),
-    (None, ("Apple Search Ads",), 33, 8),
+@pytest.mark.parametrize("missing, exclusions, net, delta, summary", [
+    (None, (), 33, 5, "$33, $5 above March"),
+    ("Meta Ads", (), 41, None, "Partial net $41, March comparison unavailable"),
+    ("revenue", (), None, None, "Net unavailable"),
+    ("spend", (), None, None, "Net unavailable"),
+    ("all", (), None, None, "Net unavailable"),
+    (None, ("Web (Stripe)",), 33, -2, "$33"),
+    ("Web (Stripe)", ("Web (Stripe)",), 6, -2, "Partial net $6"),
+    (None, ("Apple Search Ads",), 33, 8, "$33"),
 ])
-def test_headline_and_comparison_across_renderers(missing, exclusions, net, delta):
+def test_headline_and_comparison_across_renderers(missing, exclusions, net, delta, summary):
     today = date(2026, 8, 4)
     report, chart = daily_report(today, missing, exclusions)
     for actual, expected in ((headline(report).net, net), (report["comparison"]["value"], delta)):
@@ -68,14 +69,13 @@ def test_headline_and_comparison_across_renderers(missing, exclusions, net, delt
     assert rows["comparison"] == change
 
     subject, html, text = pnl_email.render(report, chart, today)
-    if net is None:
-        assert subject.endswith(" — Net unavailable")
-    elif delta is None:
-        assert subject.endswith(f" — {value}, March comparison unavailable")
-    assert f"Net: {value}" in text.splitlines()
+    assert subject == f"Marketing net · Tue, 04 Aug — {summary}"
+    assert E.open_body(f"Aug 1–4 · {summary}") in html
+    label = "Partial net" if missing and net is not None else "Net"
+    assert f"{label}: {value}" in text.splitlines()
     assert f"vs Mar 1–4: {change}" in text.splitlines()
     assert f'class="stat-value heading-dm">{value if net is not None else "—"}</p>' in html
-    assert 'class="stat-label-dm">Net</p>' in html
+    assert f'class="stat-label-dm">{label}</p>' in html
     assert 'class="stat-label-dm">vs Mar 1–4</p>' in html
     # Check both the inline light colour and the shell's dark-mode text hook.
     if delta is None:

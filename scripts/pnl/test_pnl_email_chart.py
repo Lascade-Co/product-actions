@@ -12,7 +12,7 @@ from test_pnl_charts import benchmark, live
 
 
 def slices(html):
-    columns = re.findall(r'valign="bottom".*?</table></td>', html, re.S)
+    columns = re.findall(r'valign="(?:bottom|top)".*?</table></td>', html, re.S)
     return [[(int(h), colour) for h, colour in re.findall(
         r'height="(\d+)" bgcolor="([^"]+)"', column
     )] for column in columns]
@@ -33,15 +33,41 @@ def test_same_complete_days_on_one_scale_across_zero():
         assert "Cumulative net through Aug 2" in rendered
         assert "Aug 2026 ($3)" in rendered
         assert "Mar 2026 through day 2 ($8)" in rendered
-    # The line from y=80 to y=0 meets at y=40 and paints over the bars.
+    # The line from y=80 to y=0 meets at y=40 alongside the bars.
     # Including more March days or the current month's projection would
     # shrink both series and the rendered pixel heights would change.
     assert slices(html) == [
-        [(40, E.BG), (42, E.GREEN), (14, E.INK)],
-        [(42, E.GREEN), (22, E.INK), (32, E.BG)],
+        [(64, E.BG), (32, E.INK)], [(40, E.BG), (42, E.GREEN), (14, E.BG)],
+        [(40, E.BG), (24, E.INK), (32, E.BG)], [(42, E.GREEN), (54, E.BG)],
     ]
     assert 'class="bar-fill-dm"' in html
     assert 'class="bar-track-dm"' in html
+
+
+@pytest.mark.parametrize("first, first_column", [
+    (-1, [(64, E.BG), (8, E.INK), (24, E.BG)]),
+    (0, [(96, E.BG)]),
+    (3, [(40, E.BG), (24, E.INK), (32, E.BG)]),
+])
+def test_steep_line_cannot_erase_a_loss_or_gain(first, first_column):
+    today = date(2026, 8, 3)
+    revenue, spend = live(today)
+    reference = benchmark()
+    # From daily nets 3 and 7, make the first day vary and the second
+    # cumulative net stay at -4. March goes from -2 to +8 in every case.
+    spend["Meta Ads"][today.replace(day=1)] += 3 - first
+    spend["Meta Ads"][today.replace(day=2)] += 11 + first
+    reference["days"]["2026-03-01"]["spend"]["Meta Ads"] += 5
+    reference["days"]["2026-03-02"]["revenue"]["Play Store"] += 3
+    data = build_marketing_net_chart_data(today, revenue, spend, reference)
+    html = chart_block(data)
+    # All four cells share $0 at y=64 and 8 px per dollar. The first
+    # stroke covers y=40..81, enough to erase either bar if superimposed.
+    assert html.count('<td width="25%"') == 4
+    assert slices(html) == [
+        first_column, [(40, E.BG), (42, E.GREEN), (14, E.BG)],
+        [(64, E.BG), (32, E.INK)], [(42, E.GREEN), (54, E.BG)],
+    ]
 
 
 def test_negative_first_day_has_zero_at_the_top_and_march_at_the_bottom():
@@ -52,7 +78,9 @@ def test_negative_first_day_has_zero_at_the_top_and_march_at_the_bottom():
     reference["days"]["2026-03-01"]["spend"]["Meta Ads"] += 11
     data = build_marketing_net_chart_data(today, revenue, spend, reference)
     # -4 reaches halfway down, and the entire -8 stroke fits below it.
-    assert slices(chart_block(data)) == [[(48, E.INK), (46, E.BG), (2, E.GREEN)]]
+    assert slices(chart_block(data)) == [
+        [(48, E.INK), (48, E.BG)], [(94, E.BG), (2, E.GREEN)],
+    ]
 
 
 @pytest.mark.parametrize("exclusions, endpoint, note", [

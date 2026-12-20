@@ -20,7 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: daily-marketing-net
+  # A test dispatch must never replace a pending Telegram card.
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.email_only && 'daily-marketing-net-email' || 'daily-marketing-net' }}
   cancel-in-progress: false
 
 env:
@@ -38,7 +39,7 @@ jobs:
   post:
     runs-on: ubuntu-latest
     environment: production
-    timeout-minutes: 75
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.email_only && 75 || 20 }}
     steps:
       - name: Seal job output
         uses: Lascade-Co/actions/actions/seal@seal-v1

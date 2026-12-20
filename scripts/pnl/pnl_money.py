@@ -78,6 +78,15 @@ class Headline:
     spend_total: SourceValue
     net: SourceValue
 
+    @property
+    def partial(self) -> bool:
+        """An available net is partial if any source, even an excluded one, failed."""
+        return isinstance(self.net, Amount) and any(
+            isinstance(value, Unavailable)
+            for section in (self.revenue, self.spend)
+            for value in section.values()
+        )
+
 
 def headline(report: dict) -> Headline:
     """Sum available sources, including any excluded from the March comparison.
