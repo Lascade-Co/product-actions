@@ -13,7 +13,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
 from dates import report_date_for, subject
-from workflow import data_date_for, frozen_model
+from workflow import data_date_for, frozen_model, snapshot_mode
 from delivery import load_config, mask, send_digest, write_preview
 from container_credits_fetch import fetch_credit_revenue
 from container_credits_model import build_model
@@ -37,6 +37,7 @@ def main(argv=None):
     parser.add_argument("--data-date", type=date.fromisoformat, help="Dubai calendar day to count")
     parser.add_argument("--products", default=str(ROOT / "data" / "container_credits.json"))
     parser.add_argument("--snapshot-dir", type=Path, help="Private directory shared by both editions")
+    parser.add_argument("--workflow-mode", choices=("dry", "test", "real"), help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--to", default="", help="Send a [TEST] email to this address only")
     args = parser.parse_args(argv)
@@ -54,6 +55,7 @@ def main(argv=None):
     with open(args.products, encoding="utf-8") as source:
         products = json.load(source)
     model = frozen_model(args.snapshot_dir, "container_credits", data_date, _build,
+                         mode=snapshot_mode(args),
                          products_config=products, data_tz=data_tz, api_key=api_key)
     tail, html = render(model)
     title = subject(digest["name"], data_date, tail)

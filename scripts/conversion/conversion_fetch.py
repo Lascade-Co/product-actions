@@ -64,10 +64,11 @@ def fetch_install_to_paid(api_key, date_from, date_to, tz="Asia/Dubai"):
             return _unavailable()
 
         rows = resp.json()["data"]
-        total = next((row for row in rows if row["type"] == "total"), None)
-        if not total or not isinstance(total["values"], list):
+        totals = [row for row in rows if row["type"] == "total"]
+        if len(totals) != 1 or not isinstance(totals[0]["values"], list):
             return _unavailable()
 
+        total = totals[0]
         total_installs = _number(total["value_from"], count=True)
         total_paid = _number(total["value_to"], count=True)
         overall_rate = _number(total["value"])

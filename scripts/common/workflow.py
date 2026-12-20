@@ -264,7 +264,14 @@ def data_date_for(report_date, delivery_tz, data_tz):
     return cutoff.astimezone(ZoneInfo(data_tz)).date() - dt.timedelta(days=1)
 
 
-def frozen_model(directory, digest, data_date, build, **inputs):
+def snapshot_mode(args):
+    # Workflow builds always use --dry-run. Delivery happens in a later step.
+    if args.dry_run:
+        return f"workflow-{args.workflow_mode}" if args.workflow_mode else "dry"
+    return "test" if args.to else "real"
+
+
+def frozen_model(directory, digest, data_date, build, *, mode, **inputs):
     """Build once per Dubai day and set of resolved inputs in a shared directory.
 
     Only the render model is stored, including unavailable figures.
@@ -281,7 +288,7 @@ def frozen_model(directory, digest, data_date, build, **inputs):
     # Hash the exact inputs used by the builder. They can include credentials,
     # so only the fingerprint belongs in the filename.
     fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
-    path = directory / f"{digest}-{data_date.isoformat()}-{fingerprint}.json"
+    path = directory / f"{digest}-{data_date.isoformat()}-{mode}-{fingerprint}.json"
     with path.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if path.exists():
@@ -291,7 +298,9 @@ def frozen_model(directory, digest, data_date, build, **inputs):
         # missing series or give a later edition a partially written total.
         with tempfile.TemporaryDirectory(dir=directory) as staging:
             tmp = Path(staging) / path.name
-            tmp.write_text(json.dumps(model, allow_nan=False), encoding="utf-8")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(model, output, allow_nan=False)
             tmp.replace(path)
         return model
 
@@ -308,7 +317,7 @@ def digest_args(digest, resolved):
                             config["editions"][resolved["edition"]]["tz"], entry["data_tz"])
         # A preview must never supply production figures.
         snapshots = Path(os.environ.get("DIGEST_SNAPSHOT_DIR", ".cache/digest-snapshots"))
-        args.extend(["--data-date", day.isoformat(),
+        args.extend(["--data-date", day.isoformat(), "--workflow-mode", resolved["mode"],
                      "--snapshot-dir", str(snapshots / resolved["mode"])])
     return args
 

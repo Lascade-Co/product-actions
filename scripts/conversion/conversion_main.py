@@ -13,7 +13,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
 from dates import report_date_for, subject
-from workflow import data_date_for, frozen_model
+from workflow import data_date_for, frozen_model, snapshot_mode
 from delivery import load_config, mask, send_digest, write_preview
 from conversion_fetch import fetch_install_to_paid
 from conversion_model import build_model
@@ -44,6 +44,7 @@ def main(argv=None):
     parser.add_argument("--data-date", type=date.fromisoformat, help="Last Dubai cohort day, inclusive")
     parser.add_argument("--apps", default=str(ROOT / "data" / "conversion_apps.json"))
     parser.add_argument("--snapshot-dir", type=Path, help="Private directory shared by both editions")
+    parser.add_argument("--workflow-mode", choices=("dry", "test", "real"), help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--to", default="", help="Send a [TEST] email to this address only")
     parser.add_argument("--lookback", type=int, default=LOOKBACK_DAYS)
@@ -61,6 +62,7 @@ def main(argv=None):
         apps = json.load(source)
     api_keys = {app["api_key_env"]: os.environ.get(app["api_key_env"], "") for app in apps}
     model = frozen_model(args.snapshot_dir, "conversion", data_date, _build,
+                         mode=snapshot_mode(args),
                          apps=apps, lookback=args.lookback, data_tz=data_tz, api_keys=api_keys)
     tail, html = render(model)
     title = subject(digest["name"], report_date, tail)

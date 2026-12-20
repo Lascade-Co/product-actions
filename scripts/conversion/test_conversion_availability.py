@@ -42,6 +42,12 @@ class ConversionAvailabilityTests(TestCase):
         self.assert_unavailable([], error=requests.Timeout())
         self.assert_unavailable([])
 
+    def test_conflicting_totals_are_unavailable_in_either_order(self):
+        paid = dict(TOTAL, value_to=1, value=10, values=[dict(POINT, value_to=1, y=10)])
+        for rows in ([TOTAL, paid], [paid, TOTAL]):
+            with self.subTest(first_rate=rows[0]["value"]):
+                self.assert_unavailable(rows)
+
     def test_incomplete_series_is_not_a_zero_or_a_partial_total(self):
         for row in [
             {key: value for key, value in TOTAL.items() if key != "values"},

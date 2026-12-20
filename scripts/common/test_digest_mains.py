@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -71,6 +72,35 @@ class MainBuildTests(unittest.TestCase):
                 self.assertIn(f"({days} days)", preview.call_args.args[3])
                 self.assertIn(app["name"], preview.call_args.args[3])
             self.assertEqual(fetch.call_count, 3)
+
+    def test_snapshot_file_is_owner_only_in_existing_shared_directory(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "scripts/conversion") as tmp:
+            directory = Path(tmp)
+            directory.chmod(0o755)
+            previous = os.umask(0o022)
+            try:
+                workflow.frozen_model(directory, "conversion", date(2027, 1, 3),
+                                      lambda day: {"total_paid": 1}, mode="dry")
+            finally:
+                os.umask(previous)
+            snapshot, = directory.glob("*.json")
+            self.assertEqual(stat.S_IMODE(snapshot.stat().st_mode), 0o600)
+
+    def test_direct_preview_and_send_use_separate_snapshots(self):
+        for digest in ("conversion", "container_credits"):
+            main = self._load(digest)
+            with self.subTest(digest=digest), \
+                    tempfile.TemporaryDirectory(dir=ROOT / "scripts" / digest) as tmp, \
+                    patch.dict(os.environ, {"ADAPTY_KEY_MARINERADAR": "fixture"}, clear=True), \
+                    patch.object(main, "_build", side_effect=[{"read": 1}, {"read": 2}]) as build, \
+                    patch.object(main, "render", side_effect=lambda m: ("summary", str(m["read"]))), \
+                    patch.object(main, "write_preview") as preview, patch.object(main, "send_digest") as send:
+                args = ["--snapshot-dir", tmp, "--report-date", "2027-01-04"]
+                main.main([*args, "--dry-run"])
+                main.main(args)
+                self.assertEqual(preview.call_args.args[3], "1")
+                self.assertEqual(send.call_args.args[3], "2")
+                self.assertEqual(build.call_count, 2)
 
     def test_revenue_uses_report_window_and_same_month_upper_bound(self):
         main = self._load("revenue")
@@ -200,6 +230,7 @@ class MainBuildTests(unittest.TestCase):
                 self.assertEqual(json.loads(job["editions"]), [row])
                 argv = workflow.digest_args(digest, job)[2:]
                 self.assertIn("--dry-run", argv)
+                self.assertEqual(argv[argv.index("--workflow-mode") + 1], gate["mode"])
                 self.assertEqual(argv[argv.index("--report-date") + 1], delivery)
                 self.assertEqual(argv[argv.index("--data-date") + 1], day.isoformat())
                 with patch("requests.post", side_effect=post), patch.object(main, "send_digest") as send:
