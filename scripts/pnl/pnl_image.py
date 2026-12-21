@@ -125,7 +125,18 @@ def render_png(report: dict) -> bytes:
     small_font = _font(22)
 
     warnings = report.get("warnings") or []
-    notes = report_notes(report)
+    # Wrap long exclusion lists between sources before sizing the canvas.
+    notes = []
+    for note in report_notes(report):
+        line, *parts = note.split(", ")
+        for part in parts:
+            candidate = f"{line}, {part}"
+            if small_font.getlength(candidate) > WIDTH - PAD:
+                notes.append(line + ",")
+                line = part
+            else:
+                line = candidate
+        notes.append(line)
 
     height = PAD + 120
     for kind, _, _, _ in rows:
