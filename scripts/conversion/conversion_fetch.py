@@ -4,9 +4,18 @@
 Endpoint docs: https://adapty.io/docs/api-export-analytics/operations/retrieveConversionData
 Never logs API keys or response bodies.
 """
+from datetime import date
+from math import isfinite
 
 
-def fetch_install_to_paid(api_key, date_from, date_to, tz="UTC"):
+def _number(raw, *, count=False):
+    value = float(raw)
+    if isinstance(raw, bool) or not isfinite(value) or (count and not value.is_integer()):
+        raise ValueError("invalid conversion chart value")
+    return int(value) if count else value
+
+
+def fetch_install_to_paid(api_key, date_from, date_to, tz="Asia/Dubai"):
     """Fetch Install → Paid cohort conversion rates from Adapty.
 
     Calls POST https://api-admin.adapty.io/api/v1/client-api/metrics/conversion/
@@ -17,7 +26,7 @@ def fetch_install_to_paid(api_key, date_from, date_to, tz="UTC"):
         api_key: Adapty secret API key for the app.
         date_from: Start date (YYYY-MM-DD).
         date_to: End date (YYYY-MM-DD).
-        tz: IANA timezone for date grouping (default UTC).
+        tz: IANA timezone for date grouping (default Asia/Dubai).
 
     Returns:
         {
@@ -26,7 +35,7 @@ def fetch_install_to_paid(api_key, date_from, date_to, tz="UTC"):
             "total_paid": int,
             "cohorts": [{"date": str, "installs": int, "paid": int, "rate": float}, ...]
         }
-        Cohorts are sorted newest-first.
+        Cohorts are sorted newest-first. Unavailable reads have None totals and no cohorts.
     """
     import requests
 
@@ -52,48 +61,43 @@ def fetch_install_to_paid(api_key, date_from, date_to, tz="UTC"):
         resp = requests.post(url, headers=headers, json=payload, timeout=30)
         if resp.status_code != 200:
             print(f"adapty conversion: HTTP {resp.status_code}")
-            return _empty()
+            return _unavailable()
 
-        body = resp.json()
+        rows = resp.json()["data"]
+        totals = [row for row in rows if row["type"] == "total"]
+        if len(totals) != 1 or not isinstance(totals[0]["values"], list):
+            return _unavailable()
 
-        total_row = None
-        for item in body.get("data", []):
-            if item.get("type") == "total":
-                total_row = item
-                break
+        total = totals[0]
+        total_installs = _number(total["value_from"], count=True)
+        total_paid = _number(total["value_to"], count=True)
+        overall_rate = _number(total["value"])
+        points = []
+        for value in total["values"]:
+            point = {
+                "date": date.fromisoformat(value["x"][:10]).isoformat(),
+                "installs": _number(value["value_from"], count=True),
+                "paid": _number(value["value_to"], count=True),
+                "rate": _number(value["y"]),
+            }
+            points.append(point)
 
-        if not total_row:
-            return _empty()
+        # Omitted days contribute zero. An empty series needs explicit zero totals.
+        if (sum(p["installs"] for p in points) != total_installs
+                or sum(p["paid"] for p in points) != total_paid):
+            return _unavailable()
 
-        cohorts = []
-        outside_window = False
-        for v in total_row.get("values", []):
-            date_str = str(v.get("x", ""))[:10]
-            if not date_from <= date_str <= date_to:
-                outside_window = True
-                continue
-            installs = int(v.get("value_from", 0))
-            paid = int(v.get("value_to", 0))
-            rate = float(v.get("y", 0.0))
-            if installs > 0:
-                cohorts.append({
-                    "date": date_str,
-                    "installs": installs,
-                    "paid": paid,
-                    "rate": rate,
-                })
-
-        cohorts.sort(key=lambda c: c["date"], reverse=True)
-
-        # If the API includes an out-of-range cohort, its aggregate must not
-        # smuggle that cohort back into the digest after row filtering.
-        total_installs = int(total_row.get("value_from", 0))
-        total_paid = int(total_row.get("value_to", 0))
-        overall_rate = float(total_row.get("value", 0))
-        if outside_window:
-            total_installs = sum(cohort["installs"] for cohort in cohorts)
-            total_paid = sum(cohort["paid"] for cohort in cohorts)
+        cohorts = [p for p in points if date_from <= p["date"] <= date_to]
+        if not cohorts and (points or overall_rate != 0):
+            return _unavailable()
+        # Exclude any extra days from the API aggregate as well as the chart.
+        if len(cohorts) != len(points):
+            total_installs = sum(p["installs"] for p in cohorts)
+            total_paid = sum(p["paid"] for p in cohorts)
             overall_rate = total_paid / total_installs * 100 if total_installs else 0.0
+
+        cohorts = [p for p in cohorts if p["installs"] > 0]
+        cohorts.sort(key=lambda p: p["date"], reverse=True)
 
         return {
             "overall_rate": overall_rate,
@@ -101,10 +105,10 @@ def fetch_install_to_paid(api_key, date_from, date_to, tz="UTC"):
             "total_paid": total_paid,
             "cohorts": cohorts,
         }
-    except Exception:
-        print("adapty conversion: request failed")
-        return _empty()
+    except (requests.RequestException, KeyError, ValueError, TypeError, OverflowError):
+        print("adapty conversion: request failed or response incomplete")
+        return _unavailable()
 
 
-def _empty():
-    return {"overall_rate": 0.0, "total_installs": 0, "total_paid": 0, "cohorts": []}
+def _unavailable():
+    return {"overall_rate": None, "total_installs": None, "total_paid": None, "cohorts": []}

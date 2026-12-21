@@ -24,13 +24,14 @@ class ConversionSummaryTests(unittest.TestCase):
         labels = [card.find("p", "stat-label-dm")[0] for card in cards]
         self.assertEqual([label.text for label in labels], ["MARINE", "RULER", "GEO"])
         self.assertEqual([card.find("p", "stat-value")[0].text for card in cards],
-                         ["3.2%", "5.5%", "0.0%"])
+                         ["3.2%", "5.5%", "n/a"])
+        self.assertIn(f"color:{shell.MUTED};", cards[2].find("p", "stat-value")[0].attrs["style"])
         for label in labels:
             self.assertLessEqual(len(label.text), 10)
             self.assertIn("font-size:11px;", label.attrs["style"])
             self.assertIn("text-transform:uppercase;", label.attrs["style"])
 
-    def test_summary_rate_colors_include_threshold_boundaries_and_no_data(self):
+    def test_summary_rate_colors_include_threshold_boundaries_and_zero(self):
         for rates, colors in [
             ([1.9, 2.0, 4.9], [shell.RED, shell.AMBER, shell.AMBER]),
             ([5.0, 7.5, 0.0], [shell.GREEN, shell.GREEN, shell.RED]),

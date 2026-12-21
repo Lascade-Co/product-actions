@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -257,12 +258,68 @@ def settings(env=None, now=None):
     }
 
 
+def data_date_for(report_date, delivery_tz, data_tz):
+    """Last complete calendar day at the frozen edition cutoff, even on recovery."""
+    cutoff = G.target_for(report_date, delivery_tz, (5, 0))
+    return cutoff.astimezone(ZoneInfo(data_tz)).date() - dt.timedelta(days=1)
+
+
+def snapshot_mode(args):
+    # Workflow builds always use --dry-run. Delivery happens in a later step.
+    if args.dry_run:
+        return f"workflow-{args.workflow_mode}" if args.workflow_mode else "dry"
+    return "test" if args.to else "real"
+
+
+def frozen_model(directory, digest, data_date, build, *, mode, **inputs):
+    """Build once per Dubai day and set of resolved inputs in a shared directory.
+
+    Only the render model is stored, including unavailable figures.
+    Production runners do not yet share this directory. Settle sharing before
+    the 4 January 2027 PT handover.
+    """
+    if directory is None:
+        return build(data_date, **inputs)
+
+    import fcntl
+    import tempfile
+
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Hash the exact inputs used by the builder. They can include credentials,
+    # so only the fingerprint belongs in the filename.
+    fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    path = directory / f"{digest}-{data_date.isoformat()}-{mode}-{fingerprint}.json"
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        model = build(data_date, **inputs)
+        # Only publish a complete model. A failed write must never look like a
+        # missing series or give a later edition a partially written total.
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            tmp = Path(staging) / path.name
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                json.dump(model, output, allow_nan=False)
+            tmp.replace(path)
+        return model
+
+
 def digest_args(digest, resolved):
-    entry = load_config()["digests"][digest]
+    config = load_config()
+    entry = config["digests"][digest]
     if resolved["edition"] not in ("pt", "ist") or not resolved["report_date"]:
         raise ValueError("build requires one edition and report date")
-    return ["-m", entry["module"], *entry["extra_args"],
+    args = ["-m", entry["module"], *entry["extra_args"],
             "--edition", resolved["edition"], "--report-date", resolved["report_date"], "--dry-run"]
+    if "data_tz" in entry:
+        day = data_date_for(dt.date.fromisoformat(resolved["report_date"]),
+                            config["editions"][resolved["edition"]]["tz"], entry["data_tz"])
+        # A preview must never supply production figures.
+        snapshots = Path(os.environ.get("DIGEST_SNAPSHOT_DIR", ".cache/digest-snapshots"))
+        args.extend(["--data-date", day.isoformat(), "--workflow-mode", resolved["mode"],
+                     "--snapshot-dir", str(snapshots / resolved["mode"])])
+    return args
 
 
 def digest_dedupe(resolved, digest):

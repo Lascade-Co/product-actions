@@ -9,6 +9,8 @@ ADAPTY_DASHBOARD = "https://app.adapty.io"
 
 
 def _rate_color(rate):
+    if rate is None:
+        return shell.MUTED
     if rate >= 5:
         return shell.GREEN
     if rate >= 2:
@@ -68,7 +70,7 @@ def _stats(app, window_str, window_days):
         '</p>'
     )
     grid = shell.stat_grid([
-        (f"{format_pct(app['overall_rate'])}%", "Rate", _rate_color(app["overall_rate"])),
+        (format_pct(app["overall_rate"]), "Rate", _rate_color(app["overall_rate"])),
         (format_num(app["total_installs"]), "Installs", shell.INK),
         (format_num(app["total_paid"]), "Paid to date", shell.GREEN),
         (format_num(app["installs_per_day"]), "Installs/day", shell.BLUE),
@@ -82,23 +84,23 @@ def render(model):
     """Return the metric tail and HTML body; the caller composes the subject."""
     m = model
     window = f"installs {m['window_str']} ({_days(m['window_days'])}), payments to date"
-    rate_parts = [f"{app['name']} {format_pct(app['overall_rate'])}%"
+    rate_parts = [f"{app['name']} {format_pct(app['overall_rate'])}"
                   for app in m["apps"] if app["has_data"]]
-    tail = ", ".join(rate_parts) if rate_parts else "No conversion data"
+    tail = ", ".join(rate_parts) if rate_parts else "n/a"
     preheader_parts = [
-        f"{app['name']} {format_pct(app['overall_rate'])}% "
+        f"{app['name']} {format_pct(app['overall_rate'])} "
         f"({format_num(app['total_paid'])} paid / {format_num(app['total_installs'])} installs, "
         f"{m['window_str']})"
         for app in m["apps"] if app["has_data"]
     ]
-    preheader = " · ".join(preheader_parts) if preheader_parts else "No conversion data"
+    preheader = " · ".join(preheader_parts) if preheader_parts else "Conversion data n/a"
     body = shell.masthead(
         "Daily conversion digest", "Install → Paid", lead=m["date_str"],
     )
     body += shell.section_open()
     summary_labels = {"marineradar": "MARINE", "smartruler": "RULER", "geoanimator": "GEO"}
     summary = shell.stat_grid([
-        (f"{format_pct(app['overall_rate'])}%",
+        (format_pct(app["overall_rate"]),
          summary_labels.get(app["name"].replace(" ", "").lower(), app["name"][:10]),
          _rate_color(app["overall_rate"]))
         for app in m["apps"]
@@ -110,8 +112,8 @@ def render(model):
     for app in m["apps"]:
         body += shell.cell(shell.h2(app["name"]), "32px 40px 0 40px")
         if not app["has_data"]:
-            body += shell.cell(shell.callout("info", "No conversion data",
-                "No conversion data available for this reporting period."))
+            body += shell.cell(shell.callout("info", "n/a",
+                "Conversion data is unavailable for this reporting period."))
             continue
         body += _stats(app, m["window_str"], m["window_days"])
         cohorts = sorted(app["cohorts"], key=lambda cohort: cohort["date"])[-7:]

@@ -5,9 +5,10 @@ Endpoint: POST https://api-admin.adapty.io/api/v1/client-api/metrics/analytics/
 Uses chart_id "revenue" for dollar amounts and "non_subscriptions" for purchase counts.
 Never logs API keys or response bodies.
 """
+import math
 
 
-def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="UTC"):
+def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="Asia/Dubai"):
     """Fetch non-subscription purchase revenue and counts from Adapty.
 
     Args:
@@ -15,9 +16,9 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="UTC")
         date_from: Start date (YYYY-MM-DD).
         date_to: End date (YYYY-MM-DD).
         products_config: list of {"id": str, "name": str} from container_credits.json.
-        tz: IANA timezone for date grouping (default UTC).
+        tz: IANA timezone for date grouping (default Asia/Dubai).
 
-    Returns:
+    Returns (None for every figure belonging to an unavailable chart):
         {
             "total_revenue": float (net, after store commission),
             "total_count": int,
@@ -37,7 +38,8 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="UTC")
     }
     name_to_id = {cfg["name"]: cfg["id"] for cfg in products_config}
 
-    products = {cfg["id"]: {"revenue": 0.0, "count": 0} for cfg in products_config}
+    products = {cfg["id"]: {"revenue": None, "count": None} for cfg in products_config}
+    totals = {"revenue": None, "count": None}
 
     # The revenue chart returns three tiers: `revenue` (gross), `proceeds`
     # (after store commission) and `net_revenue` (after commission and taxes).
@@ -62,27 +64,33 @@ def fetch_credit_revenue(api_key, date_from, date_to, products_config, tz="UTC")
             if resp.status_code != 200:
                 print(f"adapty credit {chart_id}: HTTP {resp.status_code}")
                 continue
-            body = resp.json()
-            for item in body.get("data", {}).get(field, {}).get("data", []):
-                title = item.get("title", "")
+            rows = resp.json()["data"][field]["data"]
+            if not isinstance(rows, list):
+                raise ValueError("invalid chart data")
+            values = {}
+            for item in rows:
+                title = item["title"]
+                if not isinstance(title, str) or not title.strip():
+                    raise ValueError("invalid chart title")
                 cfg_id = name_to_id.get(title)
                 if cfg_id is None:
                     continue
-                products[cfg_id][key] = (
-                    float(item["value"]) if key == "revenue" else int(item["value"])
-                )
-        except Exception:
-            print(f"adapty credit {chart_id}: request failed")
-
-    total_revenue = sum(p["revenue"] for p in products.values())
-    total_count = sum(p["count"] for p in products.values())
+                if cfg_id in values or isinstance(item["value"], bool):
+                    raise ValueError("ambiguous chart row")
+                value = float(item["value"])
+                if not math.isfinite(value) or (key == "count" and not value.is_integer()):
+                    raise ValueError("invalid chart value")
+                values[cfg_id] = value if key == "revenue" else int(value)
+        except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError):
+            print(f"adapty credit {chart_id}: request or chart failed")
+            continue
+        # Adapty omits unsold packs. Only a fully parsed chart establishes zeros.
+        for cfg_id, product in products.items():
+            product[key] = values.get(cfg_id, 0)
+        totals[key] = sum(values.values())
 
     return {
-        "total_revenue": total_revenue,
-        "total_count": total_count,
+        "total_revenue": totals["revenue"],
+        "total_count": totals["count"],
         "products": products,
     }
-
-
-def _empty():
-    return {"total_revenue": 0.0, "total_count": 0, "products": {}}
