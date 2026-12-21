@@ -47,8 +47,10 @@ def serve(monkeypatch, pages, extras=None):
     calls = []
     queues = {KEYS[key]: list(pages.get(key, [page()])) for key in KEYS}
 
-    def get(url, *, auth, timeout, params=None):
+    def get(url, *, auth, timeout, params=None, headers=None):
         endpoint = url.removeprefix("https://api.stripe.com/v1/")
+        # Every call pins the API version; see test_every_request_pins_the_api_version.
+        assert (headers or {}).get("Stripe-Version") == stripe.STRIPE_VERSION
         calls.append((endpoint, auth[0], params))
         if endpoint == "balance_transactions":
             return Response(queues[auth[0]].pop(0))
@@ -395,3 +397,23 @@ def test_transport_failure_does_not_relay_exception_text(monkeypatch):
     result = stripe.fetch_stripe_daily(KEYS, TODAY, None)
     assert isinstance(result, Unavailable)
     assert "private data" not in result.reason
+
+
+def test_every_request_pins_the_api_version(monkeypatch):
+    """An account's own version setting must not change what we read.
+
+    The Charge object lost its `invoice` field in 2026-07-29.dahlia. On
+    2026-12-20 the marineradar account ran that version while lascade ran
+    2024-11-20.acacia, so unpinned requests made Stripe revenue unavailable.
+    """
+    seen = []
+
+    def fake_get(url, params=None, auth=None, timeout=None, headers=None):
+        seen.append((headers or {}).get("Stripe-Version"))
+        raise RuntimeError("stop after the request is built")
+
+    monkeypatch.setattr(stripe.requests, "get", fake_get)
+    with pytest.raises(RuntimeError):
+        stripe._get("key", "balance_transactions")
+    assert seen == [stripe.STRIPE_VERSION]
+    assert stripe.STRIPE_VERSION == "2024-11-20.acacia"

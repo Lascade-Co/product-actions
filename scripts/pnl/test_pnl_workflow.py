@@ -21,8 +21,9 @@ WORKFLOW = yaml.load(PATH.read_text(), Loader=yaml.BaseLoader)
 def test_email_is_opt_in_on_dispatch_only():
     # In addition to the daily sends, manual email tests remain explicit.
     inputs = WORKFLOW["on"]["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"dry_run", "email_only", "recovery", "report_date", "confirmed_missing"}
-    for flag in ("email_only", "recovery", "dry_run"):
+    assert set(inputs) == {"dry_run", "email_only", "recovery", "report_date",
+                           "confirmed_missing", "test_alert"}
+    for flag in ("email_only", "recovery", "dry_run", "test_alert"):
         assert inputs[flag]["type"] == "boolean"
         assert inputs[flag]["default"] == "false"
     jobs = WORKFLOW["jobs"]
@@ -616,3 +617,107 @@ def test_only_pretransport_failures_allow_retry(monkeypatch):
     previous = scanned(day, jobs)
     with pytest.raises(workflow.SettingsError, match="Reconcile telegram"):
         clock.pending(day, channel, env, now)
+
+
+# --- Failure alerting -------------------------------------------------------
+# An email that simply never arrives is the hardest failure to notice, and
+# every other daily report in this repo already alerts on Telegram.
+
+
+def test_a_failure_anywhere_reaches_the_notify_job():
+    notify = WORKFLOW["jobs"]["notify"]
+    assert set(notify["needs"]) == set(WORKFLOW["jobs"]) - {"notify"}
+    assert "always()" in notify["if"] and "failure()" in notify["if"]
+
+
+def test_the_alert_needs_no_package_install():
+    """A dependency install must not be able to stop a run reporting itself."""
+    steps = WORKFLOW["jobs"]["notify"]["steps"]
+    assert not any("pip install" in str(step.get("run", "")) for step in steps)
+
+
+def test_the_alert_test_fails_before_anything_in_its_own_job_can_send():
+    assert "test_alert" in WORKFLOW["on"]["workflow_dispatch"]["inputs"]
+    post = WORKFLOW["jobs"]["post"]["steps"]
+    fail_at = next(i for i, s in enumerate(post) if "alert test" in s.get("name", ""))
+    assert "inputs.test_alert" in post[fail_at]["if"]
+    # Within `post`, the email test is the one step that can reach a provider.
+    sending = [i for i, s in enumerate(post)
+               if "--email-only" in str(s.get("run", "")) or "--send" in str(s.get("run", ""))]
+    assert sending, "no sending step found in post; this test would be vacuous"
+    assert all(fail_at < i for i in sending)
+    # And the real sends live downstream, which cannot start unless post passed.
+    assert "post" in WORKFLOW["jobs"]["deliver"]["needs"]
+
+
+def _alert(env, post=None):
+    sent = []
+
+    def record(url, payload):
+        sent.append((url, payload))
+        return 200
+
+    code = clock.alert(env, post=post or record)
+    return code, sent
+
+
+def test_the_alert_names_the_day_the_stage_and_the_run():
+    code, sent = _alert({"TOKEN": "t", "CHAT": "c", "REPORT_DATE": "2026-12-21",
+                         "FAILED_STAGE": "post failure", "RUN_URL": "http://run/1"})
+    assert code == 0
+    url, payload = sent[0]
+    assert "bott" in url and payload["chat_id"] == "c"
+    for part in ("2026-12-21", "post failure", "http://run/1"):
+        assert part in payload["text"]
+
+
+def test_the_alert_never_claims_a_delivery_was_missed():
+    """Five starts are armed each morning and several are MEANT to exit."""
+    _, sent = _alert({"TOKEN": "t", "CHAT": "c", "REPORT_DATE": "2026-12-21"})
+    text = sent[0][1]["text"]
+    assert "not confirmed either way" in text
+    assert "failed to deliver" not in text
+
+
+def test_an_alert_test_is_labelled_as_one():
+    _, sent = _alert({"TOKEN": "t", "CHAT": "c", "TEST_ALERT": "true"})
+    assert "ALERT TEST" in sent[0][1]["text"]
+
+
+def test_a_preview_run_is_not_announced_as_a_production_failure():
+    _, sent = _alert({"TOKEN": "t", "CHAT": "c", "MODE": "preview"})
+    assert "preview run" in sent[0][1]["text"]
+
+
+def test_the_alert_still_speaks_when_no_date_was_resolved():
+    """A run can die before a report date exists; that still needs an alert."""
+    code, sent = _alert({"TOKEN": "t", "CHAT": "c"})
+    assert code == 0 and "unresolved date" in sent[0][1]["text"]
+
+
+def test_a_blank_credential_fails_the_job_rather_than_passing_quietly():
+    """GitHub supplies an empty string for a secret that does not exist."""
+    assert _alert({"TOKEN": "", "CHAT": "c"})[0] == 1
+    assert _alert({"TOKEN": "t", "CHAT": "  "})[0] == 1
+    assert _alert({})[0] == 1
+
+
+def test_a_refused_send_fails_the_job():
+    assert clock.alert({"TOKEN": "t", "CHAT": "c"}, post=lambda url, payload: 403) == 1
+
+
+def test_a_transport_error_fails_the_job():
+    def boom(url, payload):
+        raise OSError("network")
+
+    assert clock.alert({"TOKEN": "t", "CHAT": "c"}, post=boom) == 1
+
+
+def test_the_cli_propagates_the_alert_exit_code(monkeypatch):
+    """alert() returning 1 must become a failing process, not a silent pass."""
+    import subprocess, sys as _sys
+    script = Path(__file__).resolve().parents[1] / "common/pnl_editions.py"
+    done = subprocess.run([_sys.executable, str(script), "notify"],
+                          capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin", "TOKEN": "", "CHAT": ""})
+    assert done.returncode == 1

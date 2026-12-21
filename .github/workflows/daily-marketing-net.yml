@@ -23,6 +23,10 @@ on:
         description: Local delivery morning YYYY-MM-DD (defaults to the latest 06:00)
         type: string
         default: ''
+      test_alert:
+        description: Fail this test run on purpose to exercise the Telegram alert
+        type: boolean
+        default: false
   schedule:
     # Arm two starts the previous day before even a 14h56 delay can
     # miss the morning. The first waits up to 340m before the two gates.
@@ -210,6 +214,13 @@ jobs:
     steps:
       - name: Seal job output
         uses: Lascade-Co/actions/actions/seal@seal-v1
+
+      # Proves the alert still works. Before any send, so it cannot post or mail.
+      - name: Fail on purpose (alert test)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_alert }}
+        run: |
+          echo test-alert
+          exit 1
 
       - name: Check out scripts
         uses: actions/checkout@v7
@@ -415,6 +426,42 @@ jobs:
       - name: ${{ steps.pending.outputs.stopped_step || 'No stop marker' }}
         if: failure() && steps.transport.outcome == 'failure' && steps.transport.outputs.no_transport == 'true'
         run: echo "Stopped before contacting provider"
+      - if: always()
+        uses: Lascade-Co/actions/actions/seal-upload@seal-v1
+
+  notify:
+    # Every upstream job, so a failure anywhere still speaks. An email that
+    # simply never arrives is the hardest failure to notice.
+    needs: [arm, elect, bridge, gate, gate2, post, deliver, done]
+    if: ${{ always() && failure() }}
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+    steps:
+      - name: Seal job output
+        uses: Lascade-Co/actions/actions/seal@seal-v1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts/common
+          sparse-checkout-cone-mode: false
+      # No package install: the alert uses only the standard library, so one
+      # more dependency cannot stop the run from reporting its own failure.
+      - name: Alert on Telegram
+        env:
+          PYTHONPATH: scripts/common
+          TOKEN: ${{ secrets.INSTALLPAID_TELEGRAM_TOKEN }}
+          CHAT: ${{ secrets.INSTALLPAID_TELEGRAM_CHAT }}
+          REPORT_DATE: ${{ needs.arm.outputs.report_date }}
+          MODE: ${{ needs.arm.outputs.mode }}
+          TEST_ALERT: ${{ github.event_name == 'workflow_dispatch' && inputs.test_alert }}
+          FAILED_STAGE: >-
+            arm ${{ needs.arm.result }}, elect ${{ needs.elect.result }},
+            bridge ${{ needs.bridge.result }}, gate ${{ needs.gate.result }},
+            gate2 ${{ needs.gate2.result }}, post ${{ needs.post.result }},
+            deliver ${{ needs.deliver.result }}, done ${{ needs.done.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 scripts/common/pnl_editions.py notify
       - if: always()
         uses: Lascade-Co/actions/actions/seal-upload@seal-v1
 
