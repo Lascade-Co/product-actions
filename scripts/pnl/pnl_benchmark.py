@@ -240,7 +240,7 @@ def benchmark_report(benchmark: dict, today: date, *, cutoffs: dict[str, date] |
     return {
         "revenue": {label: Amount(value) for label, value in revenue.items()},
         "spend": {label: Amount(value) for label, value in spend.items()},
-        "through": max(ends.values()),
+        "through": max(ends.values(), default=through),
     }
 
 
@@ -248,6 +248,8 @@ def displayed_net(report: dict, included=frozenset(SOURCES)):
     """Net using the same round-each-line-once arithmetic as both renderers."""
     net = Decimal("0")
     for section, labels, sign in (("revenue", REVENUE_SOURCES, 1), ("spend", SPEND_SOURCES, -1)):
+        if included.isdisjoint(labels):
+            return Unavailable(f"comparison requires at least one {section} source")
         for label in labels:
             if label not in included:
                 continue
@@ -259,8 +261,16 @@ def displayed_net(report: dict, included=frozenset(SOURCES)):
 
 
 def comparison(report: dict, benchmark: dict, today: date) -> dict:
-    reference = benchmark_report(benchmark, today, cutoffs=report.get("cutoffs"))
-    included = included_sources(benchmark)
+    eligible = included_sources(benchmark)
+    dropped = {
+        label for section in ("revenue", "spend")
+        for label, value in report[section].items()
+        if label in eligible and isinstance(value, Unavailable)
+    }
+    included = eligible - dropped
+    # Dropped sources must not extend the date in the comparison label either.
+    scoped = {**benchmark, "exclusions": set(SOURCES) - included}
+    reference = benchmark_report(scoped, today, cutoffs=report.get("cutoffs"))
     current_net = displayed_net(report, included)
     reference_net = displayed_net(reference, included)
     label = f"vs {benchmark['month']:%b} 1–{reference['through']}"
@@ -270,6 +280,7 @@ def comparison(report: dict, benchmark: dict, today: date) -> dict:
     )
     return {
         "label": label,
+        "dropped": sorted(dropped),
         "current_net": current_net,
         "reference_net": reference_net,
         "value": delta,

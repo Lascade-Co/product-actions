@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from pnl_benchmark import (
     BenchmarkError,
+    SOURCES,
     benchmark_report,
     comparison,
     decode_benchmark,
@@ -199,6 +200,7 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(result["reference_net"], Amount(Decimal("250")))
         self.assertEqual(result["value"], Amount(Decimal("20")))
         self.assertEqual(result["label"], "vs Mar 1–10")
+        self.assertEqual(result["dropped"], [])
 
     def test_exclusions_affect_both_sides_but_leave_the_headline_whole(self):
         today = date(2026, 12, 10)
@@ -225,13 +227,41 @@ class ComparisonTest(unittest.TestCase):
         self.assertEqual(result["current_net"], Amount(Decimal("220")))
         self.assertEqual(result["reference_net"], Amount(Decimal("207")))
         self.assertEqual(result["value"], Amount(Decimal("13")))
+        self.assertEqual(result["dropped"], [])
 
-    def test_incomplete_current_report_refuses_comparison(self):
-        self.report["spend"]["Meta Ads"] = Unavailable("expired")
-        result = comparison(self.report, self.benchmark, date(2026, 8, 10))
-        self.assertEqual(result["current_net"], Unavailable("comparison requires Meta Ads"))
-        self.assertEqual(result["reference_net"], Amount(Decimal("250")))
-        self.assertIsInstance(result["value"], Unavailable)
+    def test_unavailable_apple_spend_is_removed_from_both_periods(self):
+        today = date(2026, 8, 10)
+        self.report["spend"]["Apple Search Ads"] = Unavailable("incomplete daily spend")
+        without_apple = set(SOURCES) - {"Apple Search Ads"}
+        self.report["cutoffs"] = dict.fromkeys(without_apple, today.replace(day=9))
+        march = benchmark_report(self.benchmark, today, cutoffs=self.report["cutoffs"])
+        current = displayed_net(self.report, without_apple)
+        reference = displayed_net(march, without_apple)
+
+        result = comparison(self.report, self.benchmark, today)
+        self.assertEqual(result["value"], Amount(current.usd - reference.usd))
+        self.assertEqual(result["current_net"], current)
+        self.assertEqual(result["reference_net"], reference)
+        self.assertEqual(result["dropped"], ["Apple Search Ads"])
+        self.assertEqual(result["label"], "vs Mar 1–9")
+
+    def test_unavailable_apple_spend_and_already_excluded_stripe(self):
+        benchmark = decode_benchmark(encoded(payload(exclusions=["Web (Stripe)"])))
+        self.report["revenue"]["Web (Stripe)"] = Unavailable("invoice association unavailable")
+        self.report["spend"]["Apple Search Ads"] = Unavailable("incomplete daily spend")
+        result = comparison(self.report, benchmark, date(2026, 8, 10))
+        self.assertEqual(result["current_net"], Amount(Decimal("240")))
+        self.assertEqual(result["reference_net"], Amount(Decimal("235")))
+        self.assertEqual(result["value"], Amount(Decimal("5")))
+        self.assertEqual(result["dropped"], ["Apple Search Ads"])
+
+    def test_comparison_requires_at_least_one_revenue_and_one_spend_source(self):
+        for section in ("revenue", "spend"):
+            with self.subTest(section=section):
+                report = self.report.copy()
+                report[section] = dict.fromkeys(report[section], Unavailable("TimeoutError"))
+                result = comparison(report, self.benchmark, date(2026, 8, 10))
+                self.assertIsInstance(result["value"], Unavailable)
 
 
 if __name__ == "__main__":

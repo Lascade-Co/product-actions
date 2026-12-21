@@ -192,15 +192,42 @@ class BuildReportTest(unittest.TestCase):
     def test_adds_same_day_march_comparison(self):
         report = build_report(load_config(ENV), date(2026, 8, 10), self.sources())
         self.assertEqual(report["comparison"]["label"], "vs Mar 1–10")
-        self.assertIsInstance(report["comparison"]["value"], Amount)
+        self.assertEqual(report["comparison"]["value"], Amount(Decimal("12585")))
+        self.assertNotIn("Comparison excludes", render(report))
 
-    def test_source_failure_makes_comparison_unavailable(self):
+    def test_source_failure_excludes_only_that_source_from_comparison(self):
         report = build_report(
             load_config(ENV),
             date(2026, 8, 10),
             self.sources(meta=lambda: Unavailable("expired")),
         )
-        self.assertIsInstance(report["comparison"]["value"], Unavailable)
+        self.assertEqual(report["comparison"]["value"], Amount(Decimal("15570")))
+        self.assertIn("Comparison excludes Meta Ads from both periods.", render(report))
+
+    def test_card_and_text_disclose_missing_apple_and_excluded_stripe_once(self):
+        config = load_config(dict(ENV, MARKETING_NET_BENCHMARK_V2_B64=benchmark_b64("Web (Stripe)")))
+        report = build_report(config, date(2026, 12, 20), self.sources(
+            apple=lambda: Unavailable("Apple Search Ads: missing daily metrics or inconsistent spend"),
+            stripe=lambda: Unavailable("Stripe lascade: invoice association unavailable"),
+        ))
+        text = render(report)
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True,
+                          side_effect=ImageDraw.ImageDraw.text) as draw:
+            marketing_net.render_png(report)
+        lines = [call.args[2] for call in draw.call_args_list]
+        note = "Comparison excludes Apple Search Ads, Web (Stripe) from both periods."
+        self.assertEqual(text.count("Comparison excludes"), 1)
+        self.assertIn(note, text)
+        self.assertEqual([line for line in lines if line.startswith("Comparison excludes")], [note])
+        # Both periods use the remaining five sources: 12,955 - 20 * (30 - 6).
+        self.assertIn("vs Mar 1–20 · +$12,475", text)
+        self.assertEqual(lines[lines.index("vs Mar 1–20") + 1], "+$12,475")
+        for label, reason in (("Apple Search Ads", "incomplete daily spend"),
+                              ("Web (Stripe)", "invoice association unavailable")):
+            self.assertIn(f"{label} · unavailable", text)
+            self.assertEqual(lines[lines.index(label) + 1], "unavailable")
+            self.assertIn(f"⚠️ {label}: {reason}", text)
+            self.assertIn(f"! {label}: {reason}", lines)
 
 
 class FixedDateReportTest(unittest.TestCase):
@@ -395,9 +422,10 @@ class FixedDateReportTest(unittest.TestCase):
         spend.assert_not_called()
         subject, html, text = pnl_email.render(report, charts, report_day)
         self.assertIn("Partial net", subject)
-        self.assertIn("March comparison unavailable", subject)
+        self.assertIn("$868 below March", subject)
         for body in (html, text, render(report)):
             self.assertIn("Influencer spend is missing for Dec 1–31.", body)
+            self.assertIn("Comparison excludes Influencer from both periods.", body)
 
     def test_recovering_december_in_january_uses_run_fx_and_refuses_current_month_spend(self):
         report_day = date(2026, 12, 29)
@@ -417,7 +445,7 @@ class FixedDateReportTest(unittest.TestCase):
         self.assertEqual(report["month_label"], "Dec 1–29")
         self.assertEqual(report["warnings"], ["Influencer: outside PNL’s current month"])
         self.assertEqual(charts["warning"], "Influencer: outside PNL’s current month")
-        self.assertIsInstance(report["comparison"]["value"], Unavailable)
+        self.assertEqual(report["comparison"]["value"], Amount(Decimal("-812")))
 
 
 class PublicDiagnosticsTest(unittest.TestCase):

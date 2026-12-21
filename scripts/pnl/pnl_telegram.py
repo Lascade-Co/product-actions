@@ -58,7 +58,8 @@ def report_notes(report: dict) -> list[str]:
     notes = []
     if report["spend"].get("Influencer") == Unavailable("outside PNL’s current month"):
         notes.append(f"Influencer spend is missing for {report['month_label']}.")
-    excluded = report.get("benchmark_exclusions")
+    dropped = report.get("comparison", {}).get("dropped", ())
+    excluded = sorted(set(report.get("benchmark_exclusions", ())).union(dropped))
     if excluded:
         notes.append(f"Comparison excludes {', '.join(excluded)} from both periods.")
     if "apple_scope_adjustment" in report:

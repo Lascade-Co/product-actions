@@ -48,8 +48,8 @@ def daily_report(today, missing, exclusions):
 # Excluding both compares 21 with 20, even if Stripe is unavailable.
 @pytest.mark.parametrize("missing, exclusions, net, delta, summary, subject_line", [
     (None, (), 33, 5, "$33, $5 above March", "Marketing net · Tue 4 Aug · $33 · $5 above March"),
-    ("Meta Ads", (), 41, None, "Partial net $41, March comparison unavailable",
-     "Marketing net · Tue 4 Aug · Partial net $41 · March comparison unavailable"),
+    ("Meta Ads", (), 41, 5, "Partial net $41, $5 above March",
+     "Marketing net · Tue 4 Aug · Partial net $41 · $5 above March"),
     ("revenue", (), None, None, "Net unavailable", "Marketing net · Tue 4 Aug · Net unavailable"),
     ("spend", (), None, None, "Net unavailable", "Marketing net · Tue 4 Aug · Net unavailable"),
     ("all", (), None, None, "Net unavailable", "Marketing net · Tue 4 Aug · Net unavailable"),
@@ -64,8 +64,8 @@ def daily_report(today, missing, exclusions):
     ("Web (Stripe)", ("Web (Stripe)", "Apple Search Ads"), 6, 1,
      "Partial net $6 · Comparable net $21, $1 above March",
      "Marketing net · Tue 4 Aug · Partial net $6 is below March · Comparable net $21 is $1 above March"),
-    ("Meta Ads", ("Web (Stripe)",), 41, None, "Partial net $41, March comparison unavailable",
-     "Marketing net · Tue 4 Aug · Partial net $41 · March comparison unavailable"),
+    ("Meta Ads", ("Web (Stripe)",), 41, -2, "Partial net $41 · Comparable net $14, $2 below March",
+     "Marketing net · Tue 4 Aug · Partial net $41 is above March · Comparable net $14 is $2 below March"),
 ])
 def test_headline_and_comparison_across_renderers(missing, exclusions, net, delta, summary, subject_line):
     today = date(2026, 8, 4)
@@ -100,6 +100,24 @@ def test_headline_and_comparison_across_renderers(missing, exclusions, net, delt
     else:
         light, dark = (E.GREEN, "badge-positive-dm") if delta > 0 else (E.RED, "badge-critical-dm")
         assert f'color:{light};" class="stat-value {dark}">{change}</p>' in html
+
+
+def test_card_shows_the_full_exclusion_list_when_all_spend_is_missing():
+    report, _ = daily_report(date(2026, 8, 4), "spend", ())
+    with patch.object(ImageDraw.ImageDraw, "text", autospec=True,
+                      side_effect=ImageDraw.ImageDraw.text) as draw:
+        pnl_image.render_png(report)
+    lines = []
+    for call in draw.call_args_list:
+        text = call.args[2]
+        if text.startswith("Comparison excludes") or lines:
+            lines.append(text)
+            assert call.args[1][0] + call.kwargs["font"].getlength(text) <= pnl_image.WIDTH
+            if text.endswith("from both periods."):
+                break
+    assert " ".join(lines) == (
+        "Comparison excludes Apple Search Ads, Google Ads, Influencer, Meta Ads from both periods."
+    )
 
 
 def test_january_first_card_and_text_label_partial_december_net():
