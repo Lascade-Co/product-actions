@@ -1,10 +1,11 @@
 name: Daily Travel Animator Web Revenue Digest
 
 on:
-  # Enable only after verifying the historical test in Cherian's inbox.
-  # schedule:
-  #   - cron: '45 3,6,9 * * *'
-  #   - cron: '11 13,16,19 * * *'
+  # Enabled 2026-12-22 after the IST 23 Dec test send was confirmed in Cherian's inbox
+  # and reconciled against the dedicated travelanimator Stripe account.
+  schedule:
+    - cron: '45 3,6,9 * * *'
+    - cron: '11 13,16,19 * * *'
   workflow_dispatch:
     inputs:
       edition:
