@@ -25,6 +25,7 @@ import audience
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "data" / "email_config.json"
 SEND_URL = "https://api.resend.com/emails"
 TA_RECIPIENT = "cherian@lascade.com"
+TA_TITLE = "Travel Animator web revenue"
 
 
 class DeliveryError(Exception):
@@ -114,6 +115,19 @@ def freeze_envelope(path, key, payload):
     return str(path)
 
 
+def _has_ta_content(subject, html):
+    # Also recognize a copied preview when its filename or envelope key has changed.
+    return (subject.removeprefix("[TEST] ").startswith(TA_TITLE)
+            or f"<title>{TA_TITLE}</title>" in html)
+
+
+def _check_ta_recipients(recipients, *, fields=(), headers=()):
+    if (recipients != [TA_RECIPIENT]
+            or any(name.lower() in ("cc", "bcc") for name in fields)
+            or any(name.lower() in ("to", "cc", "bcc") for name in headers)):
+        raise DeliveryError("Travel Animator revenue recipient not allowed")
+
+
 def _read_envelope(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -123,6 +137,10 @@ def _read_envelope(path):
         parsed = json.loads(envelope["body"])
         if not isinstance(parsed, dict) or "scheduled_at" in parsed:
             raise DeliveryError("Invalid frozen envelope")
+        if (envelope["key"].startswith("ta_web_revenue/")
+                or Path(path).name.startswith("frozen-ta_web_revenue-")
+                or _has_ta_content(parsed.get("subject") or "", parsed.get("html") or "")):
+            _check_ta_recipients(parsed.get("to"), fields=parsed, headers=parsed.get("headers", {}))
         return envelope
     except DeliveryError:
         raise
@@ -198,8 +216,8 @@ def send_digest(digest, edition, subject, html, test_to="", config=None, report_
         recipients = audience.recipients(digest, edition, report_date, digest_config["recipients"][edition])
     if not recipients:
         raise DeliveryError("No recipients configured")
-    if digest == "ta_web_revenue" and recipients != [TA_RECIPIENT]:
-        raise DeliveryError("Travel Animator revenue recipient not allowed")
+    if digest == "ta_web_revenue":
+        _check_ta_recipients(recipients)
     api_key = os.environ.get("RESEND_API_KEY", "")
     mail_from = os.environ.get("MAIL_FROM", "")
     if not api_key or not mail_from:
@@ -241,8 +259,16 @@ def main(argv=None):
         if inputs.get("test") != "true" or "to" in inputs:
             raise DeliveryError("Invalid Travel Animator test dispatch")
         args.to = TA_RECIPIENT
-    subject = Path(args.subject_file).read_text(encoding="utf-8")
-    html = Path(args.html_file).read_text(encoding="utf-8")
+    stem = f"{args.digest}-{args.edition}"
+    subject_path, html_path = Path(args.subject_file), Path(args.html_file)
+    if (subject_path.name != f"{stem}.subject.txt" or html_path.name != f"{stem}.html"
+            or subject_path.is_symlink() or html_path.is_symlink()
+            or subject_path.parent.resolve() != html_path.parent.resolve()):
+        raise DeliveryError("Preview files do not match the requested digest and edition")
+    subject = subject_path.read_text(encoding="utf-8")
+    html = html_path.read_text(encoding="utf-8")
+    if args.digest != "ta_web_revenue" and _has_ta_content(subject, html):
+        raise DeliveryError("Travel Animator preview requires its own digest")
     send_digest(args.digest, args.edition, subject, html,
                 test_to=args.to, report_date=args.report_date)
 

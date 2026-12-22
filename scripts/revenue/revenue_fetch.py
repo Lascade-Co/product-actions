@@ -62,8 +62,16 @@ def _fetch(endpoint, api_key, since_unix, until_unix, strict):
                 continue
             if not since_unix <= row["created"] < until_unix:
                 continue
+            amount = row["amount"]
+            if strict and endpoint == "charges":
+                # A succeeded authorization can still be uncaptured or partially captured.
+                amount = row.get("amount_captured")
+                if type(amount) is not int:
+                    return None
+                if amount <= 0:
+                    continue
             item = {
-                "amount_cents": row["amount"],
+                "amount_cents": amount,
                 "currency": row.get("currency", "usd"),
                 "created": row["created"],
             }

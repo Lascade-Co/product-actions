@@ -9,7 +9,8 @@ import requests
 from revenue_fetch import fetch_charges, fetch_refunds
 from revenue_model import build_model
 
-ROW = {"id": "fixture", "created": 150, "amount": 1999, "status": "succeeded", "currency": "usd"}
+ROW = {"id": "fixture", "created": 150, "amount": 1999, "amount_captured": 1999,
+       "status": "succeeded", "currency": "usd"}
 END = datetime(2026, 12, 23, 5)
 START = datetime(2026, 12, 22, 5)
 
@@ -46,6 +47,13 @@ def test_non_usd_is_fatal_for_travelanimator_only(fetch):
         with pytest.raises(ValueError, match="USD"):
             fetch("key", 100, 200, strict=True)
         assert fetch("key", 100, 200)[0]["currency"] == "jpy"
+
+
+def test_missing_capture_amount_cannot_fall_back_to_authorization():
+    row = ROW.copy()
+    del row["amount_captured"]
+    with patch("requests.get", return_value=page(data=[ROW, row], has_more=False)):
+        assert fetch_charges("key", 100, 200, strict=True) is None
 
 
 def test_completed_refund_policy_is_travelanimator_only():

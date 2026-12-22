@@ -16,6 +16,7 @@ TA = "ta_web_revenue"
 CREATED = int(datetime.fromisoformat("2026-12-22T05:06:00+00:00").timestamp())
 SALE = {"id": "ch_fixture", "created": CREATED, "currency": "usd", "amount": 1999,
         "status": "succeeded", "metadata": {"placement": "Web & app"}}
+TA_SALE = dict(SALE, amount_captured=1999)
 REFUNDS = [dict(SALE, id="re_complete", amount=125),
            dict(SALE, id="re_failed", amount=325, status="failed")]
 
@@ -67,7 +68,7 @@ def test_marine_bytes(edition, day, subject_hash, html_hash):
     ("pt", "2026-12-22", "2026-12-21T13:00:00Z", "2026-12-22T13:00:00Z"),
 ])
 def test_creator_window_and_dedicated_account(edition, day, start, end, capsys):
-    subject, html, get = preview(TA, edition, day, [page([SALE]), page(REFUNDS)] * 2)
+    subject, html, get = preview(TA, edition, day, [page([TA_SALE]), page(REFUNDS)] * 2)
     assert get.call_count == 4
     assert all(call.kwargs["auth"] == ("ta-fixture", "") for call in get.call_args_list)
     for call in get.call_args_list[:2]:
@@ -85,6 +86,18 @@ def test_creator_window_and_dedicated_account(edition, day, start, end, capsys):
     assert "$19.99" not in logs and "ta-fixture" not in logs
 
 
+def test_only_travel_animator_counts_captured_amounts():
+    charges = [dict(SALE, id="ch_authorized", amount_captured=0),
+               dict(SALE, id="ch_partial", amount_captured=725)]
+    responses = [page(charges), page([])] * 2
+    subject, html, _ = preview(TA, "ist", "2026-12-23", responses)
+    assert subject.endswith(b"$7.25 (1 purchase)")
+    assert b"$7.25 month to date" in html and b"$19.99" not in html
+    subject, html, _ = preview("revenue", "ist", "2026-12-23", responses)
+    assert subject.endswith(b"$39.98 (2 purchases)")
+    assert b"$39.98 month to date" in html
+
+
 def test_zero_sales_and_outage_are_distinct():
     zero, empty, _ = preview(TA, "ist", "2026-12-23", [page([])] * 4)
     assert zero.endswith(b"$0.00 (0 purchases)") and b"unavailable" not in empty
@@ -96,7 +109,8 @@ def test_zero_sales_and_outage_are_distinct():
 @pytest.mark.parametrize("index", range(4), ids=["daily-sales", "daily-refunds", "mtd-sales", "mtd-refunds"])
 @pytest.mark.parametrize("partial", [False, True], ids=["first-page", "second-page"])
 def test_independent_stripe_failures(index, partial):
-    rows = [[SALE], REFUNDS, [SALE, dict(SALE, amount=1000)], REFUNDS + [dict(REFUNDS[0], amount=100)]]
+    rows = [[TA_SALE], REFUNDS, [TA_SALE, dict(SALE, amount=1000, amount_captured=1000)],
+            REFUNDS + [dict(REFUNDS[0], amount=100)]]
     responses = [page(items) for items in rows]
     failure = [Mock(status_code=503)]
     if partial:

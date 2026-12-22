@@ -84,15 +84,14 @@ class DeliveryTests(unittest.TestCase):
 
     def test_ta_delivery_cli_uses_fixed_recipient_for_test_dispatch(self):
         argv = ["--digest", "ta_web_revenue", "--edition", "ist", "--report-date", "2026-12-23",
-                "--subject-file", "subject.txt", "--html-file", "body.html"]
+                "--subject-file", "out/ta_web_revenue-ist.subject.txt", "--html-file", "out/ta_web_revenue-ist.html"]
         inputs = {"edition": "ist", "report_date": "2026-12-23", "test": "true",
                   "recovery": "false", "dry_run": "false"}
         with tempfile.TemporaryDirectory() as directory, _chdir(directory), \
              patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key", "MAIL_FROM": "from@example.com",
                                      "GITHUB_RUN_ID": "42", "GITHUB_EVENT_PATH": "event.json"}), \
              patch.object(delivery, "send_frozen") as send:
-            Path("subject.txt").write_text("subject")
-            Path("body.html").write_text("<p>body</p>")
+            delivery.write_preview("ta_web_revenue", "ist", "subject", "<p>body</p>")
             envelope = Path("out/frozen-ta_web_revenue-ist.json")
             for flags, event_inputs in (
                 (["--to", "other@example.test"], inputs),
@@ -117,6 +116,65 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(payload["to"], ["cherian@lascade.com"])
             self.assertEqual(payload["subject"], "[TEST] subject")
             self.assertEqual(payload["from"], "Travel Animator <from@example.com>")
+
+    def test_cli_rejects_cross_digest_and_cross_edition_previews(self):
+        with tempfile.TemporaryDirectory() as directory, _chdir(directory), \
+             patch.object(delivery, "send_digest") as send:
+            ta_html, ta_subject = delivery.write_preview(
+                "ta_web_revenue", "ist", "Travel Animator web revenue · Wed, Dec 23 — $10",
+                "<title>Travel Animator web revenue</title>")
+            html, subject = delivery.write_preview("revenue", "ist", "MarineRadar", "body")
+            pt_html, pt_subject = delivery.write_preview("revenue", "pt", "MarineRadar", "body")
+            argv = ["--digest", "revenue", "--edition", "ist", "--to", "other@example.test"]
+
+            def deliver(s, h):
+                delivery.main(argv + ["--subject-file", str(s), "--html-file", str(h)])
+
+            for s, h in ((ta_subject, ta_html), (ta_subject, html), (subject, ta_html),
+                         (pt_subject, pt_html), (subject, pt_html), (pt_subject, html)):
+                with self.subTest(subject=s, html=h), self.assertRaises(delivery.DeliveryError):
+                    deliver(s, h)
+            html.unlink()
+            html.symlink_to(ta_html.name)
+            with self.assertRaises(delivery.DeliveryError):
+                deliver(subject, html)
+            html.unlink()
+            html.write_bytes(ta_html.read_bytes())
+            with self.assertRaises(delivery.DeliveryError):
+                deliver(subject, html)
+            html.write_text("body")
+            subject.write_bytes(ta_subject.read_bytes())
+            with self.assertRaises(delivery.DeliveryError):
+                deliver(subject, html)
+            send.assert_not_called()
+            subject.write_text("MarineRadar")
+            deliver(subject, html)
+            send.assert_called_once_with("revenue", "ist", "MarineRadar", "body",
+                                         test_to="other@example.test", report_date="")
+
+    def test_frozen_ta_envelope_rechecks_recipients_before_transport(self):
+        session = MagicMock()
+        session.post.return_value.status_code = 200
+        allowed = {"to": ["cherian@lascade.com"], "subject": "subject", "html": "body"}
+        other = "other@example.test"
+        for key in ("ta_web_revenue/pt/2026-12-22", "ta_web_revenue/ist/test/42"):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "envelope.json"
+                delivery.freeze_envelope(path, key, allowed)
+                original = path.read_text()
+                for override in ({"to": [other]}, {"to": [*allowed["to"], other]},
+                                 {"cc": [other]}, {"bcc": [other]}, {"headers": {"Bcc": other}}):
+                    modified = json.loads(original)
+                    modified["body"] = json.dumps({**allowed, **override})
+                    path.write_text(json.dumps(modified))
+                    with self.subTest(override=override), self.assertRaises(delivery.DeliveryError):
+                        delivery.send_frozen(path, "re_key", session=session)
+                session.post.assert_not_called()
+                path.write_text(original)
+                delivery.send_frozen(path, "re_key", session=session)
+                session.post.assert_called_once()
+                self.assertEqual(session.post.call_args.kwargs["data"], json.loads(original)["body"])
+                session.reset_mock()
 
     def test_transport_encodes_subject_and_test_recipient_without_logging_content(self):
         delivery = self._module()
