@@ -72,6 +72,52 @@ class DeliveryTests(unittest.TestCase):
                 self._assert_digest_envelope("revenue", edition, audience.START.isoformat(), ["test@example.com"],
                                              f"revenue/{edition}/test/42", test_to="test@example.com")
 
+    def test_ta_rejects_additional_production_recipients(self):
+        config = delivery.load_config()
+        config["digests"]["ta_web_revenue"]["recipients"]["pt"].append("other@example.test")
+        with patch.object(delivery, "freeze_envelope") as freeze, patch.object(delivery, "send_frozen") as send:
+            with self.assertRaisesRegex(delivery.DeliveryError, "recipient not allowed"):
+                delivery.send_digest("ta_web_revenue", "pt", "subject", "body",
+                                     config=config, report_date="2027-01-05")
+            freeze.assert_not_called()
+            send.assert_not_called()
+
+    def test_ta_delivery_cli_uses_fixed_recipient_for_test_dispatch(self):
+        argv = ["--digest", "ta_web_revenue", "--edition", "ist", "--report-date", "2026-12-23",
+                "--subject-file", "subject.txt", "--html-file", "body.html"]
+        inputs = {"edition": "ist", "report_date": "2026-12-23", "test": "true",
+                  "recovery": "false", "dry_run": "false"}
+        with tempfile.TemporaryDirectory() as directory, _chdir(directory), \
+             patch.dict(os.environ, {"RESEND_API_KEY": "re_test_key", "MAIL_FROM": "from@example.com",
+                                     "GITHUB_RUN_ID": "42", "GITHUB_EVENT_PATH": "event.json"}), \
+             patch.object(delivery, "send_frozen") as send:
+            Path("subject.txt").write_text("subject")
+            Path("body.html").write_text("<p>body</p>")
+            envelope = Path("out/frozen-ta_web_revenue-ist.json")
+            for flags, event_inputs in (
+                (["--to", "other@example.test"], inputs),
+                (["--to", "cherian@lascade.com,other@example.test"], inputs),
+                (["--ta-test", "--to", "other@example.test"], inputs),
+                (["--ta-test"], {**inputs, "to": "other@example.test"}),
+                (["--ta-test"], {**inputs, "test": "false"}),
+            ):
+                with self.subTest(flags=flags, inputs=event_inputs):
+                    Path("event.json").write_text(json.dumps({"inputs": event_inputs}))
+                    with self.assertRaises(delivery.DeliveryError):
+                        delivery.main(argv + flags)
+                    self.assertFalse(envelope.exists())
+                    send.assert_not_called()
+
+            Path("event.json").write_text(json.dumps({"inputs": inputs}))
+            delivery.main(argv + ["--ta-test"])
+            send.assert_called_once_with(str(envelope), "re_test_key")
+            frozen = json.loads(envelope.read_text())
+            self.assertEqual(frozen["key"], "ta_web_revenue/ist/test/42")
+            payload = json.loads(frozen["body"])
+            self.assertEqual(payload["to"], ["cherian@lascade.com"])
+            self.assertEqual(payload["subject"], "[TEST] subject")
+            self.assertEqual(payload["from"], "Travel Animator <from@example.com>")
+
     def test_transport_encodes_subject_and_test_recipient_without_logging_content(self):
         delivery = self._module()
         config = {"digests": {"revenue": {"sender": "MarineRadar", "recipients": {

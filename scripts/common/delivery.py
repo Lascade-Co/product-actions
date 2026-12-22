@@ -24,6 +24,7 @@ import audience
 
 CONFIG_PATH = Path(__file__).resolve().parents[2] / "data" / "email_config.json"
 SEND_URL = "https://api.resend.com/emails"
+TA_RECIPIENT = "cherian@lascade.com"
 
 
 class DeliveryError(Exception):
@@ -197,6 +198,8 @@ def send_digest(digest, edition, subject, html, test_to="", config=None, report_
         recipients = audience.recipients(digest, edition, report_date, digest_config["recipients"][edition])
     if not recipients:
         raise DeliveryError("No recipients configured")
+    if digest == "ta_web_revenue" and recipients != [TA_RECIPIENT]:
+        raise DeliveryError("Travel Animator revenue recipient not allowed")
     api_key = os.environ.get("RESEND_API_KEY", "")
     mail_from = os.environ.get("MAIL_FROM", "")
     if not api_key or not mail_from:
@@ -228,7 +231,16 @@ def main(argv=None):
     parser.add_argument("--html-file", required=True)
     parser.add_argument("--report-date", default="")
     parser.add_argument("--to", default="", help="Send a [TEST] message to these recipients")
+    parser.add_argument("--ta-test", action="store_true", help="Use the fixed Travel Animator test recipient")
     args = parser.parse_args(argv)
+    if args.ta_test:
+        if args.digest != "ta_web_revenue" or args.to:
+            raise DeliveryError("Invalid Travel Animator test options")
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+            inputs = json.load(event).get("inputs") or {}
+        if inputs.get("test") != "true" or "to" in inputs:
+            raise DeliveryError("Invalid Travel Animator test dispatch")
+        args.to = TA_RECIPIENT
     subject = Path(args.subject_file).read_text(encoding="utf-8")
     html = Path(args.html_file).read_text(encoding="utf-8")
     send_digest(args.digest, args.edition, subject, html,

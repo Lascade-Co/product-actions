@@ -9,24 +9,31 @@ def format_money(amount):
     return f"{amount:,.2f}"
 
 
-def _sum_cents(items):
-    return sum(c["amount_cents"] for c in items)
+def _metrics(items, *, succeeded_only=False):
+    if items is None:
+        return None, None
+    if succeeded_only:
+        items = [item for item in items if item["status"] == "succeeded"]
+    return sum(item["amount_cents"] for item in items) / 100, len(items)
 
 
-def build_model(today_charges, today_refunds, month_charges, month_refunds, now_dt, cutoff_dt, display_tz=None):
+def build_model(today_charges, today_refunds, month_charges, month_refunds, now_dt, cutoff_dt,
+                display_tz=None, *, travelanimator=False):
     """Build the template model dict from raw charge/refund lists.
 
-    All monetary values are in dollars (float). Counts are ints.
+    Amounts are dollars. A failed read leaves its amounts and counts unavailable.
+    MarineRadar counts every refund status as before.
     """
-    today_total = _sum_cents(today_charges) / 100
-    today_refund_total = _sum_cents(today_refunds) / 100
-
-    month_total = _sum_cents(month_charges) / 100
-    month_refund_total = _sum_cents(month_refunds) / 100
+    today_total, today_count = _metrics(today_charges)
+    today_refund_total, today_refund_count = _metrics(today_refunds, succeeded_only=travelanimator)
+    month_total, month_count = _metrics(month_charges)
+    month_refund_total, month_refund_count = _metrics(month_refunds, succeeded_only=travelanimator)
+    month_net = (month_total - month_refund_total
+                 if month_total is not None and month_refund_total is not None else None)
 
     # Group today's charges by dollar amount (credit pack)
     by_pack = defaultdict(lambda: {"count": 0, "total": 0.0})
-    for c in today_charges:
+    for c in today_charges or []:
         amt = c["amount_cents"] / 100
         key = f"{amt:.2f}"
         by_pack[key]["count"] += 1
@@ -48,7 +55,7 @@ def build_model(today_charges, today_refunds, month_charges, month_refunds, now_
     month_label = f"1–{disp_now.day} {SHORT_MONTHS[disp_now.month - 1]} {disp_now.year}"
 
     by_source = defaultdict(lambda: {"count": 0, "total": 0.0})
-    for c in today_charges:
+    for c in today_charges or []:
         src = c["metadata"].get("placement", "Unknown")
         by_source[src]["count"] += 1
         by_source[src]["total"] += c["amount_cents"] / 100
@@ -60,14 +67,14 @@ def build_model(today_charges, today_refunds, month_charges, month_refunds, now_
     return {
         "today_total": today_total,
         "today_refund_total": today_refund_total,
-        "today_count": len(today_charges),
-        "today_refund_count": len(today_refunds),
+        "today_count": today_count,
+        "today_refund_count": today_refund_count,
         "packs": packs,
         "month_total": month_total,
         "month_refund_total": month_refund_total,
-        "month_net": month_total - month_refund_total,
-        "month_count": len(month_charges),
-        "month_refund_count": len(month_refunds),
+        "month_net": month_net,
+        "month_count": month_count,
+        "month_refund_count": month_refund_count,
         "month_label": month_label,
         "date_str": date_str,
         "cutoff_str": cutoff_str,

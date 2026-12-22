@@ -5,7 +5,7 @@ import dates
 
 MOVE = "cherian@lascade.com"
 REPORTS = {
-    "revenue", "reviews", "survey_marine", "survey_measure", "survey_geo",
+    "revenue", "ta_web_revenue", "reviews", "survey_marine", "survey_measure", "survey_geo",
     "conversion", "container_credits", "install_paid",
 }
 START, END = date(2026, 12, 20), date(2027, 1, 4)

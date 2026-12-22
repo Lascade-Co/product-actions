@@ -16,6 +16,7 @@ import workflow as digest_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
 DAY = timedelta(days=1)
+TA_WORKFLOW = "daily-ta-web-revenue.yml"
 
 
 def workflow(name):
@@ -53,7 +54,7 @@ class WorkflowContractTests(unittest.TestCase):
     def test_partial_matrix_dry_and_test_cannot_emit_aggregate_delivery_marker(self):
         done = self.reusable["jobs"]["done"]
         self.assertEqual(done["needs"], "email")
-        self.assertEqual(done["if"], "${{ !inputs.dry_run && inputs.to == '' && needs.email.result == 'success' }}")
+        self.assertEqual(done["if"], "${{ !inputs.dry_run && !inputs.ta_test && inputs.to == '' && needs.email.result == 'success' }}")
         self.assertEqual(self.email["strategy"]["fail-fast"], "false")
         self.assertNotIn("continue-on-error", self.email)
         for step in self.email["steps"]:
@@ -66,12 +67,54 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("report_date", self.email.get("outputs", {}))
         self.assertEqual(self.reusable["env"]["REPORT_DATE"], "${{ inputs.report_date }}")
 
+    def assert_triggers(self, filename, triggers):
+        self.assertIn("workflow_dispatch", triggers)
+        if filename == TA_WORKFLOW and set(triggers) == {"workflow_dispatch"}:
+            return  # Inbox verification precedes activating both schedules.
+        pt, ist, _ = digest_workflow.WORKFLOWS[filename]
+        self.assertEqual([s["cron"] for s in triggers.get("schedule", [])],
+                         [f"{pt} 3,6,9 * * *", f"{ist} 13,16,19 * * *"])
+
+    def test_travel_animator_can_roll_out_dispatch_only_then_both_schedules(self):
+        manual = {"workflow_dispatch": workflow(TA_WORKFLOW)["on"]["workflow_dispatch"]}
+        schedules = [{"cron": "45 3,6,9 * * *"}, {"cron": "11 13,16,19 * * *"}]
+        self.assert_triggers(TA_WORKFLOW, manual)
+        self.assert_triggers(TA_WORKFLOW, {**manual, "schedule": schedules})
+        with self.assertRaises(AssertionError):
+            self.assert_triggers(TA_WORKFLOW, {**manual, "schedule": schedules[:1]})
+        with self.assertRaises(AssertionError):
+            self.assert_triggers("daily-revenue.yml", manual)
+
+    def test_travel_animator_uses_dedicated_key_and_fixed_recipient_test_mode(self):
+        caller = workflow(TA_WORKFLOW)
+        inputs = caller["on"]["workflow_dispatch"]["inputs"]
+        self.assertNotIn("to", inputs)
+        self.assertEqual(inputs["test"]["type"], "boolean")
+        self.assertEqual(inputs["test"]["default"], "false")
+        self.assertEqual(caller["env"]["TEST_MODE"], "${{ inputs.test || false }}")
+        for gate in ("gate", "gate2"):
+            step = next(s for s in caller["jobs"][gate]["steps"] if s.get("id") == "timing")
+            self.assertIn('if [ "$EVENT" = workflow_dispatch ]; then', step["run"])
+        passed = caller["jobs"]["email"]["with"]
+        self.assertNotIn("to", passed)
+        self.assertEqual(passed["ta_test"], caller["env"]["TEST_MODE"])
+        self.assertEqual(self.reusable["on"]["workflow_call"]["inputs"]["ta_test"],
+                         {"type": "boolean", "default": "false"})
+        self.assertEqual(self.reusable["env"]["TEST_MODE"], "${{ inputs.ta_test || inputs.to != '' }}")
+        build = next(s for s in self.email["steps"] if s.get("name") == "Build email")
+        self.assertEqual(build["env"]["STRIPE_API_KEY_TRAVELANIMATOR"],
+                         "${{ matrix.digest == 'ta_web_revenue' && secrets.STRIPE_API_KEY_TRAVELANIMATOR || '' }}")
+        self.assertEqual(build["env"]["STRIPE_API_KEY"],
+                         "${{ matrix.digest != 'ta_web_revenue' && secrets.STRIPE_API_KEY || '' }}")
+        send = self.email["steps"][-2]["run"]
+        self.assertIn('if [ "$DIGEST" = ta_web_revenue ] && [ "$TEST_MODE" = true ]; then', send)
+        self.assertIn("FLAGS+=(--ta-test)", send)
+
     def test_callers_dispatch_same_branch_and_manual_both_fans_out(self):
-        for filename, (pt, ist, digests) in digest_workflow.WORKFLOWS.items():
+        for filename, (_, _, digests) in digest_workflow.WORKFLOWS.items():
             with self.subTest(filename=filename):
                 caller = workflow(filename)
-                self.assertEqual([s["cron"] for s in caller["on"]["schedule"]],
-                                 [f"{pt} 3,6,9 * * *", f"{ist} 13,16,19 * * *"])
+                self.assert_triggers(filename, caller["on"])
                 job = caller["jobs"]["email"]
                 self.assertEqual(json.loads(job["with"]["digests"]), list(digests))
                 self.assertEqual(job["uses"], "./.github/workflows/_digest.yml")
@@ -197,6 +240,22 @@ class AudienceGateTests(unittest.TestCase):
         next_day = self.settings(f"{tomorrow}T00:00:00Z")
         self.assertEqual(next_day["report_date"], tomorrow)
         self.assertEqual(json.loads(next_day["editions"]), [{"edition": "ist", "report_date": tomorrow}])
+
+    def test_travel_animator_production_matrix_drops_empty_editions_before_gates(self):
+        for day, editions in [("2027-01-03", ["ist"]), ("2027-01-04", ["pt", "ist"]),
+                              ("2027-01-05", ["pt"])]:
+            with self.subTest(day=day):
+                recovery = self.settings(f"{day}T14:00:00Z", WORKFLOW=TA_WORKFLOW, INPUT_DATE=day)
+                self.assertEqual(json.loads(recovery["editions"]),
+                                 [{"edition": e, "report_date": day} for e in editions])
+        # 4 Jan at 18:41 IST plans the 5 Jan IST edition. The actual default list is empty.
+        with patch.object(digest_workflow, "guard_real_run", side_effect=AssertionError("delivery guard")):
+            dormant = self.settings("2027-01-04T13:11:00Z", WORKFLOW=TA_WORKFLOW,
+                                    EVENT="schedule", SCHEDULE="11 13,16,19 * * *")
+        self.assertEqual(dormant["dormant"], "true")
+        self.assertEqual(json.loads(dormant["editions"]), [])
+        self.assertEqual(dormant["sent_step"], "")
+        self.assertEqual(dormant["send_step"], "")
 
     def test_dry_runs_and_explicit_tests_keep_both_editions(self):
         start = audience.START.isoformat()

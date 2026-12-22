@@ -311,6 +311,47 @@ NOW = dt.datetime(2026, 10, 21, 13, tzinfo=dt.timezone.utc)
 DAY = dt.date(2026, 10, 21)
 
 
+class TravelAnimatorSettingsTests(unittest.TestCase):
+    digest = "ta_web_revenue"
+    caller = "daily-ta-web-revenue.yml"
+
+    def test_dispatch_preview_and_fixed_test_freeze_the_creator_edition_without_dedupe(self):
+        now = dt.datetime(2026, 12, 24, 12, tzinfo=dt.timezone.utc)
+        for flag, mode, marker in [("DRY_RUN", "dry", "Dry run"), ("TEST_MODE", "test", "Test send")]:
+            with self.subTest(flag=flag):
+                env = {"WORKFLOW": self.caller, "EVENT": "workflow_dispatch", "INPUT_EDITION": "ist",
+                       "INPUT_DATE": "2026-12-23", flag: "true"}
+                gate = workflow.settings(env, now)
+                self.assertEqual(gate["mode"], mode)
+                self.assertEqual(json.loads(gate["editions"]), [{"edition": "ist", "report_date": "2026-12-23"}])
+                send = workflow.settings({**env, "DIGEST": self.digest, "REPORT_DATE": gate["report_date"]}, now)
+                self.assertEqual(send["send_step"], f"{marker} ta_web_revenue IST for 2026-12-23")
+                self.assertEqual(workflow.digest_args(self.digest, send), [
+                    "-m", "revenue_main", "--digest", self.digest, "--edition", "ist",
+                    "--report-date", "2026-12-23", "--dry-run"])
+                with patch.object(workflow.G, "already_sent", side_effect=AssertionError("history")):
+                    self.assertFalse(workflow.digest_dedupe(send, self.digest))
+        with self.assertRaises(workflow.SettingsError):
+            workflow.settings({"WORKFLOW": self.caller, "TEST_TO": "other@example.test"}, now)
+
+    def test_scheduled_handover_preserves_both_real_markers_and_dedupe(self):
+        for edition, cron, instant in [("pt", "45 3,6,9 * * *", "2027-01-04T03:45:00+00:00"),
+                                       ("ist", "11 13,16,19 * * *", "2027-01-03T13:11:00+00:00")]:
+            with self.subTest(edition=edition):
+                now = dt.datetime.fromisoformat(instant)
+                env = {"WORKFLOW": self.caller, "EVENT": "schedule", "SCHEDULE": cron,
+                       "GITHUB_RUN_ATTEMPT": "1", "RUN_CREATED_AT": instant}
+                gate = workflow.settings(env, now)
+                self.assertEqual(json.loads(gate["editions"]), [{"edition": edition, "report_date": "2027-01-04"}])
+                send = workflow.settings({**env, "DIGEST": self.digest, "REPORT_DATE": gate["report_date"]}, now)
+                self.assertEqual(send["mode"], "real")
+                prefix = f"Deliver ta_web_revenue {edition.upper()} for "
+                self.assertEqual(send["send_step"], prefix + "2027-01-04")
+                with patch.object(workflow.G, "already_sent", return_value=True) as history:
+                    self.assertTrue(workflow.digest_dedupe(send, self.digest))
+                self.assertEqual(history.call_args.kwargs, {"workflow": self.caller, "sent_step": prefix})
+
+
 class RunModeTests(unittest.TestCase):
     def test_real_send_requires_main(self):
         self.assertEqual(workflow.run_mode("workflow_dispatch", True, "", False), "real")

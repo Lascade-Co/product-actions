@@ -36,6 +36,7 @@ PREFIXES = {"dry": "Dry run", "test": "Test send", "real": "Deliver"}
 
 WORKFLOWS = {
     "daily-revenue.yml": (45, 11, ("revenue",)),
+    "daily-ta-web-revenue.yml": (45, 11, ("ta_web_revenue",)),
     "daily-reviews.yml": (47, 13, ("reviews",)),
     "daily-survey.yml": (49, 15, ("survey_marine", "survey_measure", "survey_geo")),
     "daily-conversion.yml": (51, 17, ("conversion",)),
@@ -204,6 +205,8 @@ def settings(env=None, now=None):
     workflow = env.get("WORKFLOW", "")
     if event not in ("schedule", "workflow_dispatch") or workflow not in WORKFLOWS:
         raise ValueError("unsupported workflow or event")
+    if workflow == "daily-ta-web-revenue.yml" and env.get("TEST_TO"):
+        raise SettingsError("Travel Animator test sends require the fixed-recipient test flag")
     digest = env.get("DIGEST", "")
     if digest and (digest not in config["digests"] or workflow_for(digest) != workflow):
         raise ValueError("digest does not belong to workflow")
@@ -241,7 +244,11 @@ def settings(env=None, now=None):
         if mode == "real":
             # A recovery can be past the IST cutoff but still in the future
             # for PT. Only live editions need to pass the delivery guard.
-            if all(audience.silenced(report, local_edition, report_date) for report in reports):
+            # An empty default IST list is live only during Cherian's move.
+            # Skip before timing and delivery so no marker can record an empty send.
+            if not any(audience.recipients(report, local_edition, report_date,
+                                           config["digests"][report]["recipients"][local_edition])
+                       for report in reports):
                 continue
             guard_real_run({**env, "EVENT": event}, report_date, latest_report_date, now)
         matrix.append({"edition": local_edition, "report_date": report_date.isoformat()})
@@ -252,8 +259,8 @@ def settings(env=None, now=None):
         "dormant": "false" if matrix else "true",
         "timezone": zone,
         "report_date": date,
-        "sent_step": f"Delivered {edition.upper()} for ",
-        "send_step": step_name(digest, edition.upper(), date, mode) if digest else "",
+        "sent_step": f"Delivered {edition.upper()} for " if matrix else "",
+        "send_step": step_name(digest, edition.upper(), date, mode) if digest and matrix else "",
         "mode": mode,
     }
 
