@@ -44,6 +44,13 @@ def app_of(name: str, apps: dict) -> str:
     return best
 
 
+def app_of_adam_id(adam_id: str | None, apps: dict) -> str:
+    for project, spec in apps.items():
+        if adam_id in spec.get("ios_app_ids", []):
+            return project
+    return UNATTRIBUTED
+
+
 def os_of(name: str) -> str:
     toks = set(re.split(r"[^a-z0-9]+", (name or "").lower()))
     if "android" in toks:
@@ -94,7 +101,8 @@ def build_model(rows: dict, table, ad_date: date, now: datetime, apps: dict) -> 
     channels, lines, camps = {}, {}, {}
     for channel in CHANNELS:
         data = rows.get(channel)
-        status = {"status": "ok", "reason": "", "installs_ok": True, "timezones": []}
+        status = {"status": "ok", "reason": "", "installs_ok": True, "timezones": [],
+                  "unmatched": ZERO}
         channels[channel] = status
         if not isinstance(data, list):
             status.update(status="unavailable", reason=getattr(data, "reason", "no data"),
@@ -121,9 +129,13 @@ def build_model(rows: dict, table, ad_date: date, now: datetime, apps: dict) -> 
         for r, usd in converted:
             if r.day not in days:
                 continue
+            project = app_of(r.campaign, apps)
+            if channel == "Apple Search Ads" and project == UNATTRIBUTED:
+                project = app_of_adam_id(r.adam_id, apps)
+                if project == UNATTRIBUTED and r.day == d:
+                    status["unmatched"] += usd
             # Apple Search Ads is iOS-only; its campaign names carry no OS token.
-            key = (app_of(r.campaign, apps), channel,
-                   "iOS" if channel == "Apple Search Ads" else os_of(r.campaign))
+            key = (project, channel, "iOS" if channel == "Apple Search Ads" else os_of(r.campaign))
             ln = lines.setdefault(key, {"spend": {}, "installs": {}})
             ln["spend"][r.day] = ln["spend"].get(r.day, ZERO) + usd
             if r.installs is not None:

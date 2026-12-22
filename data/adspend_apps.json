@@ -1,7 +1,7 @@
 {
-  "Travel Animator": {"rank": 1, "short": "TA", "prefixes": ["Travel Animator", "TA"]},
-  "Marine Radar": {"rank": 2, "short": "MR", "prefixes": ["Marine Radar", "MR", "MT"]},
-  "Smart Ruler": {"rank": 3, "short": "SR", "prefixes": ["Smart Ruler", "SR", "AR", "Measure"]},
+  "Travel Animator": {"rank": 1, "short": "TA", "prefixes": ["Travel Animator", "TA"], "ios_app_ids": ["6462844561"]},
+  "Marine Radar": {"rank": 2, "short": "MR", "prefixes": ["Marine Radar", "MR", "MT"], "ios_app_ids": ["6560109315"]},
+  "Smart Ruler": {"rank": 3, "short": "SR", "prefixes": ["Smart Ruler", "SR", "AR", "Measure"], "ios_app_ids": ["6736476968"]},
   "Mail AI": {"short": "Mail AI", "prefixes": ["Mail AI"]},
   "Pingee": {"short": "Pingee", "prefixes": ["Pingee"]},
   "GeoAnimator": {"rank": 4, "short": "GEO", "prefixes": ["GeoAnimator", "Geo Animator", "GEO"], "tokens": ["geoanimator"]},
