@@ -16,6 +16,21 @@
       "module": "revenue_main",
       "extra_args": []
     },
+    "ta_web_revenue": {
+      "sender": "Travel Animator",
+      "recipients": {
+        "ist": [],
+        "pt": [
+          "cherian@lascade.com"
+        ]
+      },
+      "name": "Travel Animator web revenue",
+      "module": "revenue_main",
+      "extra_args": [
+        "--digest",
+        "ta_web_revenue"
+      ]
+    },
     "reviews": {
       "sender": "App Reviews",
       "recipients": {

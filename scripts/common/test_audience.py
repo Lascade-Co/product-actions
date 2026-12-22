@@ -42,3 +42,12 @@ def test_other_reports_are_unchanged():
     assert not audience.silenced("other", "pt", day)
     assert audience.recipients("other", "pt", day, [audience.MOVE]) == [audience.MOVE]
     assert audience.recipients("other", "ist", day, ["team@example.test"]) == ["team@example.test"]
+
+
+def test_ta_web_revenue_has_only_cherian_in_both_handover_editions():
+    report = "ta_web_revenue"
+    default = workflow.load_config()["digests"][report]["recipients"]
+    for day, editions in (("2027-01-03", {"ist"}), ("2027-01-04", {"pt", "ist"}), ("2027-01-05", {"pt"})):
+        for edition in ("pt", "ist"):
+            expected = ["cherian@lascade.com"] if edition in editions else []
+            assert audience.recipients(report, edition, day, default[edition]) == expected

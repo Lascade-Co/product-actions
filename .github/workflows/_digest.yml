@@ -21,6 +21,9 @@ on:
       to:
         type: string
         default: ''
+      ta_test:
+        type: boolean
+        default: false
       recovery:
         type: boolean
         default: false
@@ -42,7 +45,7 @@ env:
   REPORT_DATE: ${{ inputs.report_date }}
   DRY_RUN: ${{ inputs.dry_run }}
   RECOVERY: ${{ inputs.recovery }}
-  TEST_MODE: ${{ inputs.to != '' }}
+  TEST_MODE: ${{ inputs.ta_test || inputs.to != '' }}
   PYTHONPATH: scripts/common:scripts/container_credits:scripts/conversion:scripts/incomplete_checkout:scripts/revenue:scripts/reviews:scripts/survey
 
 jobs:
@@ -86,7 +89,8 @@ jobs:
       - name: Build email
         env:
           BUILD_ARGS: ${{ steps.args.outputs.argv }}
-          STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
+          STRIPE_API_KEY: ${{ matrix.digest != 'ta_web_revenue' && secrets.STRIPE_API_KEY || '' }}
+          STRIPE_API_KEY_TRAVELANIMATOR: ${{ matrix.digest == 'ta_web_revenue' && secrets.STRIPE_API_KEY_TRAVELANIMATOR || '' }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
@@ -141,7 +145,10 @@ jobs:
             echo "Prior delivery verified; no additional message sent"
           else
             FLAGS=()
-            if [ "$TEST_MODE" = true ]; then
+            if [ "$DIGEST" = ta_web_revenue ] && [ "$TEST_MODE" = true ]; then
+              test "${{ inputs.to == '' }}" = true
+              FLAGS+=(--ta-test)
+            elif [ "$TEST_MODE" = true ]; then
               TEST_TO=$(python3 -c 'import json, os; print(json.load(open(os.environ["GITHUB_EVENT_PATH"]))["inputs"]["to"])')
               test -n "$TEST_TO"
               FLAGS+=(--to "$TEST_TO")
@@ -155,7 +162,7 @@ jobs:
 
   done:
     needs: email
-    if: ${{ !inputs.dry_run && inputs.to == '' && needs.email.result == 'success' }}
+    if: ${{ !inputs.dry_run && !inputs.ta_test && inputs.to == '' && needs.email.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
