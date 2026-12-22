@@ -370,7 +370,8 @@ def test_render_banner_on_partial():
     rows = [row("TA - IOS", d(1), 10, ch="Google", inst=None), row("TA - IOS", d(0), 20, ch="Google", inst=None)]
     mb = m.build_model({"Meta": [], "Google": rows, "Apple Search Ads": []}, TABLE, AD, NOW, APPS)
     hb = r.render(mb, "B", [], APPS)[2]
-    assert "Google installs unavailable" in hb and "installs \u2014" in hb or "installs —" in hb
+    assert "Google installs unavailable" in hb
+    assert "installs —" in hb
 
 
 # ---- main (no network)
@@ -1596,13 +1597,10 @@ def test_facts_independent_of_display_order():
     b = [(r_["id"], r_["change"]) for r_ in c.change_table(changes, flipped, APPS)]
     assert a == b and a[0][1] is mr                                           # "Marine Radar" < "Travel Animator"
 
-if __name__ == "__main__":
-    setup_module()
-    for name, fn in list(globals().items()):
-        if name.startswith("test_"):
-            fn()
-    print("ok")
-
 
 def test_footer_links_point_at_product_actions():
     assert r.WORKFLOW_URL == "https://github.com/Lascade-Co/product-actions/actions/workflows/daily-ad-spend.yml"
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))
