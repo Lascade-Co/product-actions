@@ -1,6 +1,10 @@
 import json, os, sys
+from copy import deepcopy
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
+
+import pytest
+
 HERE = os.path.dirname(__file__)
 sys.path[:0] = [HERE, os.path.join(HERE, "..", "pnl")]
 import adspend_fetch as f
@@ -533,6 +537,7 @@ ACLS = {"result": {"acls": [{"adAccount": {"id": 5, "name": "Search Ads Basic", 
 
 def _asa_fakes(report_pages, acls=None, account=None, token_error=None, report_error=None):
     calls = {"post": [], "get": []}
+    pages = iter(report_pages)
 
     def post(url, body, headers, data=None):
         calls["post"].append((url, body, headers, data))
@@ -542,7 +547,13 @@ def _asa_fakes(report_pages, acls=None, account=None, token_error=None, report_e
             return {"access_token": "T"}
         if report_error:
             raise f.FetchError(report_error)
-        return report_pages[len(calls["post"]) - 2]
+        page = deepcopy(next(pages))
+        fields = {"id", *body["fields"]}
+        if "promotedObjectId" in fields:
+            fields.add("adamId")  # Legacy response alias for the requested app id.
+        for item in page.get("result", {}).get("rows", []):
+            item["metadata"] = {k: v for k, v in item["metadata"].items() if k in fields}
+        return page
 
     def get(url, headers):
         calls["get"].append((url, headers))
@@ -556,11 +567,25 @@ def _asa_page(items, total, offset=0):
     return {"result": {"rows": items}, "pagination": {"totalCount": total, "offset": offset, "pageSize": 1}}
 
 
-def _asa_item(cid, name, days):
-    return {"metadata": {"id": cid, "name": name, "adAccountId": 9},
+def _asa_item(cid, name, days, app_id=None):
+    metadata = {"id": cid, "adAccountId": 9}
+    if name is not None:
+        metadata["name"] = name
+    if app_id is not None:
+        metadata["promotedObjectId"] = app_id
+    return {"metadata": metadata,
             "granularMetrics": [{"date": dt, "localSpend": {"amount": amt, "currency": "USD"},
                                  **({"totalInstalls": inst} if inst is not None else {})}
                                 for dt, amt, inst in days]}
+
+
+def test_asa_fake_returns_only_requested_metadata_and_id():
+    page = _asa_page([_asa_item(7, "TA - Brand", [], "6462844561")], 1)
+    post, _, _ = _asa_fakes([page, page])
+    without = post("query", {"fields": ["promotedObjectId"]}, {})
+    assert without["result"]["rows"][0]["metadata"] == {"id": 7, "promotedObjectId": "6462844561"}
+    with_name = post("query", {"fields": ["name"]}, {})
+    assert with_name["result"]["rows"][0]["metadata"] == {"id": 7, "name": "TA - Brand"}
 
 
 def test_fetch_apple_pages_and_parses():
@@ -592,7 +617,7 @@ def test_fetch_apple_pages_and_parses():
     assert u1 == "https://api.ads.apple.com/v1/reports/apps/campaigns/query"
     assert h1["X-AP-Context"] == "adAccountId=9" and h1["Authorization"] == "Bearer T"
     assert b1["timeRange"] == {"start": "2026-09-08", "end": AD.isoformat(), "timeZone": "ORTZ", "granularity": "DAILY"}
-    assert set(b1["fields"]) == {"localSpend", "totalInstalls", "promotedObjectId"}
+    assert set(b1["fields"]) == {"localSpend", "totalInstalls", "promotedObjectId", "name"}
     assert b1["pagination"]["offset"] == 0 and b2["pagination"]["offset"] == 1
 
 
@@ -710,6 +735,70 @@ def test_apple_rows_are_ios_without_os_token():
     ta = next(p for p in model["projects"] if p["name"] == "Travel Animator")
     assert [(l["channel"], l["os"]) for l in ta["lines"]] == [("Apple Search Ads", "iOS")]
     assert model["partial"] is False
+
+
+def _asa_model(*items):
+    post, get, _ = _asa_fakes([_asa_page(list(items), len(items))])
+    rows = f.fetch_apple(ASA_CREDS, d(14), AD, post=post, get=get)
+    assert isinstance(rows, list)
+    return m.build_model({"Meta": [], "Google": [], f.APPLE: rows}, TABLE, AD, NOW, APPS)
+
+
+class TestAppleAttribution:
+    def test_campaign_names_without_app_ids(self):
+        model = _asa_model(
+            _asa_item(1, "TA - Brand", [(AD.isoformat(), "12", 1)]),
+            _asa_item(2, "MR - Brand", [(AD.isoformat(), "8", 1)]),
+            _asa_item(3, "AR - Brand", [(AD.isoformat(), "3", 1)]),
+        )
+        assert {p["name"]: p["d"] for p in model["projects"]} == {
+            "Travel Animator": D(12), "Marine Radar": D(8), "Smart Ruler": D(3),
+        }
+        assert model["channels"][f.APPLE]["unmatched"] == 0
+
+    @pytest.mark.parametrize("name, app_id, project", [
+        (None, "6462844561", "Travel Animator"),
+        (None, "6560109315", "Marine Radar"),
+        (None, "6736476968", "Smart Ruler"),
+        ("Generic - Brand", "6560109315", "Marine Radar"),
+        ("TA - Brand", "6560109315", "Travel Animator"),  # A recognised name wins.
+    ])
+    def test_app_id_is_only_a_fallback(self, name, app_id, project):
+        model = _asa_model(_asa_item(1, name, [(AD.isoformat(), "12", 1)], app_id))
+        assert [(p["name"], p["d"]) for p in model["projects"]] == [(project, D(12))]
+        assert model["channels"][f.APPLE]["unmatched"] == 0
+
+    def test_app_id_fallback_includes_comparison_days(self):
+        days = [(d(n).isoformat(), str(10 + n), 1) for n in range(9)]
+        model = _asa_model(_asa_item(1, "Generic - Brand", days, "6462844561"))
+        project, = model["projects"]
+        assert project["name"] == "Travel Animator"
+        assert (project["d"], project["d1"], project["avg7"]) == (D(10), D(11), D(15))
+
+    def test_unmatched_spend_is_summed_and_reported_without_marking_partial(self):
+        model = _asa_model(
+            _asa_item(1, "Generic", [(AD.isoformat(), "100.25", 1)], "6504743785"),
+            _asa_item(2, None, [(AD.isoformat(), "64.75", 1)]),
+            _asa_item(3, "TA - Brand", [(AD.isoformat(), "12", 1)]),
+        )
+        assert {p["name"]: p["d"] for p in model["projects"]} == {
+            m.UNATTRIBUTED: D(165), "Travel Animator": D(12),
+        }
+        status = model["channels"][f.APPLE]
+        assert status["unmatched"] == D(165)
+        assert status["status"] == "ok" and model["partial"] is False
+        for body in r.render(model, "A", [], APPS)[2:]:
+            assert body.count("Apple Search Ads: $165 could not be matched to an app.") == 1
+
+    def test_other_channels_and_earlier_apple_spend_do_not_trigger_warning(self):
+        model = m.build_model({
+            "Meta": [row("TC | WEB", AD, 10)],
+            "Google": [row("Song AI", AD, 20, ch="Google")],
+            f.APPLE: [row("Generic", d(1), 30, ch=f.APPLE)],
+        }, TABLE, AD, NOW, APPS)
+        assert all(s["unmatched"] == 0 for s in model["channels"].values())
+        for body in r.render(model, "A", [], APPS)[2:]:
+            assert "could not be matched" not in body
 
 
 def test_footnotes_cover_apple():

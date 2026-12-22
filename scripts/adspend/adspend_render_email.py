@@ -179,6 +179,11 @@ def _stat_grid(model) -> str:
     return _row(f'<table role="presentation" cellspacing="0" cellpadding="0" border="0" width="100%" class="tfix"><tr>{cells}</tr></table>', 28)
 
 
+def _unmatched_notes(model) -> list:
+    return [f"{ch}: {_usd(s['unmatched'])} could not be matched to an app."
+            for ch, s in model["channels"].items() if s["unmatched"]]
+
+
 def _banners(model, variant) -> str:
     notes = []
     for ch, s in model["channels"].items():
@@ -188,6 +193,7 @@ def _banners(model, variant) -> str:
             notes.append(f"{ch}: {s['reason']}. Figures may be partial.")
         elif variant == "B" and not s["installs_ok"] and s["timezones"]:
             notes.append(f"{ch} installs unavailable today; shown as —.")
+    notes += _unmatched_notes(model)
     if not notes:
         return ""
     body = "".join(_p(esc(n), 14, 600, mt=4 if i else 0) for i, n in enumerate(notes))
@@ -460,6 +466,7 @@ def render(model: dict, variant: str, sentences: list, apps: dict, changes=None)
     t = model["total"]
     text = [eyebrow.upper(), f"{ad:%A} {ad.day} {ad:%B}", ""]
     text += [f"! {s['reason']}" for s in model["channels"].values() if s["status"] != "ok"]
+    text += [f"! {note}" for note in _unmatched_notes(model)]
     if sentences:
         text += ["", " ".join(sentences)]
     text += ["", f"Yesterday {_usd(t['d'])}{' (partial)' if model['partial'] else ''}",
